@@ -202,6 +202,15 @@ impl VrcAutonomousModel {
             return Err(VrcError::UnsupportedVersion(header.version));
         }
 
+        // Validate that mapped file size satisfies total_file_bytes specified in container header
+        if header.total_file_bytes > 0 && (file_size as u64) < header.total_file_bytes {
+            unsafe { libc::munmap(mmap_ptr, file_size) };
+            return Err(VrcError::FileTooSmall {
+                size: file_size,
+                min_required: header.total_file_bytes as usize,
+            });
+        }
+
         // Validate 64-byte alignment of sections
         if header.tokenizer_offset % 64 != 0 {
             unsafe { libc::munmap(mmap_ptr, file_size) };
