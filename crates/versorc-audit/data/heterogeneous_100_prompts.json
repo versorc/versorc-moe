@@ -1,0 +1,602 @@
+[
+  {
+    "id": 1,
+    "category": "Sistemas_Rust",
+    "prompt": "Escribe un mutex lock-free en Rust usando operaciones atomicas CompareExchange.",
+    "word_count": 10
+  },
+  {
+    "id": 2,
+    "category": "Sistemas_Rust",
+    "prompt": "Explica la gestion de memoria con RAII en kernels modernos monoliticos.",
+    "word_count": 11
+  },
+  {
+    "id": 3,
+    "category": "Sistemas_Rust",
+    "prompt": "Implementa un buffer circular sin asignaciones dinamicas para sistemas embebidos.",
+    "word_count": 10
+  },
+  {
+    "id": 4,
+    "category": "Sistemas_Rust",
+    "prompt": "Como evita el compilador de Rust las condiciones de carrera concurrentes.",
+    "word_count": 11
+  },
+  {
+    "id": 5,
+    "category": "Sistemas_Rust",
+    "prompt": "Optimiza un despacho dinamico mediante tablas virtuales en microarquitectura Zen.",
+    "word_count": 10
+  },
+  {
+    "id": 6,
+    "category": "Sistemas_Rust",
+    "prompt": "Analiza las trampas de latencia en llamadas asincronas con io_uring.",
+    "word_count": 10
+  },
+  {
+    "id": 7,
+    "category": "Sistemas_Rust",
+    "prompt": "Disena un arbol B lock-free para almacenamiento en memoria NVMe.",
+    "word_count": 10
+  },
+  {
+    "id": 8,
+    "category": "Sistemas_Rust",
+    "prompt": "Explica la alineacion de memoria cache L1d para estructuras SIMD.",
+    "word_count": 10
+  },
+  {
+    "id": 9,
+    "category": "Sistemas_Rust",
+    "prompt": "Como predecir bifurcaciones de hardware en bucles tensoriales de alto rendimiento.",
+    "word_count": 11
+  },
+  {
+    "id": 10,
+    "category": "Sistemas_Rust",
+    "prompt": "Implementa un iterador zero-cost abstraction para matrices dispersas en memoria contigua.",
+    "word_count": 11
+  },
+  {
+    "id": 11,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Describe la aromatizacion del anillo A en la biosintesis de estrogenos.",
+    "word_count": 11
+  },
+  {
+    "id": 12,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Calcula la afinidad de union termodinamica del cortisol al receptor glucocorticoide.",
+    "word_count": 11
+  },
+  {
+    "id": 13,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Explica la hidroxilacion enzimatica del colesterol por el citocromo P450 mitocondrial.",
+    "word_count": 11
+  },
+  {
+    "id": 14,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Cual es el mecanismo molecular de accion de la dexametasona celular.",
+    "word_count": 11
+  },
+  {
+    "id": 15,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Analiza la conformacion tridimensional silla-bote del nucleo ciclopentanoperhidrofenantreno en esteroides sinteticos.",
+    "word_count": 11
+  },
+  {
+    "id": 16,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Que diferencias farmacologicas existen entre la espironolactona y la eplerenona renal.",
+    "word_count": 11
+  },
+  {
+    "id": 17,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Modela el acoplamiento alosterico del receptor de androgenos con ligandos no esteroideos.",
+    "word_count": 12
+  },
+  {
+    "id": 18,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Explica la sintesis quimica de derivados de diosgenina mediante degradacion Marker.",
+    "word_count": 11
+  },
+  {
+    "id": 19,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Como modula el colesterol la fluidez lipidica en membranas biologicas eucariotas.",
+    "word_count": 11
+  },
+  {
+    "id": 20,
+    "category": "Bioquimica_Esteroides",
+    "prompt": "Describe la sulfatacion hepatica de esteroides como via de eliminacion metabolica.",
+    "word_count": 11
+  },
+  {
+    "id": 21,
+    "category": "Fisica_Cuantica",
+    "prompt": "Calcula el entrelazamiento cuantico maximo en estados de Bell ortogonales.",
+    "word_count": 10
+  },
+  {
+    "id": 22,
+    "category": "Fisica_Cuantica",
+    "prompt": "Explica el efecto tunel cuantico en junturas superconductoras de Josephson.",
+    "word_count": 10
+  },
+  {
+    "id": 23,
+    "category": "Fisica_Cuantica",
+    "prompt": "Describe la condensacion de Bose-Einstein en trampas atomicas de rubidio enfriado.",
+    "word_count": 11
+  },
+  {
+    "id": 24,
+    "category": "Fisica_Cuantica",
+    "prompt": "Cual es la interpretacion geometrica de la fase topologica Berry adiabatica.",
+    "word_count": 11
+  },
+  {
+    "id": 25,
+    "category": "Fisica_Cuantica",
+    "prompt": "Analiza la decoherencia cuantica inducida por acoplamiento al bano termico ambiental.",
+    "word_count": 11
+  },
+  {
+    "id": 26,
+    "category": "Fisica_Cuantica",
+    "prompt": "Como describe la ecuacion de Dirac el espin y la antimateria.",
+    "word_count": 11
+  },
+  {
+    "id": 27,
+    "category": "Fisica_Cuantica",
+    "prompt": "Calcula la matriz de scattering para un potencial unidimensional en delta.",
+    "word_count": 11
+  },
+  {
+    "id": 28,
+    "category": "Fisica_Cuantica",
+    "prompt": "Explica la renormalizacion en electrodinamica cuantica frente a divergencias ultravioletas perturbativas.",
+    "word_count": 11
+  },
+  {
+    "id": 29,
+    "category": "Fisica_Cuantica",
+    "prompt": "Que implica el teorema de no-clonacion para la criptografia cuantica moderna.",
+    "word_count": 11
+  },
+  {
+    "id": 30,
+    "category": "Fisica_Cuantica",
+    "prompt": "Describe la polarizacion de fotones individuales atravesando moduladores electroopticos de niobato.",
+    "word_count": 11
+  },
+  {
+    "id": 31,
+    "category": "Matematicas_Topologia",
+    "prompt": "Demuestra que todo espacio conexo y compacto es homeomorfo a intervalos.",
+    "word_count": 11
+  },
+  {
+    "id": 32,
+    "category": "Matematicas_Topologia",
+    "prompt": "Explica la descomposicion en valores singulares truncada para reduccion dimensional estricta.",
+    "word_count": 11
+  },
+  {
+    "id": 33,
+    "category": "Matematicas_Topologia",
+    "prompt": "Calcula los grupos de homologia simplicial de un toro bidimensional cerrado.",
+    "word_count": 11
+  },
+  {
+    "id": 34,
+    "category": "Matematicas_Topologia",
+    "prompt": "Que establece el teorema de representacion de Riesz en espacios Hilbert.",
+    "word_count": 11
+  },
+  {
+    "id": 35,
+    "category": "Matematicas_Topologia",
+    "prompt": "Analiza la conjetura de Poincare en variedades tridimensionales con flujo Ricci.",
+    "word_count": 11
+  },
+  {
+    "id": 36,
+    "category": "Matematicas_Topologia",
+    "prompt": "Calcula el tensor de curvatura de Riemann sobre una hiperesfera unitaria.",
+    "word_count": 11
+  },
+  {
+    "id": 37,
+    "category": "Matematicas_Topologia",
+    "prompt": "Demuestra la ortogonalidad de polinomios de Chebyshev con peso especifico singular.",
+    "word_count": 11
+  },
+  {
+    "id": 38,
+    "category": "Matematicas_Topologia",
+    "prompt": "Explica la convergencia debil de medidas probabilistas bajo la metrica Wasserstein.",
+    "word_count": 11
+  },
+  {
+    "id": 39,
+    "category": "Matematicas_Topologia",
+    "prompt": "Como se define la cohomologia de De Rham en variedades diferenciales.",
+    "word_count": 11
+  },
+  {
+    "id": 40,
+    "category": "Matematicas_Topologia",
+    "prompt": "Analiza las singularidades aisladas de funciones holomorfas mediante series de Laurent.",
+    "word_count": 11
+  },
+  {
+    "id": 41,
+    "category": "Derecho_Patentes",
+    "prompt": "Analiza los criterios de actividad inventiva segun el tratado PCT internacional.",
+    "word_count": 11
+  },
+  {
+    "id": 42,
+    "category": "Derecho_Patentes",
+    "prompt": "Que requisitos exige el articulo cuarenta y siete para invenciones computacionales.",
+    "word_count": 11
+  },
+  {
+    "id": 43,
+    "category": "Derecho_Patentes",
+    "prompt": "Redacta una reivindicacion de metodo tecnico para procesamiento espectral de datos.",
+    "word_count": 11
+  },
+  {
+    "id": 44,
+    "category": "Derecho_Patentes",
+    "prompt": "Diferencia la suficiencia de descripcion tecnica frente al secreto comercial industrial.",
+    "word_count": 11
+  },
+  {
+    "id": 45,
+    "category": "Derecho_Patentes",
+    "prompt": "Como defender la novedad frente a un estado de la tecnica.",
+    "word_count": 11
+  },
+  {
+    "id": 46,
+    "category": "Derecho_Patentes",
+    "prompt": "Explica la doctrina de los equivalentes en litigios de propiedad industrial.",
+    "word_count": 11
+  },
+  {
+    "id": 47,
+    "category": "Derecho_Patentes",
+    "prompt": "Cuales son los limites del principio rector de unidad de invencion.",
+    "word_count": 11
+  },
+  {
+    "id": 48,
+    "category": "Derecho_Patentes",
+    "prompt": "Como registrar derechos de autor de software sin revelar algoritmos patentables.",
+    "word_count": 11
+  },
+  {
+    "id": 49,
+    "category": "Derecho_Patentes",
+    "prompt": "Analiza las implicaciones legales de infraccion contributiva de patentes biotecnologicas complejas.",
+    "word_count": 11
+  },
+  {
+    "id": 50,
+    "category": "Derecho_Patentes",
+    "prompt": "Determina la titularidad juridica de patentes desarrolladas dentro de instituciones universitarias.",
+    "word_count": 11
+  },
+  {
+    "id": 51,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Examina la solucion de Popper al clasico problema inductivo de Hume.",
+    "word_count": 11
+  },
+  {
+    "id": 52,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Cual es la distincion ontologica entre fenomeno y noumeno en Kant.",
+    "word_count": 11
+  },
+  {
+    "id": 53,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Analiza el argumento del cuarto oscuro de Searle contra inteligencia artificial.",
+    "word_count": 11
+  },
+  {
+    "id": 54,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Explica la paradoja de Gettier y los limites del conocimiento justificado.",
+    "word_count": 11
+  },
+  {
+    "id": 55,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Como reconcilia el compatibilismo el determinismo fisico con la voluntad libre.",
+    "word_count": 11
+  },
+  {
+    "id": 56,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Describe la genealogia de la moral segun la perspectiva filosofica nietzscheana.",
+    "word_count": 11
+  },
+  {
+    "id": 57,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Que constituye la identidad personal diacronica a traves del tiempo continuo.",
+    "word_count": 11
+  },
+  {
+    "id": 58,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Analiza la epistemologia pragmatista de Peirce sobre la creencia y duda.",
+    "word_count": 11
+  },
+  {
+    "id": 59,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Explica la tesis de indeterminacion de la traduccion radical de Quine.",
+    "word_count": 11
+  },
+  {
+    "id": 60,
+    "category": "Filosofia_Epistemologia",
+    "prompt": "Como desafia el relativismo epistemologico los canones universales de verdad cientifica.",
+    "word_count": 11
+  },
+  {
+    "id": 61,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Calcula el precio teorico de opciones europeas mediante Black-Scholes continuo estocastico.",
+    "word_count": 11
+  },
+  {
+    "id": 62,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Explica la hipotesis de mercados eficientes en presencia de arbitraje estadistico.",
+    "word_count": 11
+  },
+  {
+    "id": 63,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Como funciona el protocolo de intercambio criptografico Diffie-Hellman en curvas elipticas.",
+    "word_count": 11
+  },
+  {
+    "id": 64,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Analiza la resistencia de esquemas de encriptacion frente a ataques cuanticos.",
+    "word_count": 11
+  },
+  {
+    "id": 65,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Modela el riesgo de credito sistemico con matrices de transicion Markov.",
+    "word_count": 11
+  },
+  {
+    "id": 66,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Describe la generacion de firmas digitales seguras usando el algoritmo Ed25519.",
+    "word_count": 11
+  },
+  {
+    "id": 67,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Como calcular el Valor en Riesgo condicional mediante simulacion Monte Carlo.",
+    "word_count": 11
+  },
+  {
+    "id": 68,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Explica el ataque del cincuenta y uno por ciento en blockchains.",
+    "word_count": 11
+  },
+  {
+    "id": 69,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Analiza la convergencia de carteras eficientes de Markowitz bajo restricciones convexas.",
+    "word_count": 11
+  },
+  {
+    "id": 70,
+    "category": "Finanzas_Criptografia",
+    "prompt": "Que garantiza la seguridad de funciones hash resistentes a preimagenes criptograficas.",
+    "word_count": 11
+  },
+  {
+    "id": 71,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Distingue la relacion arbitraria entre significante y significado segun Ferdinand Saussure.",
+    "word_count": 11
+  },
+  {
+    "id": 72,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Explica la hipotesis del periodo critico en la adquisicion fonologica infantil.",
+    "word_count": 11
+  },
+  {
+    "id": 73,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Analiza el cambio vocalico historico del ingles medio al periodo moderno.",
+    "word_count": 11
+  },
+  {
+    "id": 74,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Como clasifica la tipologia sintactica las lenguas ergativas frente a acusativas.",
+    "word_count": 11
+  },
+  {
+    "id": 75,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Describe la teoria chomskiana de la gramatica universal y principios parametricos.",
+    "word_count": 11
+  },
+  {
+    "id": 76,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Cual es la funcion pragmatica de los actos de habla ilocucionarios.",
+    "word_count": 11
+  },
+  {
+    "id": 77,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Analiza la coalescencia fonetica y elisiones consonanticas en dialectos del espanol.",
+    "word_count": 11
+  },
+  {
+    "id": 78,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Explica como los modelos de lenguaje neuronales procesan dependencias sintacticas distantes.",
+    "word_count": 11
+  },
+  {
+    "id": 79,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Que caracteriza el relativismo linguistico postulado en la hipotesis Sapir-Whorf moderna.",
+    "word_count": 11
+  },
+  {
+    "id": 80,
+    "category": "Linguistica_Semiotica",
+    "prompt": "Como opera la desambiguacion semantica contextual en oraciones altamente polisemanticas ambiguas.",
+    "word_count": 11
+  },
+  {
+    "id": 81,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Describe la cascada inflamatoria del shock septico refractario en terapia intensiva.",
+    "word_count": 11
+  },
+  {
+    "id": 82,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Explica la fisiopatologia de la cetoacidosis diabetica aguda en pacientes jovenes.",
+    "word_count": 11
+  },
+  {
+    "id": 83,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Cual es el mecanismo biologico de la resistencia bacteriana a betalactamicos.",
+    "word_count": 11
+  },
+  {
+    "id": 84,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Analiza la genesis de arritmias ventriculares reentrantes tras infarto agudo miocardico.",
+    "word_count": 11
+  },
+  {
+    "id": 85,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Explica el ciclo del complemento inmunitario por la via de lectinas.",
+    "word_count": 11
+  },
+  {
+    "id": 86,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Como diferenciar clinicamente un accidente cerebrovascular isquemico frente a hemorragia intraparenquimatosa.",
+    "word_count": 11
+  },
+  {
+    "id": 87,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Describe la alteracion hemodinamica de la hipertension pulmonar precapilar severa idiopatica.",
+    "word_count": 11
+  },
+  {
+    "id": 88,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Cual es el rol de los neutrofilos en la microangiopatia trombotica.",
+    "word_count": 11
+  },
+  {
+    "id": 89,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Explica la fisiopatologia del edema pulmonar no cardiogenico en distres respiratorio.",
+    "word_count": 11
+  },
+  {
+    "id": 90,
+    "category": "Medicina_Fisiopatologia",
+    "prompt": "Analiza los biomarcadores precoces de dano tubular agudo en insuficiencia renal.",
+    "word_count": 11
+  },
+  {
+    "id": 91,
+    "category": "Literatura_Poesia",
+    "prompt": "Analiza la alegoria del descenso al infierno en la Divina Comedia.",
+    "word_count": 11
+  },
+  {
+    "id": 92,
+    "category": "Literatura_Poesia",
+    "prompt": "Cual es la estructura metrica del endecasilabo petrarquista en sonetos clasicos.",
+    "word_count": 11
+  },
+  {
+    "id": 93,
+    "category": "Literatura_Poesia",
+    "prompt": "Describe el flujo de conciencia estilistico en la novela vanguardista modernista.",
+    "word_count": 11
+  },
+  {
+    "id": 94,
+    "category": "Literatura_Poesia",
+    "prompt": "Explica el simbolismo de la ballena blanca en la obra Melville.",
+    "word_count": 11
+  },
+  {
+    "id": 95,
+    "category": "Literatura_Poesia",
+    "prompt": "Como transforma el realismo magico la cronologia temporal en ficciones hispanoamericanas.",
+    "word_count": 11
+  },
+  {
+    "id": 96,
+    "category": "Literatura_Poesia",
+    "prompt": "Analiza el uso del correlativo objetivo en la poesia de Eliot.",
+    "word_count": 11
+  },
+  {
+    "id": 97,
+    "category": "Literatura_Poesia",
+    "prompt": "Que funcion cumple el coro tragico en las obras de Sofocles.",
+    "word_count": 11
+  },
+  {
+    "id": 98,
+    "category": "Literatura_Poesia",
+    "prompt": "Describe la ruptura estetica de las vanguardias poeticas de entreguerras europeas.",
+    "word_count": 11
+  },
+  {
+    "id": 99,
+    "category": "Literatura_Poesia",
+    "prompt": "Explica la ironia romantica y el desdoblamiento del autor en textos.",
+    "word_count": 11
+  },
+  {
+    "id": 100,
+    "category": "Literatura_Poesia",
+    "prompt": "Analiza la metafora visual y tension existencial en el barroco gongorino.",
+    "word_count": 11
+  }
+]

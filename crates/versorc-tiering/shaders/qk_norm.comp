@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: PER-HEAD QK-NORM COMPUTE SHADER
+// License: Apache-2.0
+//
+// Applies in-place RMSNorm independently to each attention head (nh or nkv)
+// of dimension head_dim (e.g., 128 in OLMoE).
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint n_heads;
+    uint head_dim;
+    float eps;
+    uint gamma_offset_f32;
+} pc;
+
+layout(std430, binding = 0) buffer InOutVec {
+    float v[];
+};
+
+layout(std430, binding = 1) readonly buffer GammaWeight {
+    float gamma[];
+};
+
+shared float s_subgroup_sums[16];
+shared float s_inv_rms;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.n_heads) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = h * pc.head_dim;
+    uint g_base = pc.gamma_offset_f32 + base;
+
+    float thread_sum = 0.0;
+    for (uint i = tid; i < pc.head_dim; i += gl_WorkGroupSize.x) {
+        float val = v[base + i];
+        thread_sum += val * val;
+    }
+
+    float wave_sum = subgroupAdd(thread_sum);
+    if (subgroupElect()) {
+        s_subgroup_sums[gl_SubgroupID] = wave_sum;
+    }
+    barrier();
+
+    if (tid == 0) {
+        float total_sum = 0.0;
+        uint num_subgroups = gl_NumSubgroups;
+        for (uint s = 0; s < num_subgroups; s++) {
+            total_sum += s_subgroup_sums[s];
+        }
+        float mean = total_sum / float(pc.head_dim);
+        s_inv_rms = inversesqrt(mean + pc.eps);
+    }
+    barrier();
+
+    float inv = s_inv_rms;
+    for (uint i = tid; i < pc.head_dim; i += gl_WorkGroupSize.x) {
+        v[base + i] = v[base + i] * inv * gamma[g_base + i];
+    }
+}

@@ -1,0 +1,193 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Specialization constant 0: hardware wavefront/warp size (32 on NVIDIA)
+layout(constant_id = 0) const uint WAVE_SIZE = 32;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;             // Embedding dimension (e.g., 2048 or 1024)
+    uint n_rows;              // Number of output rows (e.g., 1024, 1408, or 2048)
+    uint quant_type;          // 0 = F32 (Dense fallback), 5 = VrcAsym64 (36B/block MoE)
+    float routing_weight;     // MoE Softmax routing weight for this expert
+    uint out_offset;          // Page-aligned isolated response lane offset (SEC-05)
+    uint weights_offset_u32;  // Offset in uint32 words into WeightsBuffer
+    uint accumulate;          // 0 = direct write (=), 1 = accumulate (+=)
+    uint _pad2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputAccumulator {
+    float y_out[];
+};
+
+shared float s_reduction[64];
+
+// Evaluates 8 4-bit nibbles in uint p against two vec4 chunks of x
+float dot_p_with_2vec4(uint p, vec4 v0, vec4 v1) {
+    vec4 q0 = vec4(
+        float(p & 0x0Fu),
+        float((p >> 4) & 0x0Fu),
+        float((p >> 8) & 0x0Fu),
+        float((p >> 12) & 0x0Fu)
+    );
+    vec4 q1 = vec4(
+        float((p >> 16) & 0x0Fu),
+        float((p >> 20) & 0x0Fu),
+        float((p >> 24) & 0x0Fu),
+        float((p >> 28) & 0x0Fu)
+    );
+    return dot(q0, v0) + dot(q1, v1);
+}
+
+void main() {
+    uint row_idx = gl_WorkGroupID.x;
+    if (row_idx >= pc.n_rows) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    float block_dot = 0.0;
+
+    if (pc.quant_type == 5) {
+        uint n_blocks = pc.d_model / 64; // 32 blocks for d=2048, 16 blocks for d=1024
+
+        if (n_blocks == 16) {
+            // Collaborative dual-thread block execution (all 32 warp threads active)
+            uint b = tid >> 1;     // block index 0..15
+            uint sub = tid & 1u;   // 0 = first 32 weights, 1 = second 32 weights
+            uint block_base = pc.weights_offset_u32 + row_idx * (16 * 9) + b * 9;
+
+            uint meta = weights_u32[block_base];
+            vec2 dm = unpackHalf2x16(meta);
+            float d_scale = dm.x;
+            float m_bias = dm.y;
+
+            uint x_v_base = b * 16 + sub * 8;
+            vec4 x0 = x_vec4[x_v_base + 0];
+            vec4 x1 = x_vec4[x_v_base + 1];
+            vec4 x2 = x_vec4[x_v_base + 2];
+            vec4 x3 = x_vec4[x_v_base + 3];
+            vec4 x4 = x_vec4[x_v_base + 4];
+            vec4 x5 = x_vec4[x_v_base + 5];
+            vec4 x6 = x_vec4[x_v_base + 6];
+            vec4 x7 = x_vec4[x_v_base + 7];
+
+            vec4 sum_a = (x0 + x1) + (x2 + x3);
+            vec4 sum_b = (x4 + x5) + (x6 + x7);
+            vec4 sum_all = sum_a + sum_b;
+            float x_sum_half = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+
+            uint p0 = weights_u32[block_base + 1 + sub * 4 + 0];
+            uint p1 = weights_u32[block_base + 1 + sub * 4 + 1];
+            uint p2 = weights_u32[block_base + 1 + sub * 4 + 2];
+            uint p3 = weights_u32[block_base + 1 + sub * 4 + 3];
+
+            float inner_half = 
+                dot_p_with_2vec4(p0, x0, x1) +
+                dot_p_with_2vec4(p1, x2, x3) +
+                dot_p_with_2vec4(p2, x4, x5) +
+                dot_p_with_2vec4(p3, x6, x7);
+
+            block_dot = d_scale * inner_half + m_bias * x_sum_half;
+        } else if (tid < n_blocks) {
+            // 32 blocks (d_model = 2048): 1 thread per block
+            uint b = tid;
+            uint block_base = pc.weights_offset_u32 + row_idx * (n_blocks * 9) + b * 9;
+
+            uint meta = weights_u32[block_base];
+            vec2 dm = unpackHalf2x16(meta);
+            float d_scale = dm.x;
+            float m_bias = dm.y;
+
+            uint x_v_base = b * 16;
+            vec4 x0  = x_vec4[x_v_base + 0];
+            vec4 x1  = x_vec4[x_v_base + 1];
+            vec4 x2  = x_vec4[x_v_base + 2];
+            vec4 x3  = x_vec4[x_v_base + 3];
+            vec4 x4  = x_vec4[x_v_base + 4];
+            vec4 x5  = x_vec4[x_v_base + 5];
+            vec4 x6  = x_vec4[x_v_base + 6];
+            vec4 x7  = x_vec4[x_v_base + 7];
+            vec4 x8  = x_vec4[x_v_base + 8];
+            vec4 x9  = x_vec4[x_v_base + 9];
+            vec4 x10 = x_vec4[x_v_base + 10];
+            vec4 x11 = x_vec4[x_v_base + 11];
+            vec4 x12 = x_vec4[x_v_base + 12];
+            vec4 x13 = x_vec4[x_v_base + 13];
+            vec4 x14 = x_vec4[x_v_base + 14];
+            vec4 x15 = x_vec4[x_v_base + 15];
+
+            vec4 sum_a = (x0 + x1) + (x2 + x3);
+            vec4 sum_b = (x4 + x5) + (x6 + x7);
+            vec4 sum_c = (x8 + x9) + (x10 + x11);
+            vec4 sum_d = (x12 + x13) + (x14 + x15);
+            vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
+            float x_sum = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+
+            uint p0 = weights_u32[block_base + 1];
+            uint p1 = weights_u32[block_base + 2];
+            uint p2 = weights_u32[block_base + 3];
+            uint p3 = weights_u32[block_base + 4];
+            uint p4 = weights_u32[block_base + 5];
+            uint p5 = weights_u32[block_base + 6];
+            uint p6 = weights_u32[block_base + 7];
+            uint p7 = weights_u32[block_base + 8];
+
+            float inner = 
+                dot_p_with_2vec4(p0, x0, x1) +
+                dot_p_with_2vec4(p1, x2, x3) +
+                dot_p_with_2vec4(p2, x4, x5) +
+                dot_p_with_2vec4(p3, x6, x7) +
+                dot_p_with_2vec4(p4, x8, x9) +
+                dot_p_with_2vec4(p5, x10, x11) +
+                dot_p_with_2vec4(p6, x12, x13) +
+                dot_p_with_2vec4(p7, x14, x15);
+
+            block_dot = d_scale * inner + m_bias * x_sum;
+        }
+    } else {
+        // Dense FP32 fallback
+        uint row_base = pc.weights_offset_u32 + row_idx * pc.d_model;
+        for (uint i = tid; i < pc.d_model; i += gl_WorkGroupSize.x) {
+            uint xv_base = i / 4;
+            uint comp = i % 4;
+            vec4 xv = x_vec4[xv_base];
+            float x_val = (comp == 0) ? xv.x : ((comp == 1) ? xv.y : ((comp == 2) ? xv.z : xv.w));
+            block_dot += uintBitsToFloat(weights_u32[row_base + i]) * x_val;
+        }
+    }
+
+    // High-performance subgroup reduction
+    float wave_sum = subgroupAdd(block_dot);
+
+    if (subgroupElect()) {
+        s_reduction[gl_SubgroupID] = wave_sum;
+    }
+    barrier();
+
+    // Final scalar accumulation on thread 0
+    if (tid == 0) {
+        uint num_subgroups = gl_NumSubgroups;
+        float total_dot = 0.0;
+        for (uint s = 0; s < num_subgroups; s++) {
+            total_dot += s_reduction[s];
+        }
+
+        uint target_idx = pc.out_offset + row_idx;
+        if (pc.accumulate != 0u) {
+            y_out[target_idx] += total_dot * pc.routing_weight;
+        } else {
+            y_out[target_idx] = total_dot * pc.routing_weight;
+        }
+    }
+}

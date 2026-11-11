@@ -1,0 +1,29 @@
+[package]
+name = "versorc-runtime"
+version = "0.0.1"
+edition = "2021"
+authors = ["Versorc Contributors"]
+license = "Apache-2.0"
+description = "VersorC MoE Runtime: Quad-Attractor heterogeneous inference engine (dGPU + iGPU + CPU + versorc-libdis Remote Mesh), Qwen3-Next 46GB / DeepSeek-MoE, sparse Top-K routing, and KV cache."
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["moe", "runtime", "llm", "inference", "quad-attractor"]
+categories = ["science", "hardware-support", "algorithms"]
+
+[features]
+# MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
+moe = []
+# Legacy research artifact: ridge/ARX dynamic sparsity gate. Off = the archived path
+# refuses to be enabled at runtime instead of silently doing nothing.
+default = ["experimental_sparsity"]
+experimental_sparsity = []
+experimental_collapse = []
+
+[dependencies]
+versorc-core = { path = "../versorc-core", version = "0.0.1" }
+versorc-tiering = { path = "../versorc-tiering", version = "0.0.1" }
+versorc-libdis = { path = "../versorc-libdis", version = "0.0.1" }
+versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.0.1" }
+libc = "0.2"
+rayon = "1.10"

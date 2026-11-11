@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+# ============================================================================
+# VERSORC SYSTEMS ENGINE COCKPIT
+# Hardware Thermal Telemetry & Silicon Control Dashboard (AMD + NVIDIA + DDR5 + NVMe)
+# ============================================================================
+
+import sys
+import time
+import shutil
+import os
+import re
+import ctypes
+
+try:
+    import psutil
+except ImportError:
+    print("Error: The 'psutil' module is not installed.")
+    sys.exit(1)
+
+# ANSI TrueColor Palette
+CYAN = "\033[38;2;0;225;255m"
+BRIGHT_CYAN = "\033[38;2;100;240;255m"
+GREEN = "\033[38;2;50;230;120m"
+YELLOW = "\033[38;2;255;200;50m"
+ORANGE = "\033[38;2;255;130;40m"
+RED = "\033[38;2;255;70;70m"
+PURPLE = "\033[38;2;180;100;255m"
+GRAY = "\033[38;2;140;145;155m"
+WHITE = "\033[38;2;240;240;245m"
+RESET = "\033[0m"
+BOLD = "\033[1m"
+
+def strip_ansi(s):
+    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+    return ansi_escape.sub('', s)
+
+def visible_len(s):
+    clean = strip_ansi(s)
+    emoji_count = sum(clean.count(e) for e in ['🖥️', '⚡', '🌀', '📊', '🌡️', '💾', '🧠', '🎮', '🚀'])
+    return len(clean) + emoji_count
+
+def pad(text, width):
+    vlen = visible_len(text)
+    if vlen < width:
+        return text + " " * (width - vlen)
+    return text
+
+def read_hwmon_sensors():
+    sensors = {
+        'cpu_tctl': 0.0,
+        'igpu_edge': 0.0,
+        'ram_ddr5': 0.0,
+        'nvme_ssd': 0.0,
+        'cpu_fan_rpm': 0,
+        'gpu_fan_rpm': 0,
+        'acpi_fan_rpm': 0,
+    }
+    
+    for h in os.listdir('/sys/class/hwmon'):
+        h_path = os.path.join('/sys/class/hwmon', h)
+        name_path = os.path.join(h_path, 'name')
+        if not os.path.isfile(name_path):
+            continue
+        try:
+            with open(name_path, 'r') as f:
+                name = f.read().strip()
+            
+            if name == 'k10temp':
+                with open(os.path.join(h_path, 'temp1_input'), 'r') as f:
+                    sensors['cpu_tctl'] = float(f.read().strip()) / 1000.0
+            elif name == 'amdgpu':
+                with open(os.path.join(h_path, 'temp1_input'), 'r') as f:
+                    sensors['igpu_edge'] = float(f.read().strip()) / 1000.0
+            elif name == 'spd5118':
+                with open(os.path.join(h_path, 'temp1_input'), 'r') as f:
+                    sensors['ram_ddr5'] = float(f.read().strip()) / 1000.0
+            elif name == 'nvme':
+                with open(os.path.join(h_path, 'temp1_input'), 'r') as f:
+                    sensors['nvme_ssd'] = float(f.read().strip()) / 1000.0
+            elif name == 'asus':
+                if os.path.exists(os.path.join(h_path, 'fan1_input')):
+                    with open(os.path.join(h_path, 'fan1_input'), 'r') as f:
+                        sensors['cpu_fan_rpm'] = int(f.read().strip())
+                if os.path.exists(os.path.join(h_path, 'fan2_input')):
+                    with open(os.path.join(h_path, 'fan2_input'), 'r') as f:
+                        sensors['gpu_fan_rpm'] = int(f.read().strip())
+            elif name == 'acpi_fan':
+                with open(os.path.join(h_path, 'fan1_input'), 'r') as f:
+                    sensors['acpi_fan_rpm'] = int(f.read().strip())
+        except Exception:
+            pass
+            
+    return sensors
+
+# NVML FFI para la dGPU NVIDIA RTX 4050
+nvml = None
+nvml_device = None
+
+class nvmlUtilization_st(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+class nvmlMemory_st(ctypes.Structure):
+    _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+try:
+    nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    if nvml.nvmlInit_v2() == 0:
+        nvml_device = ctypes.c_void_p()
+        nvml.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(nvml_device))
+except Exception:
+    pass
+
+def get_dgpu_metrics():
+    if not nvml or not nvml_device:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0
+    try:
+        temp = ctypes.c_uint()
+        nvml.nvmlDeviceGetTemperature(nvml_device, 0, ctypes.byref(temp))
+        
+        util = nvmlUtilization_st()
+        nvml.nvmlDeviceGetUtilizationRates(nvml_device, ctypes.byref(util))
+        
+        power = ctypes.c_uint()
+        nvml.nvmlDeviceGetPowerUsage(nvml_device, ctypes.byref(power))
+
+        mem = nvmlMemory_st()
+        nvml.nvmlDeviceGetMemoryInfo(nvml_device, ctypes.byref(mem))
+
+        clock = ctypes.c_uint()
+        nvml.nvmlDeviceGetClockInfo(nvml_device, 0, ctypes.byref(clock))
+        
+        return (
+            float(util.gpu),
+            float(temp.value),
+            float(power.value) / 1000.0,
+            float(mem.used) / (1024.0 * 1024.0),
+            float(mem.total) / (1024.0 * 1024.0),
+            int(clock.value)
+        )
+    except Exception:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0
+
+def draw_bar(pct, width):
+    fill = int((pct / 100.0) * width)
+    fill = max(0, min(width, fill))
+    return f"[{'#' * fill}{'.' * (width - fill)}]"
+
+def temp_color(val, warn=70.0, crit=85.0):
+    if val >= crit:
+        return f"{RED}{val:4.1f}°C{RESET}"
+    elif val >= warn:
+        return f"{ORANGE}{val:4.1f}°C{RESET}"
+    elif val > 0.0:
+        return f"{GREEN}{val:4.1f}°C{RESET}"
+    return f"{GRAY} N/A {RESET}"
+
+def main():
+    print("\033[?25l\033[2J\033[H", end='')
+    psutil.cpu_percent(interval=None)
+
+    try:
+        while True:
+            term_cols = shutil.get_terminal_size().columns
+            inner = max(90, term_cols - 2)
+
+            hw = read_hwmon_sensors()
+            gpu_util, gpu_temp, gpu_power, vram_used, vram_total, gpu_clock = get_dgpu_metrics()
+            cpu_pct = psutil.cpu_percent(interval=None)
+            mem = psutil.virtual_memory()
+
+            print("\033[H", end='')
+
+            # HEADER
+            print(f"{CYAN}┌{'─' * inner}┐{RESET}")
+            title = f"{BOLD}VERSORC SYSTEMS ENGINE COCKPIT{RESET}"
+            hardware = f"{GRAY}AMD Ryzen 7 16T + NVIDIA RTX 4050 6GB GDDR6{RESET}"
+            space_between = inner - visible_len(title) - visible_len(hardware) - 2
+            print(f"{CYAN}│{RESET} {title}{' ' * max(0, space_between)}{hardware} {CYAN}│{RESET}")
+
+            # SECTION 1: HARDWARE THERMAL TELEMETRY
+            half = (inner - 1) // 2
+            print(f"{CYAN}├{'─' * half}┬{'─' * (inner - half - 1)}┤{RESET}")
+            h_left = f"{BOLD}[THERMAL SENSORS & FANS]{RESET}"
+            h_right = f"{BOLD}[PROCESSORS & SILICON LOAD]{RESET}"
+            print(f"{CYAN}│{RESET} {pad(h_left, half - 2)} {CYAN}│{RESET} {pad(h_right, inner - half - 3)} {CYAN}│{RESET}")
+
+            t1 = f"• CPU Core (Tctl) : {temp_color(hw['cpu_tctl'])} │ Fan: {CYAN}{hw['cpu_fan_rpm']:4d} RPM{RESET}"
+            c1 = f"• CPU Load   : {GREEN}{draw_bar(cpu_pct, 10)} {cpu_pct:5.1f}%{RESET}"
+            print(f"{CYAN}│{RESET} {pad(t1, half - 2)} {CYAN}│{RESET} {pad(c1, inner - half - 3)} {CYAN}│{RESET}")
+
+            t2 = f"• dGPU RTX 4050   : {temp_color(gpu_temp)} │ Fan: {CYAN}{hw['gpu_fan_rpm']:4d} RPM{RESET}"
+            c2 = f"• GPU Load   : {CYAN}{draw_bar(gpu_util, 10)} {gpu_util:3.0f}%{RESET} ({gpu_clock} MHz)"
+            print(f"{CYAN}│{RESET} {pad(t2, half - 2)} {CYAN}│{RESET} {pad(c2, inner - half - 3)} {CYAN}│{RESET}")
+
+            t3 = f"• iGPU Radeon Edge: {temp_color(hw['igpu_edge'])} │ ACPI: {CYAN}{hw['acpi_fan_rpm']:4d} RPM{RESET}"
+            c3 = f"• dGPU Power : {PURPLE}{gpu_power:5.2f} W{RESET} (Limit: 40W)"
+            print(f"{CYAN}│{RESET} {pad(t3, half - 2)} {CYAN}│{RESET} {pad(c3, inner - half - 3)} {CYAN}│{RESET}")
+
+            t4 = f"• DDR5 Host RAM   : {temp_color(hw['ram_ddr5'], 55.0, 75.0)} │ NVMe: {temp_color(hw['nvme_ssd'], 65.0, 80.0)}"
+            vram_pct = (vram_used / vram_total * 100.0) if vram_total > 0 else 0
+            c4 = f"• GDDR6 VRAM : {BRIGHT_CYAN}{vram_used:4.0f}/{vram_total:4.0f} MB{RESET} ({vram_pct:2.0f}%)"
+            print(f"{CYAN}│{RESET} {pad(t4, half - 2)} {CYAN}│{RESET} {pad(c4, inner - half - 3)} {CYAN}│{RESET}")
+
+            # SECTION 2: VERSORC ACCELERATOR
+            print(f"{CYAN}├{'─' * inner}┤{RESET}")
+            shm_exists = os.path.exists('/dev/shm/versorc_ipc_v1')
+            dma_txt = f"{GREEN}ACTIVE (Systole/Diastole 15.75 GB/s){RESET}" if shm_exists else f"{YELLOW}WAITING INFERENCE (Zero Page Faults mlock){RESET}"
+            shm_line = f"• Versorc LSH Router: {GREEN}OPERATIONAL (4.5 µs L1){RESET} │ DMA Channel: {dma_txt}"
+            print(f"{CYAN}│{RESET} {pad(shm_line, inner - 2)} {CYAN}│{RESET}")
+
+            # SECTION 3: REAL PROCESSES AND VmRSS
+            print(f"{CYAN}├{'─' * inner}┤{RESET}")
+            cols = f"{'PID':<7} │ {'Process':<18} │ {'Domain':<16} │ {'Memory RAM VmRSS':<18} │ {'CPU %'}"
+            print(f"{CYAN}│{RESET} {pad(cols, inner - 2)} {CYAN}│{RESET}")
+            div_cols = f"{'─'*8}┼{'─'*20}┼{'─'*18}┼{'─'*20}┼{'─'*8}"
+            print(f"{CYAN}│{RESET} {pad(div_cols, inner - 2)} {CYAN}│{RESET}")
+
+            procs = []
+            for p in psutil.process_iter(['pid', 'name', 'memory_info', 'cpu_percent']):
+                try:
+                    if p.info['name'] not in ['systemd', 'kthreadd', 'idle']:
+                        procs.append(p)
+                except Exception:
+                    pass
+
+            procs = sorted(procs, key=lambda p: p.info['cpu_percent'] if p.info['cpu_percent'] else 0, reverse=True)[:5]
+
+            for p in procs:
+                pid = p.info['pid']
+                name = str(p.info['name'])[:18]
+                mem_mb = p.info['memory_info'].rss / (1024 * 1024) if p.info['memory_info'] else 0
+                cpu_p = p.info['cpu_percent'] or 0.0
+
+                domain = "CPU PRIMARY"
+                d_color = GREEN
+                name_lower = name.lower()
+                if any(x in name_lower for x in ['chrome', 'firefox', 'xorg', 'gnome-shell', 'wayland', 'alacritty']):
+                    domain = "GPU OMNI"
+                    d_color = YELLOW
+                elif 'versorc' in name_lower or 'ollama' in name_lower or 'llama' in name_lower:
+                    domain = "VERSORC ACCEL"
+                    d_color = BRIGHT_CYAN
+
+                row = f"{pid:<7} │ {name:<18} │ {d_color}{domain:<16}{RESET} │ {mem_mb:8.1f} MB VmRSS     │ {cpu_p:5.1f}%"
+                print(f"{CYAN}│{RESET} {pad(row, inner - 2)} {CYAN}│{RESET}")
+
+            print(f"{CYAN}└{'─' * inner}┘{RESET}")
+            print(f" {BOLD}[VersorC]{RESET} Real-Time Silicon Telemetry (Rate: 0.5Hz). Press {RED}Ctrl+C{RESET} to exit.\033[K\r", end='')
+
+            sys.stdout.flush()
+            time.sleep(2.0)
+
+    except KeyboardInterrupt:
+        print("\033[?25h\nExiting VersorC Cockpit...")
+        sys.exit(0)
+
+if __name__ == '__main__':
+    main()

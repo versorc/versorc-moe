@@ -1,0 +1,161 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN MOE PRIMITIVE: FUSED ROUTER GEMV + SOFTMAX + TOP-K SELECTION
+// License: Apache-2.0
+//
+// Evaluates router logits (n_experts x d_model FP32), computes exact Softmax,
+// selects top_k experts with deterministic tie-breaking, and writes the
+// active expert table (gate/up/down u32 offsets + scaled routing weights) in VRAM.
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint d_model;
+    uint n_experts;
+    uint top_k;
+    uint norm_topk_prob;
+    float routed_scale;
+    uint gate_u32_len;
+    uint up_u32_len;
+} pc;
+
+layout(std430, binding = 0) readonly buffer RouterWeights {
+    vec4 router_vec4[];
+};
+
+layout(std430, binding = 1) readonly buffer InputNormed {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) readonly buffer ExpertSlotTable {
+    uint slot_u32_offsets[];
+};
+
+layout(std430, binding = 3) writeonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 4) writeonly buffer TraceExpertIds {
+    uint trace_ids[];
+};
+
+shared vec4 s_x[512];
+shared float s_part[128][4];
+shared float s_logits[128];
+shared float s_probs[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint d_vec4 = pc.d_model / 4u;
+
+    // 1. Cooperative preload of normalized input vector x into L1 shared memory
+    for (uint i = tid; i < d_vec4; i += 256u) {
+        s_x[i] = x_vec4[i];
+    }
+    barrier();
+
+    // 2. Coalesced 32-lane warp dot product (1 warp per expert, 8 warps per workgroup)
+    uint lane = tid & 31u;
+    uint warp_id = tid >> 5u;
+    uint layer_router_base = pc.layer_idx * pc.n_experts * d_vec4;
+
+    if (gl_SubgroupSize == 32u) {
+        for (uint e = warp_id; e < pc.n_experts; e += 8u) {
+            uint row_base = layer_router_base + e * d_vec4;
+            float acc = 0.0;
+            for (uint i = lane; i < d_vec4; i += 32u) {
+                vec4 r = router_vec4[row_base + i];
+                vec4 xv = s_x[i];
+                acc += dot(r, xv);
+            }
+            float sum = subgroupAdd(acc);
+            if (lane == 0u) {
+                s_logits[e] = sum;
+            }
+        }
+    } else {
+        uint sub = tid & 3u;
+        uint chunk = d_vec4 / 4u;
+        uint start = sub * chunk;
+        uint end = (sub == 3u) ? d_vec4 : (start + chunk);
+        for (uint e = tid >> 2u; e < pc.n_experts; e += 64u) {
+            uint row_base = layer_router_base + e * d_vec4;
+            float acc = 0.0;
+            for (uint i = start; i < end; i++) {
+                vec4 r = router_vec4[row_base + i];
+                vec4 xv = s_x[i];
+                acc += (r.x * xv.x + r.y * xv.y) + (r.z * xv.z + r.w * xv.w);
+            }
+            s_part[e][sub] = acc;
+        }
+        barrier();
+        if (tid < pc.n_experts) {
+            s_logits[tid] = (s_part[tid][0] + s_part[tid][1]) + (s_part[tid][2] + s_part[tid][3]);
+        }
+    }
+    barrier();
+
+    // 3. Softmax & Top-K Selection on thread 0
+    if (tid == 0u) {
+        float max_l = -1e30;
+        for (uint e = 0u; e < pc.n_experts; e++) {
+            max_l = max(max_l, s_logits[e]);
+        }
+
+        float total = 0.0;
+        for (uint e = 0u; e < pc.n_experts; e++) {
+            float p = exp(s_logits[e] - max_l);
+            s_probs[e] = p;
+            total += p;
+        }
+
+        float inv_total = (total > 0.0) ? (1.0 / total) : 0.0;
+        for (uint e = 0u; e < pc.n_experts; e++) {
+            s_probs[e] *= inv_total;
+        }
+
+        uint chosen_idx[16];
+        float chosen_prob[16];
+        float top_sum = 0.0;
+
+        for (uint k = 0u; k < pc.top_k; k++) {
+            uint best_e = 0u;
+            float best_p = -1.0;
+            for (uint e = 0u; e < pc.n_experts; e++) {
+                float p = s_probs[e];
+                if (p > best_p) {
+                    best_p = p;
+                    best_e = e;
+                }
+            }
+            chosen_idx[k] = best_e;
+            chosen_prob[k] = best_p;
+            top_sum += best_p;
+            s_probs[best_e] = -2.0; // Mark as selected
+        }
+
+        float norm_factor = pc.routed_scale;
+        if (pc.norm_topk_prob != 0u && top_sum > 0.0) {
+            norm_factor = pc.routed_scale / top_sum;
+        }
+
+        uint trace_base = pc.layer_idx * pc.top_k;
+        uint slot_table_base = pc.layer_idx * pc.n_experts;
+
+        for (uint k = 0u; k < pc.top_k; k++) {
+            uint e = chosen_idx[k];
+            float w = chosen_prob[k] * norm_factor;
+            uint g_off = slot_u32_offsets[slot_table_base + e];
+            uint u_off = g_off + pc.gate_u32_len;
+            uint d_off = u_off + pc.up_u32_len;
+
+            active_experts[k] = uvec4(g_off, u_off, d_off, floatBitsToUint(w));
+            trace_ids[trace_base + k] = e;
+        }
+    }
+}

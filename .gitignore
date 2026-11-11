@@ -1,0 +1,54 @@
+# Build artifacts
+target/
+**/target/
+# verify_moe.sh keeps the moe feature set in its own dir (cargo 6313 isolation)
+target-moe/
+# verify_moe.sh -D warnings check dirs (check-only artifacts, kept apart for the same reason)
+target-warn/
+target-warn-moe/
+/build/
+**/*.rs.bk
+
+# Model weights and compiled artifacts (large, regenerable)
+/models/*
+!/models/README.md
+!/models/.gitkeep
+*.gguf
+*.nrtr
+*.nmono
+*.vsc
+*.vrc
+
+# Generated benchmark data (regenerate with routing_dump_acts)
+/scratch/acts/
+/scratch/*.log
+
+# Third-party reference material (copyrighted PDFs/books; do not redistribute)
+/literature/*
+!/literature/README.md
+!/literature/.gitkeep
+*.pdf
+
+# Stray build output
+/-
+
+# Backups
+*.tgz
+*.zip
+
+# scratch: keep sources only, ignore compiled test executables and data
+/scratch/*
+!/scratch/*.c
+!/scratch/*.h
+!/scratch/*.py
+!/scratch/*.rs
+!/scratch/*.sh
+!/scratch/*.txt
+
+# local build artifacts (python .so staging)
+build/
+
+# Runtime telemetry and inference audit logs
+/audit/
+**/audit/inference_audit.jsonl
+*.jsonl

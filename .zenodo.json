@@ -1,0 +1,56 @@
+{
+  "title": "VersorC MoE: Modular Local and Distributed Mixture-of-Experts Inference Engine",
+  "description": "<p><b>VersorC MoE (<code>versorc-moe</code>)</b> is a modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. It comprises a cross-platform Vulkan 1.3 and SIMD compute runtime, a four-tier physical memory manager (<code>PhysicalTierStore</code>) for out-of-core execution, an ahead-of-time model compiler (<code>.gguf</code> to <code>.vrc</code>), a 64-bit peer-to-peer distributed wire protocol (<code>versorc-libdis</code>), C/Python bindings, and an OpenAI/Ollama-compatible HTTP server.</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "Apache-2.0",
+  "creators": [
+    {
+      "name": "VersorC Contributors",
+      "affiliation": "VersorC Research"
+    }
+  ],
+  "keywords": [
+    "mixture-of-experts",
+    "llm-inference",
+    "quantization",
+    "distributed-computing",
+    "rust",
+    "vulkan",
+    "avx2",
+    "kanerva-sparse-memory",
+    "thermodynamic-tiering"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/versorc/versorc-moe",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "10.1007/978-1-4757-6568-7",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.1007/s12559-009-9009-8",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "2402.04396",
+      "relation": "cites",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "2312.12456",
+      "relation": "cites",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "2310.17157",
+      "relation": "cites",
+      "scheme": "arxiv"
+    }
+  ]
+}

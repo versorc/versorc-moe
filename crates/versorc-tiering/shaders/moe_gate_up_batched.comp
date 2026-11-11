@@ -1,0 +1,157 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN MOE PRIMITIVE: BATCHED MULTI-EXPERT GATE + UP GEMV SHADER
+// License: Apache-2.0
+//
+// Evaluates both Gate and Up projections across all top_k active experts
+// simultaneously in a single 3D dispatch:
+//   gl_WorkGroupID.x = row_group (4 rows per workgroup)
+//   gl_WorkGroupID.y = active expert index k (0..top_k-1)
+//   gl_WorkGroupID.z = projection selector (0 = Gate, 1 = Up)
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_ff;
+    uint top_k;
+    uint _pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ArenaWeights {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) readonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 3) writeonly buffer GateOutput {
+    float gate_out[];
+};
+
+layout(std430, binding = 4) writeonly buffer UpOutput {
+    float up_out[];
+};
+
+shared vec4 s_x[512];
+shared float s_x_sum[32];
+shared float s_fallback[4][32];
+
+float dot_p_with_2vec4(uint p, vec4 v0, vec4 v1) {
+    vec4 q0 = vec4(
+        float(p & 0x0Fu),
+        float((p >> 4) & 0x0Fu),
+        float((p >> 8) & 0x0Fu),
+        float((p >> 12) & 0x0Fu)
+    );
+    vec4 q1 = vec4(
+        float((p >> 16) & 0x0Fu),
+        float((p >> 20) & 0x0Fu),
+        float((p >> 24) & 0x0Fu),
+        float((p >> 28) & 0x0Fu)
+    );
+    return dot(q0, v0) + dot(q1, v1);
+}
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + b;
+
+    uint k = gl_WorkGroupID.y;
+    uint is_up = gl_WorkGroupID.z;
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+
+    // 1. Cooperative load of x into shared memory
+    for (uint i = linear_tid; i < n_vec4; i += 128u) {
+        s_x[i] = x_vec4[i];
+    }
+    barrier();
+
+    // 2. Cooperative precomputation of block sums x_sum[0..n_blocks]
+    if (linear_tid < n_blocks) {
+        uint base = linear_tid * 16u;
+        vec4 sum_a = (s_x[base + 0u] + s_x[base + 1u]) + (s_x[base + 2u] + s_x[base + 3u]);
+        vec4 sum_b = (s_x[base + 4u] + s_x[base + 5u]) + (s_x[base + 6u] + s_x[base + 7u]);
+        vec4 sum_c = (s_x[base + 8u] + s_x[base + 9u]) + (s_x[base + 10u] + s_x[base + 11u]);
+        vec4 sum_d = (s_x[base + 12u] + s_x[base + 13u]) + (s_x[base + 14u] + s_x[base + 15u]);
+        vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
+        s_x_sum[linear_tid] = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+    }
+    barrier();
+
+    uvec4 exp_info = active_experts[k];
+    uint weights_offset_u32 = (is_up == 0u) ? exp_info.x : exp_info.y;
+
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    float block_dot = 0.0;
+
+    if (row_idx < pc.n_ff && b < n_blocks) {
+        uint block_base = weights_offset_u32 + row_idx * (n_blocks * 9u) + b * 9u;
+
+        uint meta = weights_u32[block_base];
+        vec2 dm = unpackHalf2x16(meta);
+        float d_scale = dm.x;
+        float m_bias = dm.y;
+
+        uint xv_base = b * 16u;
+        uint p0 = weights_u32[block_base + 1u];
+        uint p1 = weights_u32[block_base + 2u];
+        uint p2 = weights_u32[block_base + 3u];
+        uint p3 = weights_u32[block_base + 4u];
+        uint p4 = weights_u32[block_base + 5u];
+        uint p5 = weights_u32[block_base + 6u];
+        uint p6 = weights_u32[block_base + 7u];
+        uint p7 = weights_u32[block_base + 8u];
+
+        float inner =
+            dot_p_with_2vec4(p0, s_x[xv_base + 0u],  s_x[xv_base + 1u]) +
+            dot_p_with_2vec4(p1, s_x[xv_base + 2u],  s_x[xv_base + 3u]) +
+            dot_p_with_2vec4(p2, s_x[xv_base + 4u],  s_x[xv_base + 5u]) +
+            dot_p_with_2vec4(p3, s_x[xv_base + 6u],  s_x[xv_base + 7u]) +
+            dot_p_with_2vec4(p4, s_x[xv_base + 8u],  s_x[xv_base + 9u]) +
+            dot_p_with_2vec4(p5, s_x[xv_base + 10u], s_x[xv_base + 11u]) +
+            dot_p_with_2vec4(p6, s_x[xv_base + 12u], s_x[xv_base + 13u]) +
+            dot_p_with_2vec4(p7, s_x[xv_base + 14u], s_x[xv_base + 15u]);
+
+        block_dot = d_scale * inner + m_bias * s_x_sum[b];
+    }
+
+    uint out_idx = k * pc.n_ff + row_idx;
+
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(block_dot);
+        if (b == 0u && row_idx < pc.n_ff) {
+            if (is_up == 0u) {
+                gate_out[out_idx] = total_dot;
+            } else {
+                up_out[out_idx] = total_dot;
+            }
+        }
+    } else {
+        s_fallback[warp_y][b] = block_dot;
+        barrier();
+        if (b == 0u && row_idx < pc.n_ff) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < n_blocks; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            if (is_up == 0u) {
+                gate_out[out_idx] = total_dot;
+            } else {
+                up_out[out_idx] = total_dot;
+            }
+        }
+    }
+}

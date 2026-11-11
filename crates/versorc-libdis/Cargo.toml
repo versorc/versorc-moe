@@ -1,0 +1,19 @@
+[package]
+name = "versorc-libdis"
+version = "0.0.1"
+edition = "2021"
+authors = ["Versorc Contributors"]
+license = "Apache-2.0"
+description = "Standalone Universal 64-bit P2P Distributed Compute & MoE Wire Engine (VMOE Protocol, Inline ASM Kernels, Persistent Low-Latency Socket Pool, and Organic Bottleneck Auditor)"
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["p2p", "distributed", "moe", "networking", "wire-protocol"]
+categories = ["network-programming", "concurrency", "asynchronous"]
+
+[dependencies]
+bytemuck = { version = "1.18", features = ["derive"] }
+parking_lot = "0.12"
+rayon = "1.10"
+libc = "0.2"
+blake3 = "1.5"

@@ -1,0 +1,704 @@
+[
+  {
+    "timestamp": "2026-11-04T17:44:18Z",
+    "model_name": "deepseek-moe-16b-base-q4_k_m.gguf",
+    "total_layers": 28,
+    "routed_layers": 27,
+    "experts_per_layer": 64,
+    "total_expert_pool": 1728,
+    "top_k": 6,
+    "prompts_evaluated_count": 10,
+    "total_tokens_evaluated": 20,
+    "elapsed_total_secs": 587.067764626,
+    "cumulative_unique_experts": 1558,
+    "global_expert_coverage_pct": 90.16203703703704,
+    "slru_pool_hit_rate_pct": 87.79397799005643,
+    "total_slru_hits": 31432,
+    "total_slru_fetches": 4370,
+    "total_major_page_faults": 833873,
+    "domain_summaries": [
+      {
+        "category": "Bioquimica_Esteroides",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 963,
+        "domain_coverage_pct": 55.729166666666664,
+        "avg_retention_pct": 23.806422335733668,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03915559445701802
+      },
+      {
+        "category": "Derecho_Patentes",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1082,
+        "domain_coverage_pct": 62.61574074074075,
+        "avg_retention_pct": 20.72605488285721,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03933297767745613
+      },
+      {
+        "category": "Filosofia_Epistemologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 934,
+        "domain_coverage_pct": 54.05092592592593,
+        "avg_retention_pct": 22.09010944163003,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.04042953724351429
+      },
+      {
+        "category": "Finanzas_Criptografia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1096,
+        "domain_coverage_pct": 63.42592592592593,
+        "avg_retention_pct": 19.741581506688675,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.02526646601047156
+      },
+      {
+        "category": "Fisica_Cuantica",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1014,
+        "domain_coverage_pct": 58.68055555555556,
+        "avg_retention_pct": 23.13506455127268,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.035769280712556716
+      },
+      {
+        "category": "Linguistica_Semiotica",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1037,
+        "domain_coverage_pct": 60.01157407407407,
+        "avg_retention_pct": 25.561042731033023,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03584332202689528
+      },
+      {
+        "category": "Literatura_Poesia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1061,
+        "domain_coverage_pct": 61.40046296296296,
+        "avg_retention_pct": 21.207408976555232,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03508737688792138
+      },
+      {
+        "category": "Matematicas_Topologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1076,
+        "domain_coverage_pct": 62.268518518518526,
+        "avg_retention_pct": 22.07711509313876,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03147182837980342
+      },
+      {
+        "category": "Medicina_Fisiopatologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1040,
+        "domain_coverage_pct": 60.18518518518518,
+        "avg_retention_pct": 21.99050698833747,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03092044037180964
+      },
+      {
+        "category": "Sistemas_Rust",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 934,
+        "domain_coverage_pct": 54.05092592592593,
+        "avg_retention_pct": 25.563410780253093,
+        "pool_hit_rate_pct": 87.79397799005643,
+        "avg_tok_per_sec": 0.03517833594402423
+      }
+    ],
+    "domain_names": [
+      "Bioquimica_Esteroides",
+      "Derecho_Patentes",
+      "Filosofia_Epistemologia",
+      "Finanzas_Criptografia",
+      "Fisica_Cuantica",
+      "Linguistica_Semiotica",
+      "Literatura_Poesia",
+      "Matematicas_Topologia",
+      "Medicina_Fisiopatologia",
+      "Sistemas_Rust"
+    ],
+    "jaccard_matrix": [
+      [
+        1.0,
+        0.6693877551020408,
+        0.7074707470747075,
+        0.6658576051779935,
+        0.6811224489795918,
+        0.6366612111292962,
+        0.6468673718470301,
+        0.6536901865369019,
+        0.7341991341991342,
+        0.6381692573402418
+      ],
+      [
+        0.6693877551020408,
+        1.0,
+        0.6842105263157895,
+        0.6638655462184874,
+        0.6595407759303247,
+        0.689792663476874,
+        0.6834249803613511,
+        0.637329286798179,
+        0.6801266825019794,
+        0.6310679611650486
+      ],
+      [
+        0.7074707470747075,
+        0.6842105263157895,
+        1.0,
+        0.6721581548599671,
+        0.6865800865800866,
+        0.6717557251908397,
+        0.6750629722921915,
+        0.654320987654321,
+        0.7031924072476272,
+        0.6385964912280702
+      ],
+      [
+        0.6658576051779935,
+        0.6638655462184874,
+        0.6721581548599671,
+        1.0,
+        0.7309269893355209,
+        0.6768867924528302,
+        0.6592307692307692,
+        0.6811145510835913,
+        0.6468774094063223,
+        0.6530944625407166
+      ],
+      [
+        0.6811224489795918,
+        0.6595407759303247,
+        0.6865800865800866,
+        0.7309269893355209,
+        1.0,
+        0.6922442244224423,
+        0.6938775510204082,
+        0.6693290734824281,
+        0.6891447368421053,
+        0.6139188069594035
+      ],
+      [
+        0.6366612111292962,
+        0.689792663476874,
+        0.6717557251908397,
+        0.6768867924528302,
+        0.6922442244224423,
+        1.0,
+        0.6677265500794912,
+        0.6611635220125787,
+        0.6629303442754203,
+        0.6168990976210008
+      ],
+      [
+        0.6468673718470301,
+        0.6834249803613511,
+        0.6750629722921915,
+        0.6592307692307692,
+        0.6938775510204082,
+        0.6677265500794912,
+        1.0,
+        0.6337920489296636,
+        0.6875502008032128,
+        0.6036977491961415
+      ],
+      [
+        0.6536901865369019,
+        0.637329286798179,
+        0.654320987654321,
+        0.6811145510835913,
+        0.6693290734824281,
+        0.6611635220125787,
+        0.6337920489296636,
+        1.0,
+        0.6289453425712086,
+        0.6408163265306123
+      ],
+      [
+        0.7341991341991342,
+        0.6801266825019794,
+        0.7031924072476272,
+        0.6468774094063223,
+        0.6891447368421053,
+        0.6629303442754203,
+        0.6875502008032128,
+        0.6289453425712086,
+        1.0,
+        0.6167076167076168
+      ],
+      [
+        0.6381692573402418,
+        0.6310679611650486,
+        0.6385964912280702,
+        0.6530944625407166,
+        0.6139188069594035,
+        0.6168990976210008,
+        0.6036977491961415,
+        0.6408163265306123,
+        0.6167076167076168,
+        1.0
+      ]
+    ],
+    "detected_bottlenecks": [
+      "NVMe Storage I/O Starvation: 41693.7 major page faults per token indicate synchronous disk reading stalls.",
+      "Broad Multi-Domain Activation: 90.2% of expert pool engaged dynamically across tested domains."
+    ],
+    "host_ram_headroom_mb": 1400.26171875,
+    "passed_safety_guard": true,
+    "all_passed": true
+  },
+  {
+    "timestamp": "2026-11-04T18:01:20.380566332+00:00",
+    "model_name": "Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+    "total_layers": 48,
+    "routed_layers": 48,
+    "experts_per_layer": 512,
+    "total_expert_pool": 24576,
+    "top_k": 10,
+    "prompts_evaluated_count": 2,
+    "total_tokens_evaluated": 4,
+    "elapsed_total_secs": 56.149106413,
+    "cumulative_unique_experts": 5017,
+    "global_expert_coverage_pct": 20.414225260416664,
+    "slru_pool_hit_rate_pct": 73.86979166666666,
+    "total_slru_hits": 14183,
+    "total_slru_fetches": 5017,
+    "total_major_page_faults": 0,
+    "domain_summaries": [
+      {
+        "category": "Bioquimica_Esteroides",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3159,
+        "domain_coverage_pct": 12.85400390625,
+        "avg_retention_pct": 32.07878330538652,
+        "pool_hit_rate_pct": 73.86979166666666,
+        "avg_tok_per_sec": 0.15505952411948137
+      },
+      {
+        "category": "Derecho_Patentes",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3481,
+        "domain_coverage_pct": 14.164225260416666,
+        "avg_retention_pct": 29.70305898542799,
+        "pool_hit_rate_pct": 73.86979166666666,
+        "avg_tok_per_sec": 0.04628827771258738
+      }
+    ],
+    "domain_names": [
+      "Bioquimica_Esteroides",
+      "Derecho_Patentes"
+    ],
+    "jaccard_matrix": [
+      [
+        1.0,
+        0.32350009966115206
+      ],
+      [
+        0.32350009966115206,
+        1.0
+      ]
+    ],
+    "detected_bottlenecks": [
+      "Broad Multi-Domain Activation: 20.4% of expert pool engaged dynamically across tested domains."
+    ],
+    "host_ram_headroom_mb": 1648.6171875,
+    "passed_safety_guard": true,
+    "all_passed": true
+  },
+  {
+    "timestamp": "2026-11-04T18:25:07.018410368+00:00",
+    "model_name": "Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+    "total_layers": 48,
+    "routed_layers": 48,
+    "experts_per_layer": 512,
+    "total_expert_pool": 24576,
+    "top_k": 10,
+    "prompts_evaluated_count": 10,
+    "total_tokens_evaluated": 20,
+    "elapsed_total_secs": 776.500023172,
+    "cumulative_unique_experts": 11741,
+    "global_expert_coverage_pct": 47.77425130208333,
+    "slru_pool_hit_rate_pct": 82.74240654205607,
+    "total_slru_hits": 84993,
+    "total_slru_fetches": 17727,
+    "total_major_page_faults": 0,
+    "domain_summaries": [
+      {
+        "category": "Bioquimica_Esteroides",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3159,
+        "domain_coverage_pct": 12.85400390625,
+        "avg_retention_pct": 32.07878330538652,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.1811540281515992
+      },
+      {
+        "category": "Derecho_Patentes",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3481,
+        "domain_coverage_pct": 14.164225260416666,
+        "avg_retention_pct": 29.70305898542799,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.04429916726864373
+      },
+      {
+        "category": "Filosofia_Epistemologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3591,
+        "domain_coverage_pct": 14.61181640625,
+        "avg_retention_pct": 26.797641148358565,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.022286315886033817
+      },
+      {
+        "category": "Finanzas_Criptografia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3523,
+        "domain_coverage_pct": 14.335123697916666,
+        "avg_retention_pct": 33.77329638629686,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.023017961556314515
+      },
+      {
+        "category": "Fisica_Cuantica",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3421,
+        "domain_coverage_pct": 13.920084635416666,
+        "avg_retention_pct": 29.626902441378228,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.02812279440182703
+      },
+      {
+        "category": "Linguistica_Semiotica",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3781,
+        "domain_coverage_pct": 15.384928385416666,
+        "avg_retention_pct": 28.883104432138097,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.019197174236031934
+      },
+      {
+        "category": "Literatura_Poesia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3216,
+        "domain_coverage_pct": 13.0859375,
+        "avg_retention_pct": 34.494589338302475,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.03017884711810617
+      },
+      {
+        "category": "Matematicas_Topologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3122,
+        "domain_coverage_pct": 12.703450520833334,
+        "avg_retention_pct": 35.49513226736808,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.02294655497559166
+      },
+      {
+        "category": "Medicina_Fisiopatologia",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3418,
+        "domain_coverage_pct": 13.907877604166666,
+        "avg_retention_pct": 29.73416234204711,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.020071068900624323
+      },
+      {
+        "category": "Sistemas_Rust",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3401,
+        "domain_coverage_pct": 13.838704427083334,
+        "avg_retention_pct": 24.004735063656504,
+        "pool_hit_rate_pct": 82.74240654205607,
+        "avg_tok_per_sec": 0.017388563497731876
+      }
+    ],
+    "domain_names": [
+      "Bioquimica_Esteroides",
+      "Derecho_Patentes",
+      "Filosofia_Epistemologia",
+      "Finanzas_Criptografia",
+      "Fisica_Cuantica",
+      "Linguistica_Semiotica",
+      "Literatura_Poesia",
+      "Matematicas_Topologia",
+      "Medicina_Fisiopatologia",
+      "Sistemas_Rust"
+    ],
+    "jaccard_matrix": [
+      [
+        1.0,
+        0.32350009966115206,
+        0.34328358208955223,
+        0.2992416877308964,
+        0.3648620618129018,
+        0.30255255255255253,
+        0.3526416295353278,
+        0.2599799398194584,
+        0.4726824899238693,
+        0.2905764312413929
+      ],
+      [
+        0.32350009966115206,
+        1.0,
+        0.3809802772895919,
+        0.31753197893152746,
+        0.2981004325747602,
+        0.35384041759880686,
+        0.4197583209667161,
+        0.23328352633545013,
+        0.33779329067287184,
+        0.2865956253505328
+      ],
+      [
+        0.34328358208955223,
+        0.3809802772895919,
+        1.0,
+        0.3448015122873346,
+        0.3597052549932131,
+        0.4174197269755816,
+        0.4072772379574116,
+        0.2682788588702059,
+        0.33048595292331057,
+        0.29769858945805494
+      ],
+      [
+        0.2992416877308964,
+        0.31753197893152746,
+        0.3448015122873346,
+        1.0,
+        0.4472696957065444,
+        0.3091951962717333,
+        0.27632575757575756,
+        0.2915451895043732,
+        0.30200712811855185,
+        0.3489187609585038
+      ],
+      [
+        0.3648620618129018,
+        0.2981004325747602,
+        0.3597052549932131,
+        0.4472696957065444,
+        1.0,
+        0.30707803992740473,
+        0.3046982504423039,
+        0.33995494573008395,
+        0.35345339402335246,
+        0.32801245863344364
+      ],
+      [
+        0.30255255255255253,
+        0.35384041759880686,
+        0.4174197269755816,
+        0.3091951962717333,
+        0.30707803992740473,
+        1.0,
+        0.36420354844999026,
+        0.27220788794692224,
+        0.30986171761280934,
+        0.2852541159627774
+      ],
+      [
+        0.3526416295353278,
+        0.4197583209667161,
+        0.4072772379574116,
+        0.27632575757575756,
+        0.3046982504423039,
+        0.36420354844999026,
+        1.0,
+        0.24177115987460815,
+        0.35609157808667213,
+        0.28286157425358666
+      ],
+      [
+        0.2599799398194584,
+        0.23328352633545013,
+        0.2682788588702059,
+        0.2915451895043732,
+        0.33995494573008395,
+        0.27220788794692224,
+        0.24177115987460815,
+        1.0,
+        0.23466112894090996,
+        0.2609704233520201
+      ],
+      [
+        0.4726824899238693,
+        0.33779329067287184,
+        0.33048595292331057,
+        0.30200712811855185,
+        0.35345339402335246,
+        0.30986171761280934,
+        0.35609157808667213,
+        0.23466112894090996,
+        1.0,
+        0.2991045913507335
+      ],
+      [
+        0.2905764312413929,
+        0.2865956253505328,
+        0.29769858945805494,
+        0.3489187609585038,
+        0.32801245863344364,
+        0.2852541159627774,
+        0.28286157425358666,
+        0.2609704233520201,
+        0.2991045913507335,
+        1.0
+      ]
+    ],
+    "detected_bottlenecks": [
+      "Broad Multi-Domain Activation: 47.8% of expert pool engaged dynamically across tested domains."
+    ],
+    "host_ram_headroom_mb": 2371.98828125,
+    "passed_safety_guard": true,
+    "all_passed": true
+  },
+  {
+    "timestamp": "2026-11-04T20:03:49.042923155+00:00",
+    "model_name": "Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+    "total_layers": 48,
+    "routed_layers": 48,
+    "experts_per_layer": 512,
+    "total_expert_pool": 24576,
+    "top_k": 10,
+    "prompts_evaluated_count": 2,
+    "total_tokens_evaluated": 4,
+    "elapsed_total_secs": 1344.015682685,
+    "cumulative_unique_experts": 5017,
+    "global_expert_coverage_pct": 20.414225260416664,
+    "slru_pool_hit_rate_pct": 73.86979166666666,
+    "total_slru_hits": 14183,
+    "total_slru_fetches": 5017,
+    "total_major_page_faults": 0,
+    "domain_summaries": [
+      {
+        "category": "Bioquimica_Esteroides",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3159,
+        "domain_coverage_pct": 12.85400390625,
+        "avg_retention_pct": 32.07878330538652,
+        "pool_hit_rate_pct": 73.86979166666666,
+        "avg_tok_per_sec": 0.0033736899063568243
+      },
+      {
+        "category": "Derecho_Patentes",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 3481,
+        "domain_coverage_pct": 14.164225260416666,
+        "avg_retention_pct": 29.70305898542799,
+        "pool_hit_rate_pct": 73.86979166666666,
+        "avg_tok_per_sec": 0.002662815973216959
+      }
+    ],
+    "domain_names": [
+      "Bioquimica_Esteroides",
+      "Derecho_Patentes"
+    ],
+    "jaccard_matrix": [
+      [
+        1.0,
+        0.32350009966115206
+      ],
+      [
+        0.32350009966115206,
+        1.0
+      ]
+    ],
+    "detected_bottlenecks": [
+      "Broad Multi-Domain Activation: 20.4% of expert pool engaged dynamically across tested domains."
+    ],
+    "host_ram_headroom_mb": 1902.921875,
+    "passed_safety_guard": true,
+    "all_passed": true
+  },
+  {
+    "timestamp": "2026-11-04T20:42:36.225095698+00:00",
+    "model_name": "deepseek-moe-16b-base-q4_k_m.gguf",
+    "total_layers": 28,
+    "routed_layers": 27,
+    "experts_per_layer": 64,
+    "total_expert_pool": 1728,
+    "top_k": 6,
+    "prompts_evaluated_count": 2,
+    "total_tokens_evaluated": 4,
+    "elapsed_total_secs": 30.176051629,
+    "cumulative_unique_experts": 1225,
+    "global_expert_coverage_pct": 70.89120370370371,
+    "slru_pool_hit_rate_pct": 78.39506172839506,
+    "total_slru_hits": 5461,
+    "total_slru_fetches": 1505,
+    "total_major_page_faults": 91310,
+    "domain_summaries": [
+      {
+        "category": "Bioquimica_Esteroides",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 963,
+        "domain_coverage_pct": 55.729166666666664,
+        "avg_retention_pct": 23.806422335733668,
+        "pool_hit_rate_pct": 78.39506172839506,
+        "avg_tok_per_sec": 0.09739894724897595
+      },
+      {
+        "category": "Derecho_Patentes",
+        "prompts_evaluated": 1,
+        "total_tokens": 2,
+        "unique_experts": 1082,
+        "domain_coverage_pct": 62.61574074074075,
+        "avg_retention_pct": 20.72605488285721,
+        "pool_hit_rate_pct": 78.39506172839506,
+        "avg_tok_per_sec": 0.21034301055733118
+      }
+    ],
+    "domain_names": [
+      "Bioquimica_Esteroides",
+      "Derecho_Patentes"
+    ],
+    "jaccard_matrix": [
+      [
+        1.0,
+        0.6693877551020408
+      ],
+      [
+        0.6693877551020408,
+        1.0
+      ]
+    ],
+    "detected_bottlenecks": [
+      "NVMe Storage I/O Starvation: 22827.5 major page faults per token indicate synchronous disk reading stalls.",
+      "Broad Multi-Domain Activation: 70.9% of expert pool engaged dynamically across tested domains."
+    ],
+    "host_ram_headroom_mb": 3162.5078125,
+    "passed_safety_guard": true,
+    "all_passed": true
+  }
+]

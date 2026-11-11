@@ -1,0 +1,101 @@
+id,category,prompt,word_count
+1,Sistemas_Rust,Escribe un mutex lock-free en Rust usando operaciones atomicas CompareExchange.,10
+2,Sistemas_Rust,Explica la gestion de memoria con RAII en kernels modernos monoliticos.,11
+3,Sistemas_Rust,Implementa un buffer circular sin asignaciones dinamicas para sistemas embebidos.,10
+4,Sistemas_Rust,Como evita el compilador de Rust las condiciones de carrera concurrentes.,11
+5,Sistemas_Rust,Optimiza un despacho dinamico mediante tablas virtuales en microarquitectura Zen.,10
+6,Sistemas_Rust,Analiza las trampas de latencia en llamadas asincronas con io_uring.,10
+7,Sistemas_Rust,Disena un arbol B lock-free para almacenamiento en memoria NVMe.,10
+8,Sistemas_Rust,Explica la alineacion de memoria cache L1d para estructuras SIMD.,10
+9,Sistemas_Rust,Como predecir bifurcaciones de hardware en bucles tensoriales de alto rendimiento.,11
+10,Sistemas_Rust,Implementa un iterador zero-cost abstraction para matrices dispersas en memoria contigua.,11
+11,Bioquimica_Esteroides,Describe la aromatizacion del anillo A en la biosintesis de estrogenos.,11
+12,Bioquimica_Esteroides,Calcula la afinidad de union termodinamica del cortisol al receptor glucocorticoide.,11
+13,Bioquimica_Esteroides,Explica la hidroxilacion enzimatica del colesterol por el citocromo P450 mitocondrial.,11
+14,Bioquimica_Esteroides,Cual es el mecanismo molecular de accion de la dexametasona celular.,11
+15,Bioquimica_Esteroides,Analiza la conformacion tridimensional silla-bote del nucleo ciclopentanoperhidrofenantreno en esteroides sinteticos.,11
+16,Bioquimica_Esteroides,Que diferencias farmacologicas existen entre la espironolactona y la eplerenona renal.,11
+17,Bioquimica_Esteroides,Modela el acoplamiento alosterico del receptor de androgenos con ligandos no esteroideos.,12
+18,Bioquimica_Esteroides,Explica la sintesis quimica de derivados de diosgenina mediante degradacion Marker.,11
+19,Bioquimica_Esteroides,Como modula el colesterol la fluidez lipidica en membranas biologicas eucariotas.,11
+20,Bioquimica_Esteroides,Describe la sulfatacion hepatica de esteroides como via de eliminacion metabolica.,11
+21,Fisica_Cuantica,Calcula el entrelazamiento cuantico maximo en estados de Bell ortogonales.,10
+22,Fisica_Cuantica,Explica el efecto tunel cuantico en junturas superconductoras de Josephson.,10
+23,Fisica_Cuantica,Describe la condensacion de Bose-Einstein en trampas atomicas de rubidio enfriado.,11
+24,Fisica_Cuantica,Cual es la interpretacion geometrica de la fase topologica Berry adiabatica.,11
+25,Fisica_Cuantica,Analiza la decoherencia cuantica inducida por acoplamiento al bano termico ambiental.,11
+26,Fisica_Cuantica,Como describe la ecuacion de Dirac el espin y la antimateria.,11
+27,Fisica_Cuantica,Calcula la matriz de scattering para un potencial unidimensional en delta.,11
+28,Fisica_Cuantica,Explica la renormalizacion en electrodinamica cuantica frente a divergencias ultravioletas perturbativas.,11
+29,Fisica_Cuantica,Que implica el teorema de no-clonacion para la criptografia cuantica moderna.,11
+30,Fisica_Cuantica,Describe la polarizacion de fotones individuales atravesando moduladores electroopticos de niobato.,11
+31,Matematicas_Topologia,Demuestra que todo espacio conexo y compacto es homeomorfo a intervalos.,11
+32,Matematicas_Topologia,Explica la descomposicion en valores singulares truncada para reduccion dimensional estricta.,11
+33,Matematicas_Topologia,Calcula los grupos de homologia simplicial de un toro bidimensional cerrado.,11
+34,Matematicas_Topologia,Que establece el teorema de representacion de Riesz en espacios Hilbert.,11
+35,Matematicas_Topologia,Analiza la conjetura de Poincare en variedades tridimensionales con flujo Ricci.,11
+36,Matematicas_Topologia,Calcula el tensor de curvatura de Riemann sobre una hiperesfera unitaria.,11
+37,Matematicas_Topologia,Demuestra la ortogonalidad de polinomios de Chebyshev con peso especifico singular.,11
+38,Matematicas_Topologia,Explica la convergencia debil de medidas probabilistas bajo la metrica Wasserstein.,11
+39,Matematicas_Topologia,Como se define la cohomologia de De Rham en variedades diferenciales.,11
+40,Matematicas_Topologia,Analiza las singularidades aisladas de funciones holomorfas mediante series de Laurent.,11
+41,Derecho_Patentes,Analiza los criterios de actividad inventiva segun el tratado PCT internacional.,11
+42,Derecho_Patentes,Que requisitos exige el articulo cuarenta y siete para invenciones computacionales.,11
+43,Derecho_Patentes,Redacta una reivindicacion de metodo tecnico para procesamiento espectral de datos.,11
+44,Derecho_Patentes,Diferencia la suficiencia de descripcion tecnica frente al secreto comercial industrial.,11
+45,Derecho_Patentes,Como defender la novedad frente a un estado de la tecnica.,11
+46,Derecho_Patentes,Explica la doctrina de los equivalentes en litigios de propiedad industrial.,11
+47,Derecho_Patentes,Cuales son los limites del principio rector de unidad de invencion.,11
+48,Derecho_Patentes,Como registrar derechos de autor de software sin revelar algoritmos patentables.,11
+49,Derecho_Patentes,Analiza las implicaciones legales de infraccion contributiva de patentes biotecnologicas complejas.,11
+50,Derecho_Patentes,Determina la titularidad juridica de patentes desarrolladas dentro de instituciones universitarias.,11
+51,Filosofia_Epistemologia,Examina la solucion de Popper al clasico problema inductivo de Hume.,11
+52,Filosofia_Epistemologia,Cual es la distincion ontologica entre fenomeno y noumeno en Kant.,11
+53,Filosofia_Epistemologia,Analiza el argumento del cuarto oscuro de Searle contra inteligencia artificial.,11
+54,Filosofia_Epistemologia,Explica la paradoja de Gettier y los limites del conocimiento justificado.,11
+55,Filosofia_Epistemologia,Como reconcilia el compatibilismo el determinismo fisico con la voluntad libre.,11
+56,Filosofia_Epistemologia,Describe la genealogia de la moral segun la perspectiva filosofica nietzscheana.,11
+57,Filosofia_Epistemologia,Que constituye la identidad personal diacronica a traves del tiempo continuo.,11
+58,Filosofia_Epistemologia,Analiza la epistemologia pragmatista de Peirce sobre la creencia y duda.,11
+59,Filosofia_Epistemologia,Explica la tesis de indeterminacion de la traduccion radical de Quine.,11
+60,Filosofia_Epistemologia,Como desafia el relativismo epistemologico los canones universales de verdad cientifica.,11
+61,Finanzas_Criptografia,Calcula el precio teorico de opciones europeas mediante Black-Scholes continuo estocastico.,11
+62,Finanzas_Criptografia,Explica la hipotesis de mercados eficientes en presencia de arbitraje estadistico.,11
+63,Finanzas_Criptografia,Como funciona el protocolo de intercambio criptografico Diffie-Hellman en curvas elipticas.,11
+64,Finanzas_Criptografia,Analiza la resistencia de esquemas de encriptacion frente a ataques cuanticos.,11
+65,Finanzas_Criptografia,Modela el riesgo de credito sistemico con matrices de transicion Markov.,11
+66,Finanzas_Criptografia,Describe la generacion de firmas digitales seguras usando el algoritmo Ed25519.,11
+67,Finanzas_Criptografia,Como calcular el Valor en Riesgo condicional mediante simulacion Monte Carlo.,11
+68,Finanzas_Criptografia,Explica el ataque del cincuenta y uno por ciento en blockchains.,11
+69,Finanzas_Criptografia,Analiza la convergencia de carteras eficientes de Markowitz bajo restricciones convexas.,11
+70,Finanzas_Criptografia,Que garantiza la seguridad de funciones hash resistentes a preimagenes criptograficas.,11
+71,Linguistica_Semiotica,Distingue la relacion arbitraria entre significante y significado segun Ferdinand Saussure.,11
+72,Linguistica_Semiotica,Explica la hipotesis del periodo critico en la adquisicion fonologica infantil.,11
+73,Linguistica_Semiotica,Analiza el cambio vocalico historico del ingles medio al periodo moderno.,11
+74,Linguistica_Semiotica,Como clasifica la tipologia sintactica las lenguas ergativas frente a acusativas.,11
+75,Linguistica_Semiotica,Describe la teoria chomskiana de la gramatica universal y principios parametricos.,11
+76,Linguistica_Semiotica,Cual es la funcion pragmatica de los actos de habla ilocucionarios.,11
+77,Linguistica_Semiotica,Analiza la coalescencia fonetica y elisiones consonanticas en dialectos del espanol.,11
+78,Linguistica_Semiotica,Explica como los modelos de lenguaje neuronales procesan dependencias sintacticas distantes.,11
+79,Linguistica_Semiotica,Que caracteriza el relativismo linguistico postulado en la hipotesis Sapir-Whorf moderna.,11
+80,Linguistica_Semiotica,Como opera la desambiguacion semantica contextual en oraciones altamente polisemanticas ambiguas.,11
+81,Medicina_Fisiopatologia,Describe la cascada inflamatoria del shock septico refractario en terapia intensiva.,11
+82,Medicina_Fisiopatologia,Explica la fisiopatologia de la cetoacidosis diabetica aguda en pacientes jovenes.,11
+83,Medicina_Fisiopatologia,Cual es el mecanismo biologico de la resistencia bacteriana a betalactamicos.,11
+84,Medicina_Fisiopatologia,Analiza la genesis de arritmias ventriculares reentrantes tras infarto agudo miocardico.,11
+85,Medicina_Fisiopatologia,Explica el ciclo del complemento inmunitario por la via de lectinas.,11
+86,Medicina_Fisiopatologia,Como diferenciar clinicamente un accidente cerebrovascular isquemico frente a hemorragia intraparenquimatosa.,11
+87,Medicina_Fisiopatologia,Describe la alteracion hemodinamica de la hipertension pulmonar precapilar severa idiopatica.,11
+88,Medicina_Fisiopatologia,Cual es el rol de los neutrofilos en la microangiopatia trombotica.,11
+89,Medicina_Fisiopatologia,Explica la fisiopatologia del edema pulmonar no cardiogenico en distres respiratorio.,11
+90,Medicina_Fisiopatologia,Analiza los biomarcadores precoces de dano tubular agudo en insuficiencia renal.,11
+91,Literatura_Poesia,Analiza la alegoria del descenso al infierno en la Divina Comedia.,11
+92,Literatura_Poesia,Cual es la estructura metrica del endecasilabo petrarquista en sonetos clasicos.,11
+93,Literatura_Poesia,Describe el flujo de conciencia estilistico en la novela vanguardista modernista.,11
+94,Literatura_Poesia,Explica el simbolismo de la ballena blanca en la obra Melville.,11
+95,Literatura_Poesia,Como transforma el realismo magico la cronologia temporal en ficciones hispanoamericanas.,11
+96,Literatura_Poesia,Analiza el uso del correlativo objetivo en la poesia de Eliot.,11
+97,Literatura_Poesia,Que funcion cumple el coro tragico en las obras de Sofocles.,11
+98,Literatura_Poesia,Describe la ruptura estetica de las vanguardias poeticas de entreguerras europeas.,11
+99,Literatura_Poesia,Explica la ironia romantica y el desdoblamiento del autor en textos.,11
+100,Literatura_Poesia,Analiza la metafora visual y tension existencial en el barroco gongorino.,11

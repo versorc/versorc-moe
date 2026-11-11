@@ -1,0 +1,13 @@
+FROM ./models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf
+
+TEMPLATE """<|user|>
+{{ .Prompt }}
+<|assistant|>
+{{ .Response }}"""
+
+PARAMETER stop "<|endoftext|>"
+PARAMETER stop "<|user|>"
+PARAMETER stop "<|assistant|>"
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER repeat_penalty 1.15

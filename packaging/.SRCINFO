@@ -1,0 +1,19 @@
+pkgbase = versorc-moe
+	pkgdesc = Low-level heterogeneous post-tensor Mixture-of-Experts (MoE) engine and tiered memory orchestrator (AVX2 / Vulkan / P2P)
+	pkgver = 0.0.1
+	pkgrel = 1
+	url = https://github.com/versorc/versorc-moe
+	arch = x86_64
+	license = Apache-2.0
+	makedepends = cargo
+	makedepends = shaderc
+	makedepends = vulkan-headers
+	depends = gcc-libs
+	depends = glibc
+	depends = vulkan-icd-loader
+	optdepends = vulkan-driver: GPU compute shader acceleration (AMD, Intel, NVIDIA)
+	optdepends = cuda: NVIDIA GPU Tensor Core acceleration
+	source = versorc-moe-0.0.1.tar.gz::https://github.com/versorc/versorc-moe/archive/v0.0.1.tar.gz
+	sha256sums = SKIP
+
+pkgname = versorc-moe

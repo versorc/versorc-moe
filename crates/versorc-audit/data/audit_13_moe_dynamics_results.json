@@ -1,0 +1,61 @@
+{
+  "timestamp": "2026-11-04T20:42:36.225095698+00:00",
+  "model_name": "deepseek-moe-16b-base-q4_k_m.gguf",
+  "total_layers": 28,
+  "routed_layers": 27,
+  "experts_per_layer": 64,
+  "total_expert_pool": 1728,
+  "top_k": 6,
+  "prompts_evaluated_count": 2,
+  "total_tokens_evaluated": 4,
+  "elapsed_total_secs": 30.176051629,
+  "cumulative_unique_experts": 1225,
+  "global_expert_coverage_pct": 70.89120370370371,
+  "slru_pool_hit_rate_pct": 78.39506172839506,
+  "total_slru_hits": 5461,
+  "total_slru_fetches": 1505,
+  "total_major_page_faults": 91310,
+  "domain_summaries": [
+    {
+      "category": "Bioquimica_Esteroides",
+      "prompts_evaluated": 1,
+      "total_tokens": 2,
+      "unique_experts": 963,
+      "domain_coverage_pct": 55.729166666666664,
+      "avg_retention_pct": 23.806422335733668,
+      "pool_hit_rate_pct": 78.39506172839506,
+      "avg_tok_per_sec": 0.09739894724897595
+    },
+    {
+      "category": "Derecho_Patentes",
+      "prompts_evaluated": 1,
+      "total_tokens": 2,
+      "unique_experts": 1082,
+      "domain_coverage_pct": 62.61574074074075,
+      "avg_retention_pct": 20.72605488285721,
+      "pool_hit_rate_pct": 78.39506172839506,
+      "avg_tok_per_sec": 0.21034301055733118
+    }
+  ],
+  "domain_names": [
+    "Bioquimica_Esteroides",
+    "Derecho_Patentes"
+  ],
+  "jaccard_matrix": [
+    [
+      1.0,
+      0.6693877551020408
+    ],
+    [
+      0.6693877551020408,
+      1.0
+    ]
+  ],
+  "detected_bottlenecks": [
+    "NVMe Storage I/O Starvation: 22827.5 major page faults per token indicate synchronous disk reading stalls.",
+    "Broad Multi-Domain Activation: 70.9% of expert pool engaged dynamically across tested domains."
+  ],
+  "host_ram_headroom_mb": 3162.5078125,
+  "passed_safety_guard": true,
+  "all_passed": true
+}

@@ -1,0 +1,40 @@
+[Unit]
+Description=versorc-moe - Heterogeneous Mixture-of-Experts Neural Router & Memory Orchestrator
+After=network-online.target
+
+[Service]
+Type=simple
+# Ephemeral unprivileged user with GPU-only access
+DynamicUser=yes
+SupplementaryGroups=video render
+
+# Default Configuration
+Environment="VERSORC_MODE=dynamic"
+Environment="VERSORC_BIND_ADDR=127.0.0.1:11435"
+Environment="VERSORC_UPSTREAM_URL=http://127.0.0.1:11434"
+
+ExecStart=/usr/bin/versorc-moe serve
+Restart=on-failure
+RestartSec=3
+
+# --- STRICT SECURITY AND HARDWARE SANDBOXING ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+# Local sockets only (IPv4/IPv6 loopback and Unix sockets)
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Exclusive access to GPU devices (/dev/dri, /dev/nvidia*) and /dev/shm
+DevicePolicy=closed
+DeviceAllow=/dev/dri rw
+DeviceAllow=char-nvidia rw
+
+[Install]
+WantedBy=multi-user.target

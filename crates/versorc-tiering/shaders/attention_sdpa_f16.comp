@@ -1,0 +1,144 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: MULTI-WARP FLASH-DECODING FP16 SDPA SHADER
+// License: Apache-2.0
+//
+// Evaluates single-pass autoregressive multi-head / grouped-query attention
+// directly over FP16-compressed KV-Cache in DEVICE_LOCAL GDDR6 VRAM.
+//
+// Architecture:
+//   - 4 warps per workgroup (local_size_x = 32, local_size_y = 4)
+//   - Zero workgroup barriers inside the token loop [0..=pos]!
+//   - Each warp evaluates every 4th token (t = warp_y; t <= pos; t += 4)
+//     independently using hardware subgroupAdd + subgroupBroadcastFirst.
+//   - Each lane handles 4 FP16 elements (2 uint32s = 8 bytes coalesced per lane).
+//   - Final cross-warp Online Softmax reduction merges the 4 warp accumulators.
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;            // Current token index (attends to tokens 0..=pos)
+    uint nh;             // Number of query heads (e.g. 16)
+    uint nkv;            // Number of key/value heads (e.g. 16)
+    uint head_dim;       // Head dimension (e.g. 128)
+    uint max_seq_len;    // Max sequence capacity in cache (e.g. 4096)
+    float scale;         // 1.0 / sqrt(head_dim)
+    uint _pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InQ {
+    vec4 q_vec4[];
+};
+
+layout(std430, binding = 1) readonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutCtx {
+    vec4 ctx_vec4[];
+};
+
+shared float s_m[4];
+shared float s_d[4];
+shared vec4 s_acc[4][32];
+
+void main() {
+    uint head_idx = gl_WorkGroupID.x;
+    if (head_idx >= pc.nh) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+
+    uint hd_vec4 = pc.head_dim / 4u; // 32 for head_dim = 128
+    uint kv_u32_dim = (pc.nkv * pc.head_dim) / 2u;
+    uint q_vec4_base = head_idx * hd_vec4;
+
+    // GQA / MHA mapping: head_idx -> kv_head_idx
+    uint heads_per_kv = pc.nh / pc.nkv;
+    uint kv_head_idx = (heads_per_kv > 0u) ? (head_idx / heads_per_kv) : (head_idx % pc.nkv);
+    uint kvh_u32_offset = kv_head_idx * (pc.head_dim / 2u);
+
+    // Load Q[lane] into private register (each lane holds 4 floats = 1 vec4 of Q)
+    vec4 q_reg = (lane < hd_vec4) ? (q_vec4[q_vec4_base + lane] * pc.scale) : vec4(0.0);
+
+    // Base offsets in FP16 KV-Cache (stored as uint32 pairs of FP16)
+    uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+    uint k_layer_base = pc.layer_idx * layer_u32_stride + kvh_u32_offset;
+    uint v_layer_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + kvh_u32_offset;
+
+    float m = -1e30;
+    float d = 0.0;
+    vec4 acc = vec4(0.0);
+
+    // Warp-striped loop over tokens [0..=pos]: ZERO barriers inside the loop!
+    for (uint t = warp_y; t <= pc.pos; t += 4u) {
+        uint k_idx = k_layer_base + t * kv_u32_dim + lane * 2u;
+        uint v_idx = v_layer_base + t * kv_u32_dim + lane * 2u;
+
+        vec4 k_val = vec4(0.0);
+        if (lane < hd_vec4) {
+            vec2 k0 = unpackHalf2x16(kv_u32[k_idx]);
+            vec2 k1 = unpackHalf2x16(kv_u32[k_idx + 1u]);
+            k_val = vec4(k0.x, k0.y, k1.x, k1.y);
+        }
+
+        float partial_dot = dot(q_reg, k_val);
+        float st = subgroupAdd(partial_dot);
+
+        float m_prev = m;
+        m = max(m_prev, st);
+        float scale_prev = exp(m_prev - m);
+        float w = exp(st - m);
+        d = d * scale_prev + w;
+
+        vec4 v_val = vec4(0.0);
+        if (lane < hd_vec4) {
+            vec2 v0 = unpackHalf2x16(kv_u32[v_idx]);
+            vec2 v1 = unpackHalf2x16(kv_u32[v_idx + 1u]);
+            v_val = vec4(v0.x, v0.y, v1.x, v1.y);
+        }
+
+        acc = acc * scale_prev + w * v_val;
+    }
+
+    // Store per-warp Online Softmax state to shared memory
+    if (lane == 0u) {
+        s_m[warp_y] = m;
+        s_d[warp_y] = d;
+    }
+    if (lane < hd_vec4) {
+        s_acc[warp_y][lane] = acc;
+    }
+    barrier();
+
+    // Warp 0 merges the 4 warp partial Online Softmax states
+    if (warp_y == 0u && lane < hd_vec4) {
+        float m_global = -1e30;
+        for (uint w = 0u; w < 4u; w++) {
+            if (s_d[w] > 0.0) {
+                m_global = max(m_global, s_m[w]);
+            }
+        }
+
+        float d_global = 0.0;
+        vec4 acc_global = vec4(0.0);
+        for (uint w = 0u; w < 4u; w++) {
+            if (s_d[w] > 0.0) {
+                float factor = exp(s_m[w] - m_global);
+                d_global += s_d[w] * factor;
+                acc_global += s_acc[w][lane] * factor;
+            }
+        }
+
+        float inv_d = (d_global > 0.0) ? (1.0 / d_global) : 0.0;
+        ctx_vec4[q_vec4_base + lane] = acc_global * inv_d;
+    }
+}

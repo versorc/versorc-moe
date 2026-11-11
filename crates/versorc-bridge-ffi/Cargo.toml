@@ -1,0 +1,24 @@
+[package]
+name = "versorc-bridge-ffi"
+version = "0.0.1"
+edition = "2021"
+authors = ["Versorc Contributors"]
+license = "Apache-2.0"
+description = "VersorC C-ABI Bridge: Native FFI bindings and version reporting for external language runtimes."
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ffi", "c-abi", "bindings", "api"]
+categories = ["development-tools::ffi"]
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+# MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
+moe = []
+
+[dependencies]
+versorc-core = { path = "../versorc-core", version = "0.0.1" }
+versorc-runtime = { path = "../versorc-runtime", version = "0.0.1" }
+libc = "0.2"

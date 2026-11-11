@@ -1,0 +1,42 @@
+#version 450
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: FP16 COMPRESSED KV_CACHE_STORE SHADER
+// License: Apache-2.0
+// Compresses K and V vectors into IEEE-754 FP16 (packHalf2x16, 2x compression)
+// directly in DEVICE_LOCAL GDDR6 VRAM.
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;
+    uint kv_dim;
+    uint max_seq_len;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InK {
+    vec2 in_k2[];
+};
+
+layout(std430, binding = 1) readonly buffer InV {
+    vec2 in_v2[];
+};
+
+layout(std430, binding = 2) writeonly buffer KvCache {
+    uint kv_u32[];
+};
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    uint kv_u32_dim = pc.kv_dim / 2u;
+    if (tid < kv_u32_dim) {
+        uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+        uint k_base = pc.layer_idx * layer_u32_stride + pc.pos * kv_u32_dim;
+        uint v_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + pc.pos * kv_u32_dim;
+
+        kv_u32[k_base + tid] = packHalf2x16(in_k2[tid]);
+        kv_u32[v_base + tid] = packHalf2x16(in_v2[tid]);
+    }
+}

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "versorc-py"
+version = "0.0.1"
+description = "Python bindings for the VersorC INT4 inference runtime"
+requires-python = ">=3.9"
+classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: 3"]
+
+[tool.maturin]
+module-name = "versorc_py"
+# The crate is a workspace member; build it from the repo root with:
+#   maturin develop --manifest-path crates/versorc-py/Cargo.toml
+features = []

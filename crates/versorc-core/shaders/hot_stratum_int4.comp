@@ -1,0 +1,148 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC: INT4 HOT STRATUM (v3 container) — SwiGLU + down-projection matvec
+//
+// Weights are symmetric 4-bit signed integers, two per byte (low nibble first),
+// with one f32 scale per row. The whole hot block is uploaded as a single byte
+// buffer and sliced by byte offsets, so the host does no repacking:
+//
+//   [0 .. 16)                       HOT8 header (magic, n_hot, d_model, layout)
+//   [scale_base ..)                 3 * n_hot f32  (gate | up | down)
+//   [gate_base ..)                  n_hot * d_model/2 bytes
+//   [up_base   ..)                  n_hot * d_model/2 bytes
+//   [down_base ..)                  n_hot * d_model/2 bytes
+//
+// Two passes, matching the FP16 kernel in hot_stratum.comp:
+//   pass 0: one workgroup per hot neuron -> h[i] = silu(gate·x * sg) * (up·x * su)
+//   pass 1: one invocation per output dim -> y[j] = sum_i h[i] * down[i][j] * sd
+//
+// 64 invocations per workgroup matches Wave64 on AMD and 2x Wave32 on NVIDIA.
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConsts {
+    uint d_model;     // embedding dimension
+    uint n_hot;       // hot neuron count
+    uint pass_id;     // 0 = SwiGLU pass, 1 = down projection
+    uint gate_base;   // byte offset of the gate nibble rows
+    uint up_base;     // byte offset of the up nibble rows
+    uint down_base;   // byte offset of the down nibble rows
+    uint scale_base;  // byte offset of the f32 row scales
+    uint _pad0;
+} pc;
+
+// Binding 0: the entire hot block as raw bytes (nibble rows + scales).
+layout(std430, binding = 0) readonly buffer PackedWeightsINT4 {
+    uint packed_weights[];
+};
+
+// Binding 1: input activation x [d_model]
+layout(std430, binding = 1) readonly buffer InputActivation {
+    float x_in[];
+};
+
+// Binding 2: per-row scales, indexed as [matrix * n_hot + row]
+layout(std430, binding = 2) readonly buffer RowScales {
+    float row_scales[];
+};
+
+// Binding 3: intermediate SwiGLU activations h [n_hot]
+layout(std430, binding = 3) buffer HiddenBuffer {
+    float h_hidden[];
+};
+
+// Binding 4: output accumulation y [d_model]
+layout(std430, binding = 4) buffer OutputActivation {
+    float y_out[];
+};
+
+shared float s_g[64];
+shared float s_u[64];
+
+float silu(float v) {
+    return v / (1.0 + exp(-v));
+}
+
+// One nibble, sign-extended to [-8, 7]. `row_byte_base` is the byte offset of
+// row `row`; `c` is the column index. Low nibble holds the even column.
+float nibble(uint row_byte_base, uint c) {
+    uint byte_addr = row_byte_base + (c >> 1);
+    uint word = packed_weights[byte_addr >> 2];
+    uint shift = (byte_addr & 3u) * 8u;
+    uint byte_val = (word >> shift) & 0xFFu;
+    uint nib = ((c & 1u) == 0u) ? (byte_val & 0x0Fu) : (byte_val >> 4);
+    // Sign-extend the 4-bit two's-complement value.
+    int signed_val = int(nib);
+    if (signed_val >= 8) {
+        signed_val -= 16;
+    }
+    return float(signed_val);
+}
+
+float row_scale(uint matrix, uint row) {
+    return row_scales[(pc.scale_base >> 2) + matrix * pc.n_hot + row];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint d_pairs = pc.d_model >> 1;
+
+    if (pc.pass_id == 0u) {
+        // ---------------- PASS 0: per hot neuron, workgroup reduction ----------
+        uint n = gl_WorkGroupID.x;
+        if (n >= pc.n_hot) {
+            return;
+        }
+
+        // Byte addresses (nibble() re-derives the word index internally).
+        uint gate_row = pc.gate_base + n * d_pairs;
+        uint up_row = pc.up_base + n * d_pairs;
+
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        for (uint p = tid; p < d_pairs; p += 64u) {
+            uint c0 = p << 1;
+            uint c1 = c0 + 1u;
+            float wg0 = nibble(gate_row, c0);
+            float wg1 = nibble(gate_row, c1);
+            float wu0 = nibble(up_row, c0);
+            float wu1 = nibble(up_row, c1);
+            acc_g += wg0 * x_in[c0] + wg1 * x_in[c1];
+            acc_u += wu0 * x_in[c0] + wu1 * x_in[c1];
+        }
+
+        // Workgroup reduction (64 invocations, shared memory tree).
+        s_g[tid] = acc_g;
+        s_u[tid] = acc_u;
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                s_g[tid] += s_g[tid + stride];
+                s_u[tid] += s_u[tid + stride];
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            float g = s_g[0] * row_scale(0u, n);
+            float u = s_u[0] * row_scale(1u, n);
+            h_hidden[n] = silu(g) * u;
+        }
+    } else {
+        // ---------------- PASS 1: down projection into y ------------------------
+        uint j = gl_GlobalInvocationID.x;
+        if (j >= pc.d_model) {
+            return;
+        }
+        float acc = 0.0;
+        for (uint i = 0u; i < pc.n_hot; ++i) {
+            uint row = pc.down_base + i * d_pairs;
+            acc += h_hidden[i] * nibble(row, j) * row_scale(2u, i);
+        }
+        y_out[j] = acc;
+    }
+}

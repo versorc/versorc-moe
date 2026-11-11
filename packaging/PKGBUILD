@@ -1,0 +1,46 @@
+# Maintainer: Versorc Contributors <contact@versorc.org>
+pkgname=versorc-moe
+pkgver=0.0.1
+pkgrel=1
+pkgdesc="Low-level heterogeneous post-tensor Mixture-of-Experts (MoE) engine and tiered memory orchestrator (AVX2 / Vulkan / P2P)"
+arch=('x86_64')
+url="https://github.com/versorc/versorc-moe"
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc' 'vulkan-icd-loader')
+makedepends=('cargo' 'shaderc' 'vulkan-headers')
+optdepends=(
+    'vulkan-driver: GPU compute shader acceleration (AMD, Intel, NVIDIA)'
+    'cuda: NVIDIA GPU Tensor Core acceleration'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    # Sanitize local paths from final binary
+    export RUSTFLAGS="--remap-path-prefix $srcdir=/build -C target-cpu=x86-64-v3"
+    cargo build --frozen --release --all-features
+}
+
+check() {
+    cd "$pkgname-$pkgver"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo test --frozen --release
+}
+
+package() {
+    cd "$pkgname-$pkgver"
+    install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/versorc-moe"
+    ln -sf "versorc-moe" "$pkgdir/usr/bin/versorc"
+    install -Dm0644 "services/versorc.service" "$pkgdir/usr/lib/systemd/system/versorc.service"
+    install -Dm0644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm0644 "NOTICE" "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+}

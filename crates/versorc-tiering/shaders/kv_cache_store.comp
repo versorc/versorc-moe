@@ -1,0 +1,40 @@
+#version 450
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: KV_CACHE_STORE COMPUTE SHADER
+// License: Apache-2.0
+// Writes K and V vectors for the current token position into DEVICE_LOCAL VRAM
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;
+    uint kv_dim;
+    uint max_seq_len;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InK {
+    float in_k[];
+};
+
+layout(std430, binding = 1) readonly buffer InV {
+    float in_v[];
+};
+
+layout(std430, binding = 2) writeonly buffer KvCache {
+    float kv_data[];
+};
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (tid < pc.kv_dim) {
+        uint layer_stride = 2 * pc.max_seq_len * pc.kv_dim;
+        uint k_base = pc.layer_idx * layer_stride + pc.pos * pc.kv_dim;
+        uint v_base = pc.layer_idx * layer_stride + (pc.max_seq_len * pc.kv_dim) + pc.pos * pc.kv_dim;
+
+        kv_data[k_base + tid] = in_k[tid];
+        kv_data[v_base + tid] = in_v[tid];
+    }
+}

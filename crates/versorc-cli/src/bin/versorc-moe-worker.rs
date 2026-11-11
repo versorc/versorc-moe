@@ -1,0 +1,113 @@
+//! ============================================================================
+//! VERSORC-MOE: DISTRIBUTED EXPERT WORKER DAEMON (EXO-STYLE)
+//! Pure Rust zero-copy network worker node for distributed MoE inference.
+//! ============================================================================
+
+#[cfg(feature = "moe")]
+fn main() {
+    use std::env;
+    use std::net::SocketAddr;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use versorc_core::gguf::GgufMmapTensorReader;
+    use versorc_runtime::moe::MoeShape;
+    use versorc_runtime::moe_distributed::MoeWorkerServer;
+
+    let args: Vec<String> = env::args().collect();
+    let model_path = args
+        .iter()
+        .position(|a| a == "--model" || a == "-m")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+        .unwrap_or("models/deepseek-moe-16b-base-q4_k_m.gguf");
+
+    let bind_str = args
+        .iter()
+        .position(|a| a == "--bind" || a == "-b")
+        .and_then(|i| args.get(i + 1))
+        .map(|s| s.as_str())
+        .unwrap_or("0.0.0.0:8089");
+
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: versorc-moe-worker [options]");
+        println!("Options:");
+        println!("  --model, -m <path.gguf>   Path to GGUF model (default: models/deepseek-moe-16b-base-q4_k_m.gguf)");
+        println!("  --bind,  -b <addr:port>   Listen socket address (default: 0.0.0.0:8089)");
+        println!("  --help,  -h               Show this help message");
+        return;
+    }
+
+    let bind_addr: SocketAddr = match bind_str.parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[Worker] Invalid bind address '{}': {}", bind_str, e);
+            std::process::exit(1);
+        }
+    };
+
+    if !Path::new(model_path).exists() {
+        eprintln!("[Worker] Error: Model file not found at '{}'", model_path);
+        std::process::exit(1);
+    }
+
+    println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
+    println!("\x1b[38;2;0;225;255m║  VERSORC-MOE: DISTRIBUTED EXPERT WORKER DAEMON (EXO-STYLE)                   ║\x1b[0m");
+    println!("\x1b[38;2;0;225;255m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
+
+    println!("  * Model:          {}", model_path);
+    println!("  * Bind Address:   {}", bind_addr);
+
+    let reader = match GgufMmapTensorReader::open(model_path) {
+        Ok(r) => Arc::new(r),
+        Err(e) => {
+            eprintln!("[Worker] Failed to mmap model: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let shape = match MoeShape::from_reader(&reader) {
+        Some(s) => s,
+        None => {
+            eprintln!("[Worker] Failed to parse MoE shape from model metadata");
+            std::process::exit(1);
+        }
+    };
+
+    println!(
+        "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
+        shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
+    );
+    println!("  * Wire Protocol:  VMOE (32B header, 64B cacheline aligned, {} KB activation payload)", (shape.d_model * 4) / 1024);
+    println!("\n\x1b[32m[Worker] Daemon initialized. Listening for remote expert GEMV requests...\x1b[0m\n");
+
+    let server = MoeWorkerServer::new(reader, shape, bind_addr);
+    let shutdown = server.shutdown.clone();
+
+    // Spawn server background listener
+    let handle = server.spawn_background();
+
+    // Listen for Ctrl+C
+    let running = Arc::new(AtomicBool::new(true));
+    let r = running.clone();
+    let _ = ctrlc::set_handler(move || {
+        println!("\n[Worker] Received shutdown signal, stopping...");
+        r.store(false, Ordering::SeqCst);
+    });
+
+    while running.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    shutdown.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(bind_addr);
+    let _ = handle.join();
+    println!("[Worker] Daemon terminated cleanly.");
+}
+
+#[cfg(not(feature = "moe"))]
+fn main() {
+    eprintln!("Error: versorc-moe-worker requires the 'moe' feature.");
+    eprintln!("Recompile with: cargo build --features moe --bin versorc-moe-worker");
+    std::process::exit(1);
+}

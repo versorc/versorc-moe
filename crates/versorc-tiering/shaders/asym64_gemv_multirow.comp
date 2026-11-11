@@ -1,0 +1,159 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE & LM-HEAD PRIMITIVE: MULTI-ROW ASYM64 GEMV SHADER
+// License: Apache-2.0
+//
+// Evaluates 4 output rows per workgroup (128 threads = 4 warps of 32 threads).
+// Preloads input vector x and block sums x_sum into L1 shared memory once per
+// 4 rows, slashing global memory bandwidth on x by 4x and precomputing x_sum.
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_rows;
+    uint quant_type;
+    float routing_weight;
+    uint out_offset;
+    uint weights_offset_u32;
+    uint accumulate;
+    uint _pad2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputAccumulator {
+    float y_out[];
+};
+
+shared vec4 s_x[512];
+shared float s_x_sum[32];
+shared float s_fallback[4][32];
+
+float dot_p_with_2vec4(uint p, vec4 v0, vec4 v1) {
+    vec4 q0 = vec4(
+        float(p & 0x0Fu),
+        float((p >> 4) & 0x0Fu),
+        float((p >> 8) & 0x0Fu),
+        float((p >> 12) & 0x0Fu)
+    );
+    vec4 q1 = vec4(
+        float((p >> 16) & 0x0Fu),
+        float((p >> 20) & 0x0Fu),
+        float((p >> 24) & 0x0Fu),
+        float((p >> 28) & 0x0Fu)
+    );
+    return dot(q0, v0) + dot(q1, v1);
+}
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + b;
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+
+    // 1. Cooperative load of x into shared memory
+    for (uint i = linear_tid; i < n_vec4; i += 128u) {
+        s_x[i] = x_vec4[i];
+    }
+    barrier();
+
+    // 2. Cooperative precomputation of block sums x_sum[0..n_blocks]
+    if (linear_tid < n_blocks) {
+        uint base = linear_tid * 16u;
+        vec4 sum_a = (s_x[base + 0u] + s_x[base + 1u]) + (s_x[base + 2u] + s_x[base + 3u]);
+        vec4 sum_b = (s_x[base + 4u] + s_x[base + 5u]) + (s_x[base + 6u] + s_x[base + 7u]);
+        vec4 sum_c = (s_x[base + 8u] + s_x[base + 9u]) + (s_x[base + 10u] + s_x[base + 11u]);
+        vec4 sum_d = (s_x[base + 12u] + s_x[base + 13u]) + (s_x[base + 14u] + s_x[base + 15u]);
+        vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
+        s_x_sum[linear_tid] = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+    }
+    barrier();
+
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    float block_dot = 0.0;
+
+    if (row_idx < pc.n_rows && b < n_blocks) {
+        if (pc.quant_type == 1u) {
+            // Coalesced FP16 format: 32 threads in a warp read consecutive uvec2 (4 FP16s = 8 bytes each, 256-byte coalesced transaction!)
+            uint row_u32_base = pc.weights_offset_u32 + row_idx * (pc.d_model / 2u);
+            float acc = 0.0;
+            for (uint i = b; i < n_vec4; i += 32u) {
+                uint u_idx = row_u32_base + i * 2u;
+                vec2 w0 = unpackHalf2x16(weights_u32[u_idx]);
+                vec2 w1 = unpackHalf2x16(weights_u32[u_idx + 1u]);
+                acc += dot(vec4(w0.x, w0.y, w1.x, w1.y), s_x[i]);
+            }
+            block_dot = acc;
+        } else {
+            // Asym64 format: 9 u32s per 64-element block
+            uint block_base = pc.weights_offset_u32 + row_idx * (n_blocks * 9u) + b * 9u;
+
+            uint meta = weights_u32[block_base];
+            vec2 dm = unpackHalf2x16(meta);
+            float d_scale = dm.x;
+            float m_bias = dm.y;
+
+            uint xv_base = b * 16u;
+            uint p0 = weights_u32[block_base + 1u];
+            uint p1 = weights_u32[block_base + 2u];
+            uint p2 = weights_u32[block_base + 3u];
+            uint p3 = weights_u32[block_base + 4u];
+            uint p4 = weights_u32[block_base + 5u];
+            uint p5 = weights_u32[block_base + 6u];
+            uint p6 = weights_u32[block_base + 7u];
+            uint p7 = weights_u32[block_base + 8u];
+
+            float inner =
+                dot_p_with_2vec4(p0, s_x[xv_base + 0u],  s_x[xv_base + 1u]) +
+                dot_p_with_2vec4(p1, s_x[xv_base + 2u],  s_x[xv_base + 3u]) +
+                dot_p_with_2vec4(p2, s_x[xv_base + 4u],  s_x[xv_base + 5u]) +
+                dot_p_with_2vec4(p3, s_x[xv_base + 6u],  s_x[xv_base + 7u]) +
+                dot_p_with_2vec4(p4, s_x[xv_base + 8u],  s_x[xv_base + 9u]) +
+                dot_p_with_2vec4(p5, s_x[xv_base + 10u], s_x[xv_base + 11u]) +
+                dot_p_with_2vec4(p6, s_x[xv_base + 12u], s_x[xv_base + 13u]) +
+                dot_p_with_2vec4(p7, s_x[xv_base + 14u], s_x[xv_base + 15u]);
+
+            block_dot = d_scale * inner + m_bias * s_x_sum[b];
+        }
+    }
+
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(block_dot);
+        if (b == 0u && row_idx < pc.n_rows) {
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    } else {
+        s_fallback[warp_y][b] = block_dot;
+        barrier();
+        if (b == 0u && row_idx < pc.n_rows) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < n_blocks; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    }
+}

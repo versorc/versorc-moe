@@ -1,0 +1,124 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: SCALED DOT-PRODUCT ATTENTION (SDPA)
+// License: Apache-2.0
+// Attribution: Online Softmax algorithm (FlashAttention formulation)
+//
+// Computes single-pass autoregressive multi-head and grouped-query attention
+// directly across the device-local KV-Cache in VRAM with zero temporary score buffers.
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;            // Current token index (attends to tokens 0..=pos)
+    uint nh;             // Number of query heads (e.g. 16)
+    uint nkv;            // Number of key/value heads (e.g. 16)
+    uint head_dim;       // Head dimension (e.g. 128)
+    uint max_seq_len;    // Max sequence capacity in cache (e.g. 2048)
+    float scale;         // 1.0 / sqrt(head_dim)
+    uint _pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InQ {
+    float q_in[];
+};
+
+layout(std430, binding = 1) readonly buffer KvCache {
+    float kv_data[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutCtx {
+    float ctx_out[];
+};
+
+shared float s_q[128];
+shared float s_subgroup_dot[16];
+shared float s_st;
+
+void main() {
+    uint head_idx = gl_WorkGroupID.x;
+    if (head_idx >= pc.nh) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint kv_dim = pc.nkv * pc.head_dim;
+    uint q_base = head_idx * pc.head_dim;
+
+    // GQA / MHA mapping: head_idx -> kv_head_idx
+    uint heads_per_kv = pc.nh / pc.nkv;
+    uint kv_head_idx = (heads_per_kv > 0) ? (head_idx / heads_per_kv) : (head_idx % pc.nkv);
+    uint kvh_offset = kv_head_idx * pc.head_dim;
+
+    // 1. Preload Q vector into fast L1 shared memory
+    uint j0 = tid;
+    uint j1 = tid + 64;
+    if (j0 < pc.head_dim) s_q[j0] = q_in[q_base + j0];
+    if (j1 < pc.head_dim) s_q[j1] = q_in[q_base + j1];
+    barrier();
+
+    // 2. Base offsets into the persistent KV cache
+    uint layer_stride = 2 * pc.max_seq_len * kv_dim;
+    uint k_layer_base = pc.layer_idx * layer_stride;
+    uint v_layer_base = pc.layer_idx * layer_stride + (pc.max_seq_len * kv_dim);
+
+    // 3. Online Softmax running statistics (register resident)
+    float m = -1e30;
+    float d = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    // 4. Single-pass attention loop over all past and current tokens [0..=pos]
+    for (uint t = 0; t <= pc.pos; t++) {
+        uint k_token_base = k_layer_base + (t * kv_dim) + kvh_offset;
+        uint v_token_base = v_layer_base + (t * kv_dim) + kvh_offset;
+
+        // Subgroup partial dot-product Q · K[t]
+        float k0 = (j0 < pc.head_dim) ? kv_data[k_token_base + j0] : 0.0;
+        float k1 = (j1 < pc.head_dim) ? kv_data[k_token_base + j1] : 0.0;
+        float partial_dot = s_q[j0] * k0 + s_q[j1] * k1;
+
+        float wave_dot = subgroupAdd(partial_dot);
+        if (subgroupElect()) {
+            s_subgroup_dot[gl_SubgroupID] = wave_dot;
+        }
+        barrier();
+
+        // Thread 0 computes full scalar dot-product scaled by 1/sqrt(hd)
+        if (tid == 0) {
+            float total_dot = 0.0;
+            uint num_sg = gl_NumSubgroups;
+            for (uint s = 0; s < num_sg; s++) {
+                total_dot += s_subgroup_dot[s];
+            }
+            s_st = total_dot * pc.scale;
+        }
+        barrier();
+
+        float st = s_st;
+
+        // Online Softmax numerical update
+        float m_prev = m;
+        m = max(m_prev, st);
+        float scale_prev = exp(m_prev - m);
+        float w = exp(st - m);
+        d = d * scale_prev + w;
+
+        // Vectorized accumulation of V[t] into private thread registers
+        float v0 = (j0 < pc.head_dim) ? kv_data[v_token_base + j0] : 0.0;
+        float v1 = (j1 < pc.head_dim) ? kv_data[v_token_base + j1] : 0.0;
+
+        acc0 = acc0 * scale_prev + w * v0;
+        acc1 = acc1 * scale_prev + w * v1;
+    }
+
+    // 5. Final normalization and store into output context vector
+    float inv_d = (d > 0.0) ? (1.0 / d) : 0.0;
+    if (j0 < pc.head_dim) ctx_out[q_base + j0] = acc0 * inv_d;
+    if (j1 < pc.head_dim) ctx_out[q_base + j1] = acc1 * inv_d;
+}

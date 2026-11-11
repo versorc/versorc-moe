@@ -1,0 +1,24 @@
+[package]
+name = "versorc-py"
+version = "0.0.1"
+edition = "2021"
+description = "VersorC Python Bridge: PyO3 native bindings for the VersorC MoE runtime."
+license = "Apache-2.0"
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+name = "versorc_py"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
+moe = ["versorc-runtime/moe"]
+
+[dependencies]
+pyo3 = { version = "0.26", features = ["extension-module"] }
+versorc-runtime = { path = "../versorc-runtime" }
+versorc-core = { path = "../versorc-core" }
+versorc-cli = { path = "../versorc-cli" }
