@@ -532,6 +532,86 @@ impl VersorCTokenizer {
 
         String::from_utf8_lossy(&byte_buffer).into_owned()
     }
+
+    /// Extracts the raw bytes of a single token ID.
+    pub fn get_token_bytes(&self, id: u32) -> Vec<u8> {
+        let mut byte_buffer = Vec::new();
+        if let Some(ref dop) = self.dop_mmap {
+            let idx = id as usize;
+            if idx + 1 < dop.string_offsets.len() {
+                let start = dop.string_offsets[idx] as usize;
+                let end = dop.string_offsets[idx + 1] as usize;
+                if start <= end && end <= dop.string_pool.len() {
+                    let tok_bytes = &dop.string_pool[start..end];
+                    if tok_bytes.starts_with(b"<|") && tok_bytes.ends_with(b"|>") {
+                        byte_buffer.extend_from_slice(tok_bytes);
+                        return byte_buffer;
+                    }
+                    if tok_bytes.starts_with(b"<0x") && tok_bytes.ends_with(b">") && tok_bytes.len() == 6 {
+                        if let Ok(s) = std::str::from_utf8(&tok_bytes[3..5]) {
+                            if let Ok(b) = u8::from_str_radix(s, 16) {
+                                byte_buffer.push(b);
+                                return byte_buffer;
+                            }
+                        }
+                    }
+                    if let Ok(tok_str) = std::str::from_utf8(tok_bytes) {
+                        for ch in tok_str.chars() {
+                            if let Some(&b) = self.char_to_byte.get(&ch) {
+                                byte_buffer.push(b);
+                            } else {
+                                let mut buf = [0u8; 4];
+                                byte_buffer.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                        }
+                    } else {
+                        byte_buffer.extend_from_slice(tok_bytes);
+                    }
+                }
+            }
+            return byte_buffer;
+        }
+
+        if let Some(tok_str) = self.id_to_token.get(id as usize) {
+            if tok_str.starts_with("<|") && tok_str.ends_with("|>") {
+                byte_buffer.extend_from_slice(tok_str.as_bytes());
+                return byte_buffer;
+            }
+            if tok_str.starts_with("<0x") && tok_str.ends_with('>') && tok_str.len() == 6 {
+                if let Ok(b) = u8::from_str_radix(&tok_str[3..5], 16) {
+                    byte_buffer.push(b);
+                    return byte_buffer;
+                }
+            }
+            for ch in tok_str.chars() {
+                if let Some(&b) = self.char_to_byte.get(&ch) {
+                    byte_buffer.push(b);
+                } else {
+                    let mut buf = [0u8; 4];
+                    byte_buffer.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        byte_buffer
+    }
+
+    /// Builds a TokTrie from the entire tokenizer vocabulary for fast grammar constrained sampling.
+    pub fn to_tok_trie(&self) -> toktrie::TokTrie {
+        let vocab_size = self.vocab_size() as u32;
+        let eos = self.eos_id.unwrap_or(vocab_size.saturating_sub(1));
+        let info = toktrie::TokRxInfo::new(vocab_size, eos);
+        let mut words = Vec::with_capacity(vocab_size as usize);
+        for id in 0..vocab_size {
+            words.push(self.get_token_bytes(id));
+        }
+        toktrie::TokTrie::from(&info, &words)
+    }
+
+    /// Builds a TokEnv for llguidance grammar execution.
+    pub fn to_tok_env(&self) -> toktrie::TokEnv {
+        let trie = self.to_tok_trie();
+        std::sync::Arc::new(toktrie::ApproximateTokEnv::new(trie))
+    }
 }
 
 #[cfg(test)]

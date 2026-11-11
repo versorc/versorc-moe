@@ -33,6 +33,7 @@ pub mod mamba;
 pub mod nco_router;
 pub mod tokenizer;
 pub mod sampler;
+pub mod grammar;
 pub mod transformer;
 
 pub use architecture::{
@@ -45,7 +46,8 @@ pub use kv_cache::{KvCache, KvLayerCache};
 pub use mamba::{MambaConfig, MambaLayerState, MambaSsmLayer};
 pub use nco_router::PufNcoRouter;
 pub use tokenizer::VersorCTokenizer;
-pub use sampler::{sample_greedy, sample_top_p, sample_token, FastRng, SamplingParams};
+pub use sampler::{sample_greedy, sample_top_p, sample_token, sample_token_constrained, FastRng, SamplingParams};
+pub use grammar::{GrammarConstraint, GrammarEngine};
 pub use transformer::{rms_norm, VersorCTransformer};
 
 /// # Stable surface for the planned `versorc-py` (PyO3) crate

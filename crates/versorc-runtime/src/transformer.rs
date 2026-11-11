@@ -13,7 +13,7 @@ use crate::architecture::{ArchitectureBuilder, LayerRuntimeState, LayerSequenceO
 use crate::attention::{GqaAttentionLayer, GqaConfig, RoPeTable};
 use crate::engine::VrcRuntimeEngine;
 use crate::kv_cache::KvCache;
-use crate::sampler::{sample_greedy, sample_top_p, SamplingParams};
+use crate::sampler::SamplingParams;
 
 /// Computes Root Mean Square Normalization (RMSNorm) with scaling weights.
 #[inline(always)]
@@ -618,8 +618,14 @@ impl VersorCTransformer {
         Ok(())
     }
 
-    /// Autoregressively generates next token from an input token, masking non-text control tokens in-place.
-    pub fn step_generate(&mut self, token_id: u32, params: &SamplingParams, rng_unit: f32) -> Result<u32, String> {
+    /// Autoregressively generates next token from an input token with optional grammar constraint.
+    pub fn step_generate_constrained(
+        &mut self,
+        token_id: u32,
+        params: &SamplingParams,
+        rng_unit: f32,
+        constraint: Option<&mut crate::grammar::GrammarConstraint>,
+    ) -> Result<(u32, bool), String> {
         versorc_tiering::active_thermal_pace_check(self.curr_pos, 4)?;
         self.forward_token_hidden(token_id)?;
         self.compute_logits();
@@ -630,16 +636,22 @@ impl VersorCTransformer {
         self.spans.head_copy_us += __t_hc.elapsed().as_secs_f64() * 1e6;
 
         let __t_s = std::time::Instant::now();
-        // Scan only the real vocabulary: logits_buffer is padded past vocab_size, and
-        // sampling across the padding cost milliseconds for no possible token.
-        let logits = &self.logits_buffer[..self.vocab_size.min(self.logits_buffer.len())];
-        let out = if params.temperature <= 0.001 {
-            Ok(sample_greedy(logits))
-        } else {
-            Ok(sample_top_p(logits, params.temperature, params.top_p, rng_unit))
-        };
+        let max_len = self.vocab_size.min(self.logits_buffer.len());
+        let logits = &mut self.logits_buffer[..max_len];
+        let (out, stop) = crate::sampler::sample_token_constrained(
+            logits,
+            &[],
+            params,
+            rng_unit,
+            constraint,
+        );
         self.spans.sampler_us += __t_s.elapsed().as_secs_f64() * 1e6;
-        out
+        Ok((out, stop))
+    }
+
+    /// Autoregressively generates next token from an input token, masking non-text control tokens in-place.
+    pub fn step_generate(&mut self, token_id: u32, params: &SamplingParams, rng_unit: f32) -> Result<u32, String> {
+        self.step_generate_constrained(token_id, params, rng_unit, None).map(|(t, _)| t)
     }
 }
 

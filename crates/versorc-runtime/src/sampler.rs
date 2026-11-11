@@ -261,6 +261,30 @@ pub fn sample_token(
     }
 }
 
+/// Samples a token while enforcing an optional grammar constraint.
+/// If `constraint` is `Some`, applies logit masking before sampling and commits the sampled token.
+/// Returns `(sampled_token, should_stop)`.
+pub fn sample_token_constrained(
+    logits: &mut [f32],
+    recent_tokens: &[u32],
+    params: &SamplingParams,
+    rng_unit: f32,
+    constraint: Option<&mut crate::grammar::GrammarConstraint>,
+) -> (u32, bool) {
+    if let Some(c) = constraint {
+        match c.apply_mask(logits) {
+            Ok(stop) if stop => return (0, true),
+            Err(_) => return (0, true),
+            _ => {}
+        }
+        let tok = sample_token(logits, recent_tokens, params, rng_unit);
+        let stop = c.commit_token(tok).unwrap_or(true);
+        (tok, stop)
+    } else {
+        (sample_token(logits, recent_tokens, params, rng_unit), false)
+    }
+}
+
 /// Temperature and Top-P (Nucleus) sampling with stable softmax.
 pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_unit: f32) -> u32 {
     if temperature <= 0.001 || top_p <= 0.001 {

@@ -296,8 +296,8 @@ fn extract_tool_call(text: &str) -> Option<serde_json::Value> {
 
 fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) -> Option<serde_json::Value> {
     if let Some(start) = text.find('{') {
-        let norm = crate::agent::sanitize_llm_json(&text[start..]);
-        let bytes = norm.as_bytes();
+        let sub = &text[start..];
+        let bytes = sub.as_bytes();
         let mut depth = 0i32;
         let mut in_str = false;
         let mut escaped = false;
@@ -328,8 +328,8 @@ fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) ->
             }
         }
         if let Some(end_idx) = end {
-            let candidate = &norm[..end_idx];
-            if let Some(v) = crate::agent::try_parse_llm_json(candidate) {
+            let candidate = crate::agent::sanitize_llm_json(&sub[..end_idx]);
+            if let Some(v) = crate::agent::try_parse_llm_json(&candidate) {
                 if let Some(raw_name) = v.get("name").and_then(|n| n.as_str()) {
                     if let Some(resolved_name) = resolve_allowed_tool_name(raw_name, allowed_tools) {
                         let mut args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -661,6 +661,33 @@ impl InferenceBackend {
         }
     }
 
+    pub fn step_generate_constrained(
+        &self,
+        token: u32,
+        _pos: usize,
+        params: &SamplingParams,
+        rng_unit: f32,
+        constraint: Option<&mut versorc_runtime::GrammarConstraint>,
+    ) -> Result<(u32, bool), String> {
+        match self {
+            InferenceBackend::Dense(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.step_generate_constrained(token, params, rng_unit, constraint)
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.step_generate_constrained(token, _pos, params, rng_unit, constraint)
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.step_generate_constrained(token, _pos, params, rng_unit, constraint)
+            }
+        }
+    }
+
     pub fn step_generate(
         &self,
         token: u32,
@@ -668,23 +695,7 @@ impl InferenceBackend {
         params: &SamplingParams,
         rng_unit: f32,
     ) -> Result<u32, String> {
-        match self {
-            InferenceBackend::Dense(m) => {
-                let mut guard = m.lock().unwrap();
-                guard.step_generate(token, params, rng_unit)
-                    .map_err(|e| e.to_string())
-            }
-            #[cfg(feature = "moe")]
-            InferenceBackend::MoE(m) => {
-                let mut guard = m.lock().unwrap();
-                guard.step_generate(token, _pos, params, rng_unit)
-            }
-            #[cfg(feature = "moe")]
-            InferenceBackend::Qwen3Next(m) => {
-                let mut guard = m.lock().unwrap();
-                guard.step_generate(token, _pos, params, rng_unit)
-            }
-        }
+        self.step_generate_constrained(token, _pos, params, rng_unit, None).map(|(t, _)| t)
     }
 
     pub fn telemetry(&self) -> BackendTelemetry {
@@ -817,6 +828,7 @@ pub struct ServerState {
     pub backend: InferenceBackend,
     pub tokenizer: VersorCTokenizer,
     pub infer_lock: Mutex<()>,
+    pub grammar_engine: Option<versorc_runtime::GrammarEngine>,
 }
 
 pub fn load_configured_transformer(
@@ -1437,11 +1449,16 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
             )
         })?;
 
+    let grammar_engine = versorc_runtime::GrammarEngine::new(&tokenizer)
+        .map_err(|e| eprintln!("[SERVER] Grammar engine init note: {}", e))
+        .ok();
+
     let state = Arc::new(ServerState {
         model_name: model_filename.clone(),
         backend,
         tokenizer,
         infer_lock: Mutex::new(()),
+        grammar_engine,
     });
 
     let addr = format!("0.0.0.0:{}", port);
@@ -2162,6 +2179,33 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
     };
 
+    let tool_choice_required = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("required"))
+        .unwrap_or(false);
+
+    let mut grammar_constraint = if let Some(ref engine) = state.grammar_engine {
+        if tool_choice_required && req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+            let tool_vals: Vec<serde_json::Value> = req
+                .tools
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|t| json!({
+                    "name": t.function.name,
+                    "parameters": t.function.parameters
+                }))
+                .collect();
+            versorc_runtime::GrammarConstraint::from_tools_schema(engine, &tool_vals).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let _infer_guard = state.infer_lock.lock().unwrap();
 
     if stream_mode {
@@ -2219,12 +2263,18 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let mut ttft_ms = 0.0;
         let mut gen_count = 0usize;
         let mut hit_eos = false;
-        let mut suppressed_content_stream = tools_active;
-        let mut flushed_up_to = 0usize;
+        let mut tool_mode_active = false;
+        let mut tool_buffer = String::new();
 
         for step in 0..max_gen {
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
+            let (next_tok, should_stop) = match state.backend.step_generate_constrained(
+                curr_token,
+                pos,
+                &params,
+                rng.next_f32(),
+                grammar_constraint.as_mut(),
+            ) {
+                Ok(res) => res,
                 Err(e) => {
                     let payload = json!({"error": {"message": format!("decoding failed mid-stream: {}", e), "type": "server_error", "code": "inference_failed"}});
                     let _ = stream.write_all(format!("data: {}\n\n", payload).as_bytes());
@@ -2239,7 +2289,8 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             pos += 1;
 
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = should_stop
+                || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
                 || piece.contains("<|user|>");
@@ -2254,7 +2305,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             curr_token = next_tok;
 
             // Stop immediately if model starts regurgitating tool preamble
-            if let Some( cut_idx ) = stream_text.find("\nAvailable functions:").or_else(|| stream_text.find("Available functions:")) {
+            if let Some(cut_idx) = stream_text.find("\nAvailable functions:").or_else(|| stream_text.find("Available functions:")) {
                 stream_text.truncate(cut_idx);
                 hit_eos = true;
                 break;
@@ -2266,36 +2317,19 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 break;
             }
 
-            // Decide whether we are buffering a tool call or streaming prose
-            if suppressed_content_stream {
+            // Detection of tool call initiation in the stream
+            if tools_active && !tool_mode_active {
                 let trimmed = stream_text.trim_start();
-                if trimmed.len() >= 4
-                    && !trimmed.starts_with('{')
-                    && !trimmed.starts_with("```")
-                    && !trimmed.starts_with("<tool_call>")
-                {
-                    // Plain conversational text: switch to live streaming and flush buffered prefix
-                    suppressed_content_stream = false;
-                    let to_send = stream_text[flushed_up_to..].to_string();
-                    flushed_up_to = stream_text.len();
-                    let sse_payload = json!({
-                        "id": "chatcmpl-versorc-stream",
-                        "object": "chat.completion.chunk",
-                        "created": 1792348800,
-                        "model": state.model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": to_send },
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    });
-                    if stream.write_all(format!("data: {}\n\n", sse_payload).as_bytes()).is_err() {
-                        break;
-                    }
-                    let _ = stream.flush();
+                if trimmed.starts_with('{') || trimmed.starts_with("```") || trimmed.starts_with("<tool_call>") {
+                    tool_mode_active = true;
                 }
+            }
+
+            if tool_mode_active {
+                // Buffer tool call tokens; DO NOT leak them into conversational content
+                tool_buffer.push_str(&piece);
             } else {
-                flushed_up_to = stream_text.len();
+                // Conversational prose: stream chunk to client
                 let sse_payload = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
@@ -2346,9 +2380,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 }]
             });
             let _ = stream.write_all(format!("data: {}\n\n", tc_chunk).as_bytes());
-        } else if suppressed_content_stream && flushed_up_to < stream_text.len() {
-            // Buffered text was not a valid tool call; flush if it isn't a broken {"name": ...} stub
-            let rem = stream_text[flushed_up_to..].trim();
+        } else if tool_mode_active && !tool_buffer.is_empty() {
+            // Flush buffered text if not parsed as tool call
+            let rem = tool_buffer.trim();
             if !rem.is_empty() && !rem.starts_with("{\"name\"") {
                 let flush_chunk = json!({
                     "id": "chatcmpl-versorc-stream",
@@ -2365,6 +2399,24 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             }
         }
 
+        let stop_chunk = json!({
+            "id": "chatcmpl-versorc-stream",
+            "object": "chat.completion.chunk",
+            "created": 1792348800,
+            "model": state.model_name,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens.len(),
+                "completion_tokens": gen_count,
+                "total_tokens": prompt_tokens.len() + gen_count
+            }
+        });
+        let _ = stream.write_all(format!("data: {}\n\n", stop_chunk).as_bytes());
+        let _ = stream.write_all(b"data: [DONE]\n\n");
         let stop_chunk = json!({
             "id": "chatcmpl-versorc-stream",
             "object": "chat.completion.chunk",
@@ -2436,8 +2488,14 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         for step in 0..max_gen {
             let t_step = Instant::now();
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
+            let (next_tok, should_stop) = match state.backend.step_generate_constrained(
+                curr_token,
+                pos,
+                &params,
+                rng.next_f32(),
+                grammar_constraint.as_mut(),
+            ) {
+                Ok(res) => res,
                 Err(e) => {
                     send_error_500(
                         &mut stream,
@@ -2453,7 +2511,8 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             println!("[SERVER] Step {} generated token {} in {:.2?}", step, next_tok, t_step.elapsed());
             pos += 1;
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = should_stop
+                || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
                 || piece.contains("<|user|>");

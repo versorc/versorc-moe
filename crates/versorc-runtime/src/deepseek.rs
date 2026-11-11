@@ -2669,15 +2669,15 @@ impl DeepSeekModel {
         self.prefill_at(tokens, 0)
     }
 
-    /// Single autoregressive generation step. Forwards `token` at `pos`, then samples
-    /// the next token using `params` with repetition penalty applied across recent history.
-    pub fn step_generate(
+    /// Single autoregressive generation step with optional grammar constraint.
+    pub fn step_generate_constrained(
         &mut self,
         token: u32,
         pos: usize,
         params: &crate::sampler::SamplingParams,
         rng_unit: f32,
-    ) -> Result<u32, String> {
+        constraint: Option<&mut crate::grammar::GrammarConstraint>,
+    ) -> Result<(u32, bool), String> {
         if pos >= self.max_ctx {
             return Err(format!("Position {} exceeds max context {}", pos, self.max_ctx));
         }
@@ -2687,13 +2687,26 @@ impl DeepSeekModel {
             self.recent_tokens.drain(0..excess);
         }
         self.forward(token, pos)?;
-        let next_tok = crate::sampler::sample_token(
+        let (next_tok, should_stop) = crate::sampler::sample_token_constrained(
             &mut self.logits,
             &self.recent_tokens,
             params,
             rng_unit,
+            constraint,
         );
-        Ok(next_tok)
+        Ok((next_tok, should_stop))
+    }
+
+    /// Single autoregressive generation step. Forwards `token` at `pos`, then samples
+    /// the next token using `params` with repetition penalty applied across recent history.
+    pub fn step_generate(
+        &mut self,
+        token: u32,
+        pos: usize,
+        params: &crate::sampler::SamplingParams,
+        rng_unit: f32,
+    ) -> Result<u32, String> {
+        self.step_generate_constrained(token, pos, params, rng_unit, None).map(|(t, _)| t)
     }
 }
 

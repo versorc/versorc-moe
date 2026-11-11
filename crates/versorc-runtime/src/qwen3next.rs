@@ -1120,6 +1120,34 @@ impl Qwen3NextModel {
         }
     }
 
+    /// Single autoregressive generation step with optional grammar constraint.
+    pub fn step_generate_constrained(
+        &mut self,
+        token: u32,
+        pos: usize,
+        params: &crate::sampler::SamplingParams,
+        rng_unit: f32,
+        constraint: Option<&mut crate::grammar::GrammarConstraint>,
+    ) -> Result<(u32, bool), String> {
+        if pos >= self.max_ctx {
+            return Err(format!("Position {} exceeds max context {}", pos, self.max_ctx));
+        }
+        self.forward(token, pos)?;
+        let (next_tok, should_stop) = crate::sampler::sample_token_constrained(
+            &mut self.logits,
+            &self.recent_tokens,
+            params,
+            rng_unit,
+            constraint,
+        );
+        self.recent_tokens.push(next_tok);
+        if self.recent_tokens.len() > 128 {
+            let excess = self.recent_tokens.len() - 128;
+            self.recent_tokens.drain(0..excess);
+        }
+        Ok((next_tok, should_stop))
+    }
+
     /// Single autoregressive generation step.
     pub fn step_generate(
         &mut self,
@@ -1128,22 +1156,7 @@ impl Qwen3NextModel {
         params: &crate::sampler::SamplingParams,
         rng_unit: f32,
     ) -> Result<u32, String> {
-        if pos >= self.max_ctx {
-            return Err(format!("Position {} exceeds max context {}", pos, self.max_ctx));
-        }
-        self.forward(token, pos)?;
-        let next_tok = crate::sampler::sample_token(
-            &mut self.logits,
-            &self.recent_tokens,
-            params,
-            rng_unit,
-        );
-        self.recent_tokens.push(next_tok);
-        if self.recent_tokens.len() > 128 {
-            let excess = self.recent_tokens.len() - 128;
-            self.recent_tokens.drain(0..excess);
-        }
-        Ok(next_tok)
+        self.step_generate_constrained(token, pos, params, rng_unit, None).map(|(t, _)| t)
     }
 
     /// Evaluates Attention GQA block for layer `l` (where `l % 4 == 3`).

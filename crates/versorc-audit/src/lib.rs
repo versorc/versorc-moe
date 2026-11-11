@@ -28,6 +28,7 @@ pub mod audit_18_endpoint_monitor;
 pub mod audit_19_post_inference_telemetry;
 #[cfg(feature = "moe")]
 pub mod audit_20_competitive_viability;
+pub mod audit_22_tool_grammar_execution;
 pub mod crucible;
 pub mod diagnostic;
 pub mod provenance;

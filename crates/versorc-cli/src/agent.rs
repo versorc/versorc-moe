@@ -112,8 +112,28 @@ impl DopSessionBuffer {
 pub struct NativeToolRegistry;
 
 pub fn sanitize_llm_json(s: &str) -> String {
-    let mut normalized = String::with_capacity(s.len());
-    for c in s.chars() {
+    // 0. Unwrap <tool_call> tags if present
+    let text = if let Some(start) = s.find("<tool_call>") {
+        let content_start = start + "<tool_call>".len();
+        if let Some(end) = s[content_start..].find("</tool_call>") {
+            &s[content_start..content_start + end]
+        } else {
+            &s[content_start..]
+        }
+    } else if let Some(start) = s.find("```json") {
+        let content_start = start + "```json".len();
+        if let Some(end) = s[content_start..].find("```") {
+            &s[content_start..content_start + end]
+        } else {
+            &s[content_start..]
+        }
+    } else {
+        s
+    };
+
+    // 1. Normalize typographic/smart quotes
+    let mut normalized = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
         match c {
             '“' | '”' => normalized.push('"'),
             '‘' | '’' => normalized.push('\''),
@@ -121,46 +141,208 @@ pub fn sanitize_llm_json(s: &str) -> String {
         }
     }
 
-    let mut out = String::with_capacity(normalized.len());
-    let mut chars = normalized.chars().peekable();
+    // 2. Token-level state machine: handles strings, escapes, Python literals, comments, unescaped newlines
+    let mut out = String::with_capacity(normalized.len() + 32);
+    let chars: Vec<char> = normalized.chars().collect();
+    let n = chars.len();
+    let mut i = 0;
+    let mut in_str = false;
     let mut in_single_quote = false;
-    let mut in_double_quote = false;
+    let mut str_escaped = false;
 
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+    while i < n {
+        let c = chars[i];
+
+        if in_str {
+            if str_escaped {
+                str_escaped = false;
+                if matches!(c, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
                     out.push('\\');
-                    out.push(chars.next().unwrap());
+                    out.push(c);
                 } else {
-                    // LLM emitted unnecessary/invalid escape like \_ or \. or \'
-                    out.push(chars.next().unwrap());
+                    // Drop invalid escape backslash, keep char (e.g. \_ -> _)
+                    out.push(c);
                 }
-            } else {
-                out.push('\\');
+                i += 1;
+                continue;
+            }
+
+            if c == '\\' {
+                str_escaped = true;
+                i += 1;
+                continue;
+            }
+
+            if c == '"' {
+                in_str = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+
+            // Raw unescaped control characters inside JSON string literals
+            if c == '\n' {
+                out.push_str("\\n");
+                i += 1;
+                continue;
+            }
+            if c == '\r' {
+                i += 1;
+                continue;
+            }
+            if c == '\t' {
+                out.push_str("\\t");
+                i += 1;
+                continue;
+            }
+
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        if in_single_quote {
+            if str_escaped {
+                str_escaped = false;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                str_escaped = true;
+                i += 1;
+                continue;
+            }
+            if c == '\'' {
+                in_single_quote = false;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if c == '\n' {
+                out.push_str("\\n");
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                // Escape nested double quotes inside single-quoted strings
+                out.push_str("\\\"");
+                i += 1;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        // Outside strings:
+        // Skip single-line comments // ...
+        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
             }
             continue;
         }
 
-        if c == '"' && !in_single_quote {
-            in_double_quote = !in_double_quote;
+        if c == '"' {
+            in_str = true;
             out.push('"');
-        } else if c == '\'' && !in_double_quote {
-            // Convert single quote used as JSON delimiter to double quote
-            out.push('"');
-            in_single_quote = !in_single_quote;
-        } else {
-            out.push(c);
+            i += 1;
+            continue;
         }
+
+        if c == '\'' {
+            in_single_quote = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+
+        // Replace Python literals outside strings (e.g. False -> false, True -> true, None -> null)
+        if c == 'F' && i + 4 < n && &chars[i..i + 5] == &['F', 'a', 'l', 's', 'e'] {
+            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+            let next_ok = i + 5 == n || !chars[i + 5].is_alphanumeric();
+            if prev_ok && next_ok {
+                out.push_str("false");
+                i += 5;
+                continue;
+            }
+        }
+
+        if c == 'T' && i + 3 < n && &chars[i..i + 4] == &['T', 'r', 'u', 'e'] {
+            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+            let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
+            if prev_ok && next_ok {
+                out.push_str("true");
+                i += 4;
+                continue;
+            }
+        }
+
+        if c == 'N' && i + 3 < n && &chars[i..i + 4] == &['N', 'o', 'n', 'e'] {
+            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+            let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
+            if prev_ok && next_ok {
+                out.push_str("null");
+                i += 4;
+                continue;
+            }
+        }
+
+        out.push(c);
+        i += 1;
     }
-    out
+
+    // 3. Remove trailing commas before } or ]
+    let mut cleaned = String::with_capacity(out.len());
+    let out_chars: Vec<char> = out.chars().collect();
+    let m = out_chars.len();
+    let mut j = 0;
+    while j < m {
+        if out_chars[j] == ',' {
+            let mut k = j + 1;
+            while k < m && out_chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < m && (out_chars[k] == '}' || out_chars[k] == ']') {
+                j += 1;
+                continue;
+            }
+        }
+        cleaned.push(out_chars[j]);
+        j += 1;
+    }
+
+    cleaned
 }
 
 pub fn try_parse_llm_json(s: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(s).ok().or_else(|| {
-        let cleaned = sanitize_llm_json(s);
-        serde_json::from_str(&cleaned).ok()
-    })
+    if let Ok(v) = serde_json::from_str(s) {
+        return Some(v);
+    }
+    let cleaned = sanitize_llm_json(s);
+    if let Ok(v) = serde_json::from_str(&cleaned) {
+        return Some(v);
+    }
+
+    // Fallback for truncated outputs: try closing unclosed quotes and braces
+    let mut auto_closed = cleaned.clone();
+    let open_quotes = auto_closed.chars().filter(|&c| c == '"').count();
+    if open_quotes % 2 != 0 {
+        auto_closed.push('"');
+    }
+    let open_braces = auto_closed.chars().filter(|&c| c == '{').count();
+    let close_braces = auto_closed.chars().filter(|&c| c == '}').count();
+    if open_braces > close_braces {
+        for _ in 0..(open_braces - close_braces) {
+            auto_closed.push('}');
+        }
+        if let Ok(v) = serde_json::from_str(&auto_closed) {
+            return Some(v);
+        }
+    }
+
+    None
 }
 
 pub fn has_complete_tool_call(text: &str) -> bool {
@@ -178,11 +360,38 @@ pub fn has_complete_tool_call(text: &str) -> bool {
         }
     }
     if let Some(start) = text.find('{') {
-        let norm = sanitize_llm_json(&text[start..]);
-        let open = norm.chars().filter(|&c| c == '{').count();
-        let close = norm.chars().filter(|&c| c == '}').count();
-        if open > 0 && open == close {
-            return true;
+        let sub = &text[start..];
+        let bytes = sub.as_bytes();
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut saw_open = false;
+        for &b in bytes {
+            let c = b as char;
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => in_str = true,
+                '{' => {
+                    saw_open = true;
+                    depth += 1;
+                }
+                '}' => {
+                    depth -= 1;
+                    if saw_open && depth == 0 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     false
@@ -497,11 +706,14 @@ pub fn handle_agent(args: &[String]) {
         }
     };
 
+    let grammar_engine = versorc_runtime::GrammarEngine::new(&tokenizer).ok();
+
     let shared_state = Arc::new(crate::serve::ServerState {
         model_name: model_filename.clone(),
         backend,
         tokenizer: tokenizer.clone(),
         infer_lock: std::sync::Mutex::new(()),
+        grammar_engine,
     });
 
     // 2. Launch Background Wire Compatibility Server (if enabled)
@@ -776,5 +988,27 @@ mod tests {
         assert!(has_complete_tool_call(r#"{"name": "write_file", "arguments": {}}"#));
         assert!(!has_complete_tool_call(r#"{"name": "write_file", "arguments": {"#));
         assert!(!has_complete_tool_call("I will now write a file:"));
+    }
+
+    #[test]
+    fn test_sanitize_python_booleans_and_trailing_commas() {
+        let raw = r#"{"name": "terminal", "arguments": {"background": False, "reset": True, "data": None, "command": "echo 'hi'",}}"#;
+        let parsed = try_parse_llm_json(raw).expect("Must parse Python booleans and trailing commas");
+        assert_eq!(parsed["arguments"]["background"], false);
+        assert_eq!(parsed["arguments"]["reset"], true);
+        assert_eq!(parsed["arguments"]["data"], serde_json::Value::Null);
+        assert_eq!(parsed["arguments"]["command"], "echo 'hi'");
+    }
+
+    #[test]
+    fn test_sanitize_truncated_json_and_unescaped_newlines() {
+        let raw = "{\"name\": \"terminal\", \"arguments\": {\"background\": False, \"command\": \"bash -c \\\"python -c 'import statistics;'\\\"";
+        let parsed = try_parse_llm_json(raw).expect("Must recover and parse truncated JSON");
+        assert_eq!(parsed["name"], "terminal");
+        assert_eq!(parsed["arguments"]["background"], false);
+
+        let multiline = "{\n  \"code\": \"import math\nprint(math.pi)\"\n}";
+        let parsed_multiline = try_parse_llm_json(multiline).expect("Must parse unescaped newlines in JSON strings");
+        assert_eq!(parsed_multiline["code"], "import math\nprint(math.pi)");
     }
 }
