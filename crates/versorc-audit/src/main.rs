@@ -38,7 +38,9 @@ fn print_usage() {
     println!("  multi-strata   Audit 17: Multi-Strata MoE Orchestration & Libdis Gateway Integration Battery");
     println!("  endpoint       Audit 18: Real-Time Endpoint Connection & TTFT / Tok/s Monitor");
     println!("  telemetry      Audit 19: Post-Inference Log Telemetry, Truncation & Latency Diagnosis");
-    println!("  viability      Audit 20: Competitive Viability Battery (Prefill, Decode, J/tok vs Ollama)\n");
+    println!("  viability      Audit 20: Competitive Viability Battery (Prefill, Decode, J/tok vs Ollama)");
+    println!("  tool-grammar   Audit 22: Tool Grammar & Structured Logit Masking Engine");
+    println!("  agent-pathologies Audit 23: Agent Tool Pathologies, Hallucination Recovery & Shell Sanitization\n");
     println!("Options:");
     println!("  --file <path>  Audit log path (default: audit/inference_audit.jsonl)");
     println!("  --tail <N>     Show only the last N requests in telemetry report");
@@ -402,6 +404,47 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("\x1b[31m[ERROR] Viability benchmark execution failed: {}\x1b[0m", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "tool-grammar" | "grammar" | "audit-22" => {
+            match audit_22_tool_grammar_execution::run_tool_grammar_audit() {
+                Ok(rep) => {
+                    println!("\x1b[38;2;0;225;255m[AUDIT 22: TOOL GRAMMAR & STRUCTURED DECODING ENGINE]\x1b[0m");
+                    println!("  * Gate 1 (Python Literal AST Sanitization):    {}", if rep.gate1_sanitization_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 2 (LLGuidance Logit Grammar Masking):  {}", if rep.gate2_grammar_masking_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 3 (OpenAI SSE Streaming Wire Protocol): {}", if rep.gate3_sse_streaming_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 4 (In-Process Native Tool Execution):   {}", if rep.gate4_execution_loop_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * All Gates Passed: {}", if rep.all_passed { "\x1b[32mYES\x1b[0m" } else { "\x1b[31mNO\x1b[0m" });
+                    if !rep.all_passed {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m[ERROR] Tool grammar audit failed: {}\x1b[0m", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        "agent-pathologies" | "pathologies" | "audit-23" => {
+            match audit_23_agent_tool_pathologies::run_agent_pathologies_audit() {
+                Ok(rep) => {
+                    println!("\x1b[38;2;0;225;255m[AUDIT 23: AGENT TOOL PATHOLOGIES & RECOVERY ENGINE]\x1b[0m");
+                    println!("  * Gate 1 (Heuristic Tool & Parameter Recovery): {}", if rep.gate1_recovery_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 2 (Shell Quote Sanitization & Exit 0):   {}", if rep.gate2_shell_sanitization_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 3 (Zero Empty Response Wire Guarantee):  {}", if rep.gate3_zero_empty_response_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Gate 4 (Historical Log Forensic Analysis):    {}", if rep.gate4_forensic_analysis_passed { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+                    println!("  * Requests Analyzed in Forensic Log:            {}", rep.historical_requests_analyzed);
+                    println!("  * Historical Tool Requests:                     {}", rep.historical_tool_requests);
+                    println!("  * Hallucinated Names Detected in History:       {}", rep.historical_hallucinations_detected);
+                    println!("  * All Gates Passed: {}", if rep.all_passed { "\x1b[32mYES\x1b[0m" } else { "\x1b[31mNO\x1b[0m" });
+                    if !rep.all_passed {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m[ERROR] Agent pathologies audit failed: {}\x1b[0m", e);
                     std::process::exit(1);
                 }
             }

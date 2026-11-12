@@ -228,9 +228,50 @@ fn build_tool_preamble(tools: &[ToolDef]) -> String {
     out
 }
 
+/// Records an agent tool pathology or sanitization event into `audit/agent_pathologies.jsonl`.
+pub fn record_agent_pathology(
+    pathology_type: &str,
+    model: &str,
+    raw_name: Option<&str>,
+    resolved_tool: Option<&str>,
+    resolution: &str,
+    sample: &str,
+) {
+    let log_path = std::path::Path::new("audit/agent_pathologies.jsonl");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let timestamp = format!(
+        "{:.3}Z",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+    );
+    let sample_clean = sample.trim();
+    let sample_snip = if sample_clean.len() > 160 {
+        &sample_clean[..160]
+    } else {
+        sample_clean
+    };
+    let entry = json!({
+        "timestamp": timestamp,
+        "model": model,
+        "pathology_type": pathology_type,
+        "raw_tool_name": raw_name,
+        "resolved_tool": resolved_tool,
+        "resolution": resolution,
+        "sample": sample_snip,
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+        use std::io::Write;
+        let _ = writeln!(file, "{}", entry);
+    }
+}
+
 /// Resolves a model-emitted tool name against the request's allowed `ToolDef` list,
 /// mapping common aliases (`bash` -> `terminal`, etc.) and rejecting hallucinated names.
-fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef]>) -> Option<String> {
+pub fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef]>) -> Option<String> {
     let clean = raw_name.trim();
     if clean.is_empty() {
         return None;
@@ -246,10 +287,10 @@ fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef]>) 
     }
     let alias_targets: &[&str] = match clean.to_lowercase().as_str() {
         "bash" | "sh" | "exec" | "shell" | "run_command" | "cmd" => &["terminal", "bash", "execute_code"],
-        "create_file" | "save_file" | "write" => &["write_file"],
-        "read" | "cat" | "view_file" => &["read_file"],
-        "ls" | "dir" | "list_dir" | "find_files" => &["search_files", "terminal"],
-        "python" | "run_python" => &["execute_code", "terminal"],
+        "create_file" | "save_file" | "write" | "write_to_file" => &["write_file", "create_file"],
+        "read" | "cat" | "view_file" | "read_file_or_directory" => &["read_file", "read_file_or_directory"],
+        "ls" | "dir" | "list_dir" | "find_files" | "search_files" => &["search_files", "list_dir", "terminal"],
+        "python" | "run_python" | "py" => &["execute_code", "terminal"],
         _ => &[],
     };
     for target in alias_targets {
@@ -257,6 +298,119 @@ fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef]>) 
             return Some(found.function.name.clone());
         }
     }
+    None
+}
+
+/// Helper to select a preferred candidate tool name present in allowed_tools.
+fn resolve_tool_or_best(candidates: &[&str], allowed_tools: Option<&[ToolDef]>) -> Option<String> {
+    if let Some(tools) = allowed_tools {
+        if !tools.is_empty() {
+            for c in candidates {
+                if let Some(found) = tools.iter().find(|t| t.function.name.eq_ignore_ascii_case(c)) {
+                    return Some(found.function.name.clone());
+                }
+            }
+            return None;
+        }
+    }
+    candidates.first().map(|s| s.to_string())
+}
+
+/// Heuristically recovers canonical tool calls from argument signatures and domain verbs
+/// when a small model hallucinates the tool name (e.g. `parse_smiles` -> `write_file`).
+pub fn infer_tool_from_args_and_name(
+    raw_name: &str,
+    args: &mut serde_json::Value,
+    allowed_tools: Option<&[ToolDef]>,
+) -> Option<String> {
+    let raw_lower = raw_name.trim().to_lowercase();
+    let obj = args.as_object_mut()?;
+
+    // 1. File Writing intent:
+    // Arguments contain path/file/filename + content/code/text/body/data
+    let has_path = obj.contains_key("path") || obj.contains_key("file") || obj.contains_key("filename") || obj.contains_key("filepath");
+    let has_content = obj.contains_key("content") || obj.contains_key("code") || obj.contains_key("text") || obj.contains_key("body") || obj.contains_key("data");
+
+    if has_path && has_content {
+        let target_name = resolve_tool_or_best(&["write_file", "create_file", "write_to_file"], allowed_tools)?;
+        if !obj.contains_key("path") {
+            if let Some(val) = obj.remove("file").or_else(|| obj.remove("filename")).or_else(|| obj.remove("filepath")) {
+                obj.insert("path".to_string(), val);
+            }
+        }
+        if !obj.contains_key("content") {
+            if let Some(val) = obj.remove("code").or_else(|| obj.remove("text")).or_else(|| obj.remove("body")).or_else(|| obj.remove("data")) {
+                obj.insert("content".to_string(), val);
+            }
+        }
+        return Some(target_name);
+    }
+
+    // 2. File Reading intent:
+    // Arguments contain path/file/filename and NO content/code/command
+    if has_path && !has_content && !obj.contains_key("command") && !obj.contains_key("cmd") {
+        let target_name = resolve_tool_or_best(&["read_file", "read_file_or_directory", "view_file"], allowed_tools)?;
+        if !obj.contains_key("path") {
+            if let Some(val) = obj.remove("file").or_else(|| obj.remove("filename")).or_else(|| obj.remove("filepath")) {
+                obj.insert("path".to_string(), val);
+            }
+        }
+        return Some(target_name);
+    }
+
+    // 3. Shell / Terminal execution intent:
+    if obj.contains_key("command") || obj.contains_key("cmd") || obj.contains_key("shell")
+        || raw_lower.contains("bash") || raw_lower.contains("term") || raw_lower.contains("exec")
+    {
+        let target_name = resolve_tool_or_best(&["terminal", "bash", "execute_code"], allowed_tools)?;
+        if !obj.contains_key("command") {
+            if let Some(val) = obj.remove("cmd").or_else(|| obj.remove("shell")) {
+                obj.insert("command".to_string(), val);
+            }
+        }
+        if let Some(cmd_val) = obj.get("command").and_then(|c| c.as_str()) {
+            let sanitized = crate::agent::sanitize_terminal_command(cmd_val);
+            obj.insert("command".to_string(), json!(sanitized));
+        }
+        return Some(target_name);
+    }
+
+    // 4. Pure code execution intent:
+    if has_content && !has_path {
+        if let Some(target) = resolve_tool_or_best(&["execute_code", "browser_exec"], allowed_tools) {
+            if !obj.contains_key("code") {
+                if let Some(val) = obj.remove("content").or_else(|| obj.remove("text")) {
+                    obj.insert("code".to_string(), val);
+                }
+            }
+            return Some(target);
+        } else if let Some(target) = resolve_tool_or_best(&["terminal", "bash"], allowed_tools) {
+            if let Some(code_val) = obj.get("code").or_else(|| obj.get("content")).and_then(|c| c.as_str()) {
+                let wrapped = format!("python3 -c \"{}\"", code_val.replace('"', "\\\""));
+                obj.clear();
+                obj.insert("command".to_string(), json!(wrapped));
+                return Some(target);
+            }
+        }
+    }
+
+    // 5. Domain verb heuristics in raw tool name:
+    if raw_lower.contains("smiles") || raw_lower.contains("script") || raw_lower.contains("save") || raw_lower.contains("write") {
+        if let Some(target_name) = resolve_tool_or_best(&["write_file", "create_file"], allowed_tools) {
+            if obj.contains_key("path") || obj.contains_key("code") || obj.contains_key("content") {
+                if !obj.contains_key("path") {
+                    obj.insert("path".to_string(), json!("script.py"));
+                }
+                if !obj.contains_key("content") {
+                    if let Some(c) = obj.remove("code").or_else(|| obj.remove("text")) {
+                        obj.insert("content".to_string(), c);
+                    }
+                }
+                return Some(target_name);
+            }
+        }
+    }
+
     None
 }
 
@@ -294,7 +448,7 @@ fn extract_tool_call(text: &str) -> Option<serde_json::Value> {
     extract_tool_call_validated(text, None)
 }
 
-fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) -> Option<serde_json::Value> {
+pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) -> Option<serde_json::Value> {
     if let Some(start) = text.find('{') {
         let sub = &text[start..];
         let bytes = sub.as_bytes();
@@ -330,38 +484,90 @@ fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) ->
         if let Some(end_idx) = end {
             let candidate = crate::agent::sanitize_llm_json(&sub[..end_idx]);
             if let Some(v) = crate::agent::try_parse_llm_json(&candidate) {
-                if let Some(raw_name) = v.get("name").and_then(|n| n.as_str()) {
-                    if let Some(resolved_name) = resolve_allowed_tool_name(raw_name, allowed_tools) {
-                        let mut args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                        // Unwrap accidental `{"properties": {...}}` nesting
-                        while let Some(inner_props) = args.get("properties").cloned() {
-                            if inner_props.is_object() {
-                                args = inner_props;
-                            } else {
-                                break;
-                            }
-                        }
-                        if is_schema_echo_or_dummy(&args) {
-                            return None;
-                        }
-                        // Reject empty arguments when the tool requires arguments (e.g. terminal, write_file, read_file)
-                        if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
-                            && matches!(resolved_name.as_str(), "terminal" | "bash" | "write_file" | "read_file" | "execute_code" | "patch" | "browser_exec")
-                        {
-                            return None;
-                        }
-                        let args_str = if args.is_string() {
-                            args.as_str().unwrap_or("{}").to_string()
-                        } else {
-                            args.to_string()
-                        };
-                        return Some(json!({
-                            "index": 0,
-                            "id": format!("call_{}", resolved_name),
-                            "type": "function",
-                            "function": { "name": resolved_name, "arguments": args_str }
-                        }));
+                let raw_name_opt = v.get("name").and_then(|n| n.as_str());
+                let mut args = v.get("arguments").cloned().unwrap_or_else(|| {
+                    if raw_name_opt.is_none() {
+                        v.clone()
+                    } else {
+                        json!({})
                     }
+                });
+
+                // Unwrap accidental `{"properties": {...}}` nesting
+                while let Some(inner_props) = args.get("properties").cloned() {
+                    if inner_props.is_object() {
+                        args = inner_props;
+                    } else {
+                        break;
+                    }
+                }
+
+                if is_schema_echo_or_dummy(&args) {
+                    record_agent_pathology("SchemaEchoRejected", "unknown", raw_name_opt, None, "RejectedDummySchema", &candidate);
+                    return None;
+                }
+
+                let raw_name = raw_name_opt.unwrap_or("");
+                let resolved_name_opt = resolve_allowed_tool_name(raw_name, allowed_tools)
+                    .or_else(|| {
+                        let inf = infer_tool_from_args_and_name(raw_name, &mut args, allowed_tools);
+                        if let Some(ref r) = inf {
+                            record_agent_pathology("HallucinatedToolNameRecovered", "unknown", Some(raw_name), Some(r), "MappedToCanonical", &candidate);
+                        }
+                        inf
+                    });
+
+                if let Some(resolved_name) = resolved_name_opt {
+                    if matches!(resolved_name.as_str(), "terminal" | "bash") {
+                        if let Some(cmd) = args.get("command").or_else(|| args.get("cmd")).and_then(|c| c.as_str()).map(|s| s.to_string()) {
+                            let sanitized = crate::agent::sanitize_terminal_command(&cmd);
+                            if sanitized != cmd {
+                                record_agent_pathology("ShellQuoteSanitized", "unknown", Some(&resolved_name), Some(&resolved_name), "SanitizedQuoting", &cmd);
+                            }
+                            args = json!({ "command": sanitized });
+                        }
+                    } else if matches!(resolved_name.as_str(), "write_file" | "create_file" | "write_to_file") {
+                        let path_val = args.get("path")
+                            .or_else(|| args.get("filename"))
+                            .or_else(|| args.get("file"))
+                            .or_else(|| args.get("filepath"))
+                            .cloned()
+                            .unwrap_or_else(|| json!("script.py"));
+                        let content_val = args.get("content")
+                            .or_else(|| args.get("code"))
+                            .or_else(|| args.get("text"))
+                            .or_else(|| args.get("body"))
+                            .or_else(|| args.get("data"))
+                            .cloned()
+                            .unwrap_or_else(|| json!(""));
+                        args = json!({ "path": path_val, "content": content_val });
+                    } else if matches!(resolved_name.as_str(), "read_file" | "read_file_or_directory" | "view_file") {
+                        let path_val = args.get("path")
+                            .or_else(|| args.get("filename"))
+                            .or_else(|| args.get("file"))
+                            .or_else(|| args.get("filepath"))
+                            .cloned()
+                            .unwrap_or_else(|| json!(""));
+                        args = json!({ "path": path_val });
+                    }
+
+                    // Reject empty arguments when the tool requires arguments
+                    if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
+                        && matches!(resolved_name.as_str(), "terminal" | "bash" | "write_file" | "read_file" | "execute_code" | "patch" | "browser_exec")
+                    {
+                        return None;
+                    }
+                    let args_str = if args.is_string() {
+                        args.as_str().unwrap_or("{}").to_string()
+                    } else {
+                        args.to_string()
+                    };
+                    return Some(json!({
+                        "index": 0,
+                        "id": format!("call_{}", resolved_name),
+                        "type": "function",
+                        "function": { "name": resolved_name, "arguments": args_str }
+                    }));
                 }
             }
         }
@@ -374,13 +580,14 @@ fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) ->
             let cmd = text[cmd_start..cmd_start + end_pos].trim();
             if !cmd.is_empty() && !cmd.starts_with("pip install") {
                 if let Some(resolved_name) = resolve_allowed_tool_name("terminal", allowed_tools) {
+                    let sanitized = crate::agent::sanitize_terminal_command(cmd);
                     return Some(json!({
                         "index": 0,
                         "id": format!("call_{}", resolved_name),
                         "type": "function",
                         "function": {
                             "name": resolved_name,
-                            "arguments": json!({"command": cmd}).to_string()
+                            "arguments": json!({"command": sanitized}).to_string()
                         }
                     }));
                 }
@@ -2381,9 +2588,20 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             });
             let _ = stream.write_all(format!("data: {}\n\n", tc_chunk).as_bytes());
         } else if tool_mode_active && !tool_buffer.is_empty() {
-            // Flush buffered text if not parsed as tool call
+            // Flush buffered text if not parsed as tool call:
+            // CRITICAL: NEVER DROP buffered text, even if it started with {"name" !
+            // If tool extraction failed, the model produced prose or unmapped structure.
+            // Swallowing it causes empty responses and client retries/timeout!
             let rem = tool_buffer.trim();
-            if !rem.is_empty() && !rem.starts_with("{\"name\"") {
+            if !rem.is_empty() {
+                record_agent_pathology(
+                    "EmptyStreamSuppressionAverted",
+                    &state.model_name,
+                    None,
+                    None,
+                    "FlushedAsContent",
+                    rem,
+                );
                 let flush_chunk = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
@@ -2399,24 +2617,6 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             }
         }
 
-        let stop_chunk = json!({
-            "id": "chatcmpl-versorc-stream",
-            "object": "chat.completion.chunk",
-            "created": 1792348800,
-            "model": state.model_name,
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": finish_reason
-            }],
-            "usage": {
-                "prompt_tokens": prompt_tokens.len(),
-                "completion_tokens": gen_count,
-                "total_tokens": prompt_tokens.len() + gen_count
-            }
-        });
-        let _ = stream.write_all(format!("data: {}\n\n", stop_chunk).as_bytes());
-        let _ = stream.write_all(b"data: [DONE]\n\n");
         let stop_chunk = json!({
             "id": "chatcmpl-versorc-stream",
             "object": "chat.completion.chunk",
@@ -3022,9 +3222,17 @@ mod tools_tests {
                     parameters: Some(json!({"type": "object", "properties": {"command": {"type": "string"}}})),
                 },
             },
+            ToolDef {
+                r#type: Some("function".to_string()),
+                function: FunctionDef {
+                    name: "write_file".to_string(),
+                    description: Some("Write file to disk".to_string()),
+                    parameters: Some(json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}})),
+                },
+            },
         ];
 
-        // 1. Hallucinated tool not in allowed list must be rejected
+        // 1. Hallucinated tool not in allowed list without recognizable args must be rejected
         assert!(extract_tool_call_validated(
             r#"{"name": "count_cards_in_live_poker", "arguments": {}}"#,
             Some(&hermes_tools)
@@ -3045,5 +3253,25 @@ mod tools_tests {
         assert_eq!(valid["index"], 0);
         let parsed_args: serde_json::Value = serde_json::from_str(valid["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_args["command"], "uname -a");
+
+        // 4. Hallucinated tool "parse_smiles" with path and code heuristically recovered to "write_file"
+        let recovered = extract_tool_call_validated(
+            r#"{"name": "parse_smiles", "arguments": {"path": "parse_smiles.py", "code": "import rdkit\n\ndef parse_smiles(smi):\n    return rdkit.Chem.MolFromSmiles(smi)"}}"#,
+            Some(&hermes_tools)
+        ).expect("Must heuristically recover hallucinated tool name to write_file");
+        assert_eq!(recovered["function"]["name"], "write_file");
+        let rec_args: serde_json::Value = serde_json::from_str(recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(rec_args["path"], "parse_smiles.py");
+        assert!(rec_args["content"].as_str().unwrap().contains("import rdkit"));
+
+        // 5. Shell command quoting syntax sanitized
+        let broken_shell = extract_tool_call_validated(
+            r#"{"name": "terminal", "arguments": {"command": "python -c \"import statistics; import random\"; import random; print(42)"}}"#,
+            Some(&hermes_tools)
+        ).expect("Must extract terminal call");
+        let shell_args: serde_json::Value = serde_json::from_str(broken_shell["function"]["arguments"].as_str().unwrap()).unwrap();
+        let cmd = shell_args["command"].as_str().unwrap();
+        assert!(cmd.starts_with("python3 -c \""));
+        assert!(!cmd.contains("\";"));
     }
 }
