@@ -125,7 +125,14 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     let call_1d = extract_tool_call_validated(junk, Some(&hermes_tools));
     let case_1d_ok = call_1d.is_none();
 
-    let gate1_passed = case_1a_ok && case_1b_ok && case_1c_ok && case_1d_ok;
+    // Case 1E: Markdown Python code block with filename from live user turn 2
+    let md_python = "Sí, puedo escribir el código en un archivo Python y guardarlo en el sistema. Aquí te muestro cómo podrías crear un archivo llamado count_cards_in_live_Poker.py con el siguiente contenido:\n```python\nimport os\nprint('poker')\n```";
+    let call_1e = extract_tool_call_validated(md_python, Some(&hermes_tools))
+        .ok_or_else(|| "Gate 1E Failed: markdown python code block not recovered as write_file".to_string())?;
+    let case_1e_ok = call_1e["function"]["name"] == "write_file"
+        && call_1e["function"]["arguments"].as_str().map(|s| s.contains("count_cards_in_live_Poker.py")).unwrap_or(false);
+
+    let gate1_passed = case_1a_ok && case_1b_ok && case_1c_ok && case_1d_ok && case_1e_ok;
 
     // ------------------------------------------------------------------------
     // GATE 2: Shell Quoting Syntax & Semicolon Sanitization (Exit 0 Parity)

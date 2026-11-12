@@ -595,6 +595,42 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
         }
     }
 
+    // Fallback: If no JSON tool call was found, check for ```python or ```py code blocks
+    // when the assistant wrote out a script intended for disk execution/creation
+    if let Some(start_pos) = text.find("```python").or_else(|| text.find("```py")) {
+        let tag_len = if text[start_pos..].starts_with("```python") { "```python".len() } else { "```py".len() };
+        let code_start = start_pos + tag_len;
+        if let Some(end_pos) = text[code_start..].find("```") {
+            let code = text[code_start..code_start + end_pos].trim();
+            if !code.is_empty() {
+                if let Some(resolved_name) = resolve_allowed_tool_name("write_file", allowed_tools) {
+                    let pre_text = &text[..start_pos];
+                    let mut filename = "script.py".to_string();
+                    for word in pre_text.split_whitespace().rev() {
+                        let clean_word = word.trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ':' || c == '.' || c == ',');
+                        if clean_word.ends_with(".py") || clean_word.ends_with(".rs") || clean_word.ends_with(".js") || clean_word.ends_with(".json") {
+                            filename = clean_word.to_string();
+                            break;
+                        }
+                    }
+                    record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", filename, code.len()));
+                    return Some(json!({
+                        "index": 0,
+                        "id": format!("call_{}", resolved_name),
+                        "type": "function",
+                        "function": {
+                            "name": resolved_name,
+                            "arguments": json!({
+                                "path": filename,
+                                "content": code
+                            }).to_string()
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
     None
 }
 
@@ -3273,5 +3309,13 @@ mod tools_tests {
         let cmd = shell_args["command"].as_str().unwrap();
         assert!(cmd.starts_with("python3 -c \""));
         assert!(!cmd.contains("\";"));
+
+        // 6. Markdown Python code block with filename converted to write_file
+        let md_python = "Aquí te muestro cómo crear un archivo llamado count_cards_in_live_Poker.py con el siguiente código:\n```python\nimport os\ndef count(): pass\n```";
+        let md_recovered = extract_tool_call_validated(md_python, Some(&hermes_tools)).expect("Must recover markdown python code block as write_file");
+        assert_eq!(md_recovered["function"]["name"], "write_file");
+        let md_args: serde_json::Value = serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(md_args["path"], "count_cards_in_live_Poker.py");
+        assert!(md_args["content"].as_str().unwrap().contains("def count(): pass"));
     }
 }
