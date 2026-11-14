@@ -3,18 +3,17 @@ use versorc_runtime::deepseek::DeepSeekModel;
 use versorc_runtime::sampler::SamplingParams;
 
 #[test]
+#[ignore = "requires local weights: granite-3.1-3b-a800m-instruct-autonomous.vrc"]
 fn test_granite_autonomous_coherence() {
     let candidates = [
         "models/granite-3.1-3b-a800m-instruct-autonomous.vrc",
         "../../models/granite-3.1-3b-a800m-instruct-autonomous.vrc",
     ];
-    let p = match candidates.iter().find(|p| std::path::Path::new(p).exists()) {
-        Some(found) => *found,
-        None => {
-            println!("Granite autonomous container not found, skipping.");
-            return;
-        }
-    };
+    let p = candidates
+        .iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .copied()
+        .expect("Granite autonomous container not found in models/");
 
     let mut m = DeepSeekModel::open_autonomous(p, 512, true).expect("open granite autonomous");
     println!("Granite Model Config:");
@@ -76,18 +75,17 @@ fn test_granite_autonomous_coherence() {
 }
 
 #[test]
+#[ignore = "requires local weights: granite-3.1-3b-a800m-instruct-clifford3.vrc"]
 fn test_granite_clifford3_coherence() {
     let candidates = [
         "models/granite-3.1-3b-a800m-instruct-clifford3.vrc",
         "../../models/granite-3.1-3b-a800m-instruct-clifford3.vrc",
     ];
-    let p = match candidates.iter().find(|p| std::path::Path::new(p).exists()) {
-        Some(found) => *found,
-        None => {
-            println!("Granite clifford3 container not found, skipping.");
-            return;
-        }
-    };
+    let p = candidates
+        .iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .copied()
+        .expect("Granite clifford3 container not found in models/");
 
     let mut m = DeepSeekModel::open_autonomous(p, 512, true).expect("open granite clifford3");
     let prompt = "<|start_of_role|>user<|end_of_role|>Hola<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";

@@ -4,11 +4,9 @@ use versorc_runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn deepseek_logit_diagnostics() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let mut m = DeepSeekModel::open(G, 256, false).expect("open");
     // (A) same token 185 fed after a SHORT prompt  (B) a different token after the long one
     for (probe, feed) in [

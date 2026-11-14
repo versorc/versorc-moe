@@ -4,15 +4,11 @@
 //! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
 
 #[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
 fn test_audit_17_multistrata_moe_orchestration_empirical_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let report = match versorc_audit::audit_17_multistrata_moe_orchestration::run_audit_17_multistrata_orchestration() {
-        Ok(rep) => rep,
-        Err(e) => {
-            eprintln!("[SKIP/WARN] Multi-strata MoE audit skipped: {}", e);
-            return;
-        }
-    };
+    let report = versorc_audit::audit_17_multistrata_moe_orchestration::run_audit_17_multistrata_orchestration()
+        .expect("Multi-strata MoE orchestration audit failed");
 
     assert!(
         report.vram_experts_evaluated > 0,

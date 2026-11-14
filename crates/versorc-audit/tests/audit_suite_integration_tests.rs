@@ -23,50 +23,61 @@ fn test_audit_01_requires_a_model_and_has_no_synthetic_fallback() {
     let err = audit_01_fidelity::run_fidelity_audit::<&Path>(None, 2, 20)
         .expect_err("fidelity audit must refuse to run without a GGUF");
     assert!(err.contains("requires a GGUF"));
-
-    if let Some(p) = model("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf") {
-        let rep = audit_01_fidelity::run_fidelity_audit(Some(&p), 2, 20).expect("fidelity audit");
-        assert_eq!(rep.data_source, provenance::DataSource::Measured);
-        assert!(rep.d_model > 0 && rep.d_ff > 0);
-        assert!(rep.mean_cosine_nibble_lut.is_finite());
-        // The pre-restitution ratio is a measurement, not the 1.0 tautology.
-        assert!(rep.scale_retention_ratio_raw > 0.0);
-    }
 }
 
 #[test]
-fn test_audit_02_reports_not_applicable_on_a_100pct_hot_container() {
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
+fn test_audit_01_measured_on_real_gguf() {
+    let p = model("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf")
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
+    let rep = audit_01_fidelity::run_fidelity_audit(Some(&p), 2, 20).expect("fidelity audit");
+    assert_eq!(rep.data_source, provenance::DataSource::Measured);
+    assert!(rep.d_model > 0 && rep.d_ff > 0);
+    assert!(rep.mean_cosine_nibble_lut.is_finite());
+    assert!(rep.scale_retention_ratio_raw > 0.0);
+}
+
+#[test]
+fn test_audit_02_requires_a_container_without_fallback() {
     let err = audit_02_lookahead::run_lookahead_audit::<&Path>(None, 20)
         .expect_err("lookahead audit must refuse to run without a container");
     assert!(err.contains("requires a .vrc"));
-
-    if let Some(p) = model("Qwen2.5-0.5B-Instruct-fp16.vrc") {
-        let rep = audit_02_lookahead::run_lookahead_audit(Some(&p), 20).expect("lookahead audit");
-        assert_eq!(rep.cold_clusters_per_layer, 0);
-        assert!(!rep.applicable);
-        assert_eq!(rep.data_source, provenance::DataSource::NotApplicable);
-        assert!(!rep.passed_lookahead_boundary);
-        assert_eq!(rep.mean_recall_at_k, 0.0);
-    }
 }
 
 #[test]
-fn test_audit_03_measures_heap_delta_on_a_real_container() {
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
+fn test_audit_02_reports_not_applicable_on_a_100pct_hot_container() {
+    let p = model("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc")
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc missing");
+    let rep = audit_02_lookahead::run_lookahead_audit(Some(&p), 20).expect("lookahead audit");
+    assert_eq!(rep.cold_clusters_per_layer, 0);
+    assert!(!rep.applicable);
+    assert_eq!(rep.data_source, provenance::DataSource::NotApplicable);
+    assert!(!rep.passed_lookahead_boundary);
+    assert_eq!(rep.mean_recall_at_k, 0.0);
+}
+
+#[test]
+fn test_audit_03_requires_a_container_without_fallback() {
     let err = audit_03_zero_alloc::run_zero_alloc_audit::<&Path>(None)
         .expect_err("zero-alloc audit must refuse to run without a container");
     assert!(err.contains("requires a .vrc"));
+}
 
-    if let Some(p) = model("Qwen2.5-0.5B-Instruct-fp16.vrc") {
-        let rep = audit_03_zero_alloc::run_zero_alloc_audit(Some(&p)).expect("zero-alloc audit");
-        assert_eq!(rep.data_source, provenance::DataSource::Measured);
-        assert!(rep.sub_tensors_audited > 0);
-        assert!(rep.measured_speedup_sequential_vs_strided > 1.0);
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        assert!(
-            rep.heap_calls_measured > 0,
-            "mallinfo2 measurement did not run"
-        );
-    }
+#[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
+fn test_audit_03_measures_heap_delta_on_a_real_container() {
+    let p = model("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc")
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc missing");
+    let rep = audit_03_zero_alloc::run_zero_alloc_audit(Some(&p)).expect("zero-alloc audit");
+    assert_eq!(rep.data_source, provenance::DataSource::Measured);
+    assert!(rep.sub_tensors_audited > 0);
+    assert!(rep.measured_speedup_sequential_vs_strided > 1.0);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    assert!(
+        rep.heap_calls_measured > 0,
+        "mallinfo2 measurement did not run"
+    );
 }
 
 #[test]
@@ -79,19 +90,23 @@ fn test_audit_04_is_labelled_synthetic_and_cannot_pass() {
 }
 
 #[test]
-fn test_audit_05_has_no_vacuous_pass_and_no_hardcoded_architecture() {
+fn test_audit_05_requires_a_container_without_fallback() {
     let err = audit_05_bandwidth::run_bandwidth_audit::<&Path>(None)
         .expect_err("bandwidth audit must refuse to run without a container");
     assert!(err.contains("requires a .vrc"));
+}
 
-    if let Some(p) = model("Qwen2.5-0.5B-Instruct-fp16.vrc") {
-        let rep = audit_05_bandwidth::run_bandwidth_audit(Some(&p)).expect("bandwidth audit");
-        // The 100%-hot container has no cold bus budget; it must not print PASS.
-        assert_eq!(rep.cold_neurons, 0);
-        assert!(!rep.applicable);
-        assert!(!rep.passed_bandwidth_budget);
-        assert_eq!(rep.compression_vs_dense_current, 0.0);
-    }
+#[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
+fn test_audit_05_has_no_vacuous_pass_and_no_hardcoded_architecture() {
+    let p = model("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc")
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc missing");
+    let rep = audit_05_bandwidth::run_bandwidth_audit(Some(&p)).expect("bandwidth audit");
+    // The 100%-hot container has no cold bus budget; it must not print PASS.
+    assert_eq!(rep.cold_neurons, 0);
+    assert!(!rep.applicable);
+    assert!(!rep.passed_bandwidth_budget);
+    assert_eq!(rep.compression_vs_dense_current, 0.0);
 }
 
 #[test]
@@ -437,10 +452,7 @@ fn test_audit_09_throughput_frontier() {
 
 #[test]
 fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
-    use versorc_runtime::{
-        ArchitectureBuilder, LayerRuntimeState, LayerSequenceOperator, MambaConfig,
-        MambaLayerState, ModelArchitecture,
-    };
+    use versorc_runtime::{MambaConfig, MambaLayerState, ModelArchitecture};
 
     // 1. Invariant: 64-byte DOP cache-line alignment of recurrent state
     assert_eq!(
@@ -559,63 +571,61 @@ fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
             assert!(!val.is_nan(), "Output y must not be NaN");
         }
     }
+}
 
-    // 5. Physical model file validation (if available on disk)
-    let p1 = Path::new("models/Qwen3.5-9B-abliterated-F16.gguf");
-    let p2 = Path::new("../../models/Qwen3.5-9B-abliterated-F16.gguf");
-    let gguf_path = if p1.exists() {
-        p1
-    } else if p2.exists() {
-        p2
-    } else {
-        p1
+#[test]
+#[ignore = "requires local weights: Qwen3.5-9B-abliterated-F16.gguf"]
+fn test_audit_10_physical_qwen35_gguf_conformance() {
+    use versorc_runtime::{
+        ArchitectureBuilder, LayerRuntimeState, LayerSequenceOperator, ModelArchitecture,
     };
-    if gguf_path.exists() {
-        let reader = std::sync::Arc::new(
-            versorc_core::GgufMmapTensorReader::open(&gguf_path.to_string_lossy())
-                .expect("Failed to open physical Qwen3.5 GGUF"),
-        );
-        let detected_arch = ModelArchitecture::from_gguf(&reader);
-        assert_eq!(
-            detected_arch,
-            ModelArchitecture::Qwen35,
-            "Physical Qwen3.5 model must be detected as Qwen35"
-        );
 
-        let (ops, states, rope) =
-            ArchitectureBuilder::build_layers(&detected_arch, 32, 4096, &reader, 2048);
+    let gguf_path = model("Qwen3.5-9B-abliterated-F16.gguf")
+        .expect("Qwen3.5-9B-abliterated-F16.gguf missing from models/");
+    let reader = std::sync::Arc::new(
+        versorc_core::GgufMmapTensorReader::open(&gguf_path.to_string_lossy())
+            .expect("Failed to open physical Qwen3.5 GGUF"),
+    );
+    let detected_arch = ModelArchitecture::from_gguf(&reader);
+    assert_eq!(
+        detected_arch,
+        ModelArchitecture::Qwen35,
+        "Physical Qwen3.5 model must be detected as Qwen35"
+    );
 
-        assert_eq!(ops.len(), 32);
-        assert_eq!(states.len(), 32);
-        assert!(rope.is_some());
+    let (ops, states, rope) =
+        ArchitectureBuilder::build_layers(&detected_arch, 32, 4096, &reader, 2048);
 
-        let mut attention_count = 0;
-        let mut mamba_count = 0;
-        for (l, (op, st)) in ops.iter().zip(states.iter()).enumerate() {
-            if (l + 1) % 4 == 0 {
-                match (op, st) {
-                    (LayerSequenceOperator::Attention(_), LayerRuntimeState::Attention) => {
-                        attention_count += 1;
-                    }
-                    _ => panic!("Layer {} should be GQA Attention", l),
+    assert_eq!(ops.len(), 32);
+    assert_eq!(states.len(), 32);
+    assert!(rope.is_some());
+
+    let mut attention_count = 0;
+    let mut mamba_count = 0;
+    for (l, (op, st)) in ops.iter().zip(states.iter()).enumerate() {
+        if (l + 1) % 4 == 0 {
+            match (op, st) {
+                (LayerSequenceOperator::Attention(_), LayerRuntimeState::Attention) => {
+                    attention_count += 1;
                 }
-            } else {
-                match (op, st) {
-                    (LayerSequenceOperator::MambaSsm(_), LayerRuntimeState::MambaSsm(_)) => {
-                        mamba_count += 1;
-                    }
-                    _ => panic!("Layer {} should be Mamba SSM", l),
+                _ => panic!("Layer {} should be GQA Attention", l),
+            }
+        } else {
+            match (op, st) {
+                (LayerSequenceOperator::MambaSsm(_), LayerRuntimeState::MambaSsm(_)) => {
+                    mamba_count += 1;
                 }
+                _ => panic!("Layer {} should be Mamba SSM", l),
             }
         }
-
-        assert_eq!(
-            attention_count, 8,
-            "Expected exactly 8 Full Attention layers"
-        );
-        assert_eq!(mamba_count, 24, "Expected exactly 24 Mamba SSM layers");
-        println!(
-            "[AUDIT 10 CERTIFIED] Physical Qwen3.5 Hybrid Ratio: 3:1 (24 Mamba SSM : 8 GQA Attention)"
-        );
     }
+
+    assert_eq!(
+        attention_count, 8,
+        "Expected exactly 8 Full Attention layers"
+    );
+    assert_eq!(mamba_count, 24, "Expected exactly 24 Mamba SSM layers");
+    println!(
+        "[AUDIT 10 CERTIFIED] Physical Qwen3.5 Hybrid Ratio: 3:1 (24 Mamba SSM : 8 GQA Attention)"
+    );
 }

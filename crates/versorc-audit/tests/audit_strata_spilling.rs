@@ -13,11 +13,9 @@ const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 /// down to SSD NVMe Cold and pages in thousands of expert blocks on-demand with zero crashes,
 /// zero memory leaks, and perfect double-watermark conservation.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn test_strata_moe_deep_nvme_cold_spilling() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
 
     let dram_cap = 64 * 1024 * 1024; // 64 MiB
     let zram_cap = 64 * 1024 * 1024; // 64 MiB
@@ -95,11 +93,9 @@ fn test_strata_moe_deep_nvme_cold_spilling() {
 /// repeatedly selected hot experts remain resident in DRAM Warm, warm overflow experts
 /// decompress from ZRAM Cool, and dormant experts page in from NVMe Cold.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn test_strata_moe_multi_tier_residency_and_hits() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
 
     // 1 token in DeepSeekMoE 16B activates 27 layers * 6 top-k = 162 routed experts (~1022 MB).
     // 1200 MiB DRAM holds ~190 experts, allowing hot routing overlap between tokens.

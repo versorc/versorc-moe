@@ -20,12 +20,10 @@ fn models() -> Vec<PathBuf> {
 }
 
 #[test]
+#[ignore = "requires local weights: *.gguf in models/"]
 fn every_gguf_reports_a_consistent_topology() {
     let files = models();
-    if files.is_empty() {
-        eprintln!("SKIP: no GGUF files in models/");
-        return;
-    }
+    assert!(!files.is_empty(), "no GGUF files in models/");
     let mut moe_seen = 0usize;
 
     for path in &files {

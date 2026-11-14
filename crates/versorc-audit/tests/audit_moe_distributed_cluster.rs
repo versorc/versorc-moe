@@ -48,11 +48,10 @@ fn lcg_vector(dim: usize, seed: u64) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "requires local weights: MoE GGUF in models/"]
 fn test_distributed_moe_cluster_parity() {
-    let Some((model_path, target_layer)) = find_moe_model() else {
-        eprintln!("SKIP: No MoE model found in models directory");
-        return;
-    };
+    let (model_path, target_layer) =
+        find_moe_model().expect("No MoE model found in models directory");
 
     println!(
         "[Cluster Audit] Loading model for distributed audit: {}",
@@ -187,11 +186,13 @@ fn test_distributed_moe_cluster_parity() {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn test_deepseek_model_distributed_forward_token() {
-    if !Path::new(GGUF_DEEPSEEK).exists() {
-        eprintln!("SKIP: DeepSeek model missing: {}", GGUF_DEEPSEEK);
-        return;
-    }
+    assert!(
+        Path::new(GGUF_DEEPSEEK).exists(),
+        "DeepSeek model missing: {}",
+        GGUF_DEEPSEEK
+    );
 
     println!("[Cluster Audit] Testing end-to-end DeepSeekModel distributed forward");
     let reader = Arc::new(GgufMmapTensorReader::open(GGUF_DEEPSEEK).expect("open model"));

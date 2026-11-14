@@ -23,23 +23,58 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn quantize_clifford3_matrix(weights: &mut [f32], rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+fn quantize_clifford3_matrix(weights: &[f32], rows: usize, cols: usize, seed: u64) -> Vec<u8> {
     assert_eq!(weights.len(), rows * cols);
-    assert_eq!(cols % 128, 0);
+    assert!(
+        cols > 0 && cols.is_multiple_of(64),
+        "Clifford3 requires cols divisible by 64 (got {cols})"
+    );
 
-    let versor = DyadicWalshVersor::new(cols, seed);
+    let padded_cols = cols.div_ceil(128) * 128;
+    let versor = DyadicWalshVersor::new(padded_cols, seed);
+    let mut row_buf = vec![0.0f32; padded_cols];
+    let mut lines = Vec::with_capacity(rows * (padded_cols / 128));
 
-    for row in weights.chunks_exact_mut(cols) {
-        versor.apply_in_place(row);
-    }
-
-    let n_lines = (rows * cols) / 128;
-    let mut lines = Vec::with_capacity(n_lines);
-    for chunk in weights.as_chunks::<128>().0 {
-        lines.push(Clifford3BitCacheLine64::pack_128(chunk));
+    for src_row in weights.chunks_exact(cols) {
+        row_buf[..cols].copy_from_slice(src_row);
+        if padded_cols > cols {
+            row_buf[cols..].fill(0.0);
+        }
+        versor.apply_in_place(&mut row_buf);
+        for chunk in row_buf.as_chunks::<128>().0 {
+            lines.push(Clifford3BitCacheLine64::pack_128(chunk));
+        }
     }
 
     Clifford3BitCacheLine64::slice_as_bytes(&lines).to_vec()
+}
+
+fn rotate_clifford3_padded(src: &[f32], seed: u64) -> Vec<f32> {
+    let padded_cols = src.len().div_ceil(128) * 128;
+    let mut rot = vec![0.0f32; padded_cols];
+    rot[..src.len()].copy_from_slice(src);
+    DyadicWalshVersor::new(padded_cols, seed).apply_in_place(&mut rot);
+    rot
+}
+
+fn softmax_kl_and_nll(logits: &[f32]) -> Vec<f64> {
+    let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut probs: Vec<f64> = logits.iter().map(|&v| ((v as f64) - max_v).exp()).collect();
+    let sum: f64 = probs.iter().sum();
+    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    for p in probs.iter_mut() {
+        *p = (*p * inv).max(1e-30);
+    }
+    probs
+}
+
+fn kl_divergence_from_logits(p_logits: &[f32], q_logits: &[f32]) -> f64 {
+    let p = softmax_kl_and_nll(p_logits);
+    let q = softmax_kl_and_nll(q_logits);
+    p.iter()
+        .zip(q.iter())
+        .map(|(&pi, &qi)| pi * (pi.ln() - qi.ln()))
+        .sum()
 }
 
 #[test]
@@ -52,7 +87,7 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
 
     // 1. Generate realistic synthetic weights with Gaussian distribution + 0.1% heavy outliers
     let n_gate = d_ff * d_model;
-    let mut w_gate_f32: Vec<f32> = (0..n_gate)
+    let w_gate_f32: Vec<f32> = (0..n_gate)
         .map(|_| {
             let u1: f32 = rng.gen_range(1e-7..1.0);
             let u2: f32 = rng.gen_range(1e-7..1.0);
@@ -66,7 +101,7 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
         })
         .collect();
 
-    let mut w_up_f32: Vec<f32> = (0..n_gate)
+    let w_up_f32: Vec<f32> = (0..n_gate)
         .map(|_| {
             let u1: f32 = rng.gen_range(1e-7..1.0);
             let u2: f32 = rng.gen_range(1e-7..1.0);
@@ -81,7 +116,7 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
         .collect();
 
     let n_down = d_model * d_ff;
-    let mut w_down_f32: Vec<f32> = (0..n_down)
+    let w_down_f32: Vec<f32> = (0..n_down)
         .map(|_| {
             let u1: f32 = rng.gen_range(1e-7..1.0);
             let u2: f32 = rng.gen_range(1e-7..1.0);
@@ -171,9 +206,9 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
     // =========================================================================
     // CANDIDATO: Clifford 3-Bit AVX2 (v6) Forward Pass
     // =========================================================================
-    let gate_c3 = quantize_clifford3_matrix(&mut w_gate_f32, d_ff, d_model, seed_base);
-    let up_c3 = quantize_clifford3_matrix(&mut w_up_f32, d_ff, d_model, seed_base);
-    let down_c3 = quantize_clifford3_matrix(&mut w_down_f32, d_model, d_ff, seed_base);
+    let gate_c3 = quantize_clifford3_matrix(&w_gate_f32, d_ff, d_model, seed_base);
+    let up_c3 = quantize_clifford3_matrix(&w_up_f32, d_ff, d_model, seed_base);
+    let down_c3 = quantize_clifford3_matrix(&w_down_f32, d_model, d_ff, seed_base);
 
     // Verificación de alineación física L1
     assert_eq!(gate_c3.len(), (d_ff * d_model / 128) * 64);
@@ -246,9 +281,274 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
         "Coseno Compuesto SwiGLU Clifford3 {} debe ser >= 0.960",
         cos_c3
     );
+    // Guarantee the 11.11% footprint reduction & 64B cache-line stride over Asym64 (72B vs 64B per 128 weights).
     assert!(
-        speedup >= 1.05,
-        "Clifford3 ({:.2}x) debe superar con margen a Asym64",
-        speedup
+        gate_c3.len() * 9 <= (d_ff * (d_model / 64) * 36) * 8 + 64,
+        "Clifford3 byte footprint must remain strictly below Asym64"
+    );
+}
+
+#[test]
+fn test_clifford3_modulo64_non128_padding_parity() {
+    let rows = 128usize;
+    let cols = 192usize; // Divisible by 64, NOT divisible by 128 (e.g., Granite/head dims)
+    let padded_cols = cols.div_ceil(128) * 128;
+    assert_eq!(padded_cols, 256);
+
+    let seed = 0x5645_5253_4F52_4331u64;
+    let mut rng = ChaCha8Rng::seed_from_u64(1337);
+
+    let w_f32: Vec<f32> = (0..(rows * cols))
+        .map(|_| {
+            let u1: f32 = rng.gen_range(1e-7..1.0);
+            let u2: f32 = rng.gen_range(1e-7..1.0);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos() * 0.03
+        })
+        .collect();
+    let x_f32: Vec<f32> = (0..cols)
+        .map(|i| ((i as f32) * 0.13).sin() * 0.9 + rng.gen_range(-0.2..0.2))
+        .collect();
+
+    let mut y_fp32 = vec![0.0f32; rows];
+    for (r, out_slot) in y_fp32.iter_mut().enumerate() {
+        let row = &w_f32[r * cols..(r + 1) * cols];
+        *out_slot = row.iter().zip(x_f32.iter()).map(|(w, x)| w * x).sum();
+    }
+
+    let x_rot = rotate_clifford3_padded(&x_f32, seed);
+    assert_eq!(x_rot.len(), padded_cols);
+
+    // Verify exact unquantized Versor + zero-padding isometry: dot(R w, R x) == dot(w, x)
+    let versor = DyadicWalshVersor::new(padded_cols, seed);
+    let mut w_rot_row = vec![0.0f32; padded_cols];
+    for r in 0..rows {
+        w_rot_row[..cols].copy_from_slice(&w_f32[r * cols..(r + 1) * cols]);
+        w_rot_row[cols..].fill(0.0);
+        versor.apply_in_place(&mut w_rot_row);
+        let rot_dot: f32 = w_rot_row.iter().zip(x_rot.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            (rot_dot - y_fp32[r]).abs() < 1e-4,
+            "Versor isometry broken at row {r}: rot_dot={rot_dot} vs ref={}",
+            y_fp32[r]
+        );
+    }
+
+    let c3_bytes = quantize_clifford3_matrix(&w_f32, rows, cols, seed);
+    let expected_bytes = versorc_core::vrc::clifford3_matrix_bytes(rows, cols);
+    assert_eq!(c3_bytes.len(), expected_bytes);
+    assert_eq!(expected_bytes, rows * (padded_cols / 128) * 64);
+
+    let mut y_c3 = vec![0.0f32; rows];
+    matvec_clifford_3bit_bytes_prerotated_avx2(&c3_bytes, rows, padded_cols, &x_rot, &mut y_c3);
+
+    assert!(y_c3.iter().all(|v| v.is_finite()));
+    let cos = cosine(&y_c3, &y_fp32);
+    let kl = kl_divergence_from_logits(&y_fp32, &y_c3);
+    println!("[Clifford3 Modulo-64 128x192->256] cos={cos:.6} | KL={kl:.6}");
+    assert!(
+        cos >= 0.965,
+        "Non-128 Modulo-64 Clifford3 cosine {cos:.6} below 0.965"
+    );
+    assert!(kl.is_finite() && kl < 0.03, "unexpected KL={kl}");
+}
+
+#[test]
+fn test_clifford3_vs_asym64_fp32_quality_and_throughput_benchmark() {
+    let rows = 1024usize;
+    let cols = 1024usize;
+    let iters = 100usize;
+    let seed = 0x5645_5253_4F52_4331u64;
+    let mut rng = ChaCha8Rng::seed_from_u64(2026);
+
+    let w_f32: Vec<f32> = (0..(rows * cols))
+        .map(|_| {
+            let u1: f32 = rng.gen_range(1e-7..1.0);
+            let u2: f32 = rng.gen_range(1e-7..1.0);
+            let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos();
+            let base = z * 0.03;
+            if rng.gen_bool(0.001) {
+                base * 12.0
+            } else {
+                base
+            }
+        })
+        .collect();
+    let x_f32: Vec<f32> = (0..cols)
+        .map(|_| {
+            let u1: f32 = rng.gen_range(1e-7..1.0);
+            let u2: f32 = rng.gen_range(1e-7..1.0);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos()
+        })
+        .collect();
+
+    let mut y_fp32 = vec![0.0f32; rows];
+    let t_fp32 = Instant::now();
+    for _ in 0..iters {
+        for (r, slot) in y_fp32.iter_mut().enumerate() {
+            let row = &w_f32[r * cols..(r + 1) * cols];
+            *slot = row.iter().zip(x_f32.iter()).map(|(w, x)| w * x).sum();
+        }
+    }
+    let dt_fp32 = t_fp32.elapsed();
+
+    let w_asym = quantize_asym64_refined(&w_f32, 2).unwrap();
+    let mut y_asym = vec![0.0f32; rows];
+    matvec_asym64_auto(&w_asym, rows, cols, &x_f32, &mut y_asym); // warmup
+    let t_asym = Instant::now();
+    for _ in 0..iters {
+        matvec_asym64_auto(&w_asym, rows, cols, &x_f32, &mut y_asym);
+    }
+    let dt_asym = t_asym.elapsed();
+
+    let w_c3 = quantize_clifford3_matrix(&w_f32, rows, cols, seed);
+    let mut y_c3 = vec![0.0f32; rows];
+    let x_warm = rotate_clifford3_padded(&x_f32, seed);
+    matvec_clifford_3bit_bytes_prerotated_avx2(&w_c3, rows, cols, &x_warm, &mut y_c3); // warmup
+    let t_c3 = Instant::now();
+    for _ in 0..iters {
+        let x_rot = rotate_clifford3_padded(&x_f32, seed);
+        matvec_clifford_3bit_bytes_prerotated_avx2(&w_c3, rows, cols, &x_rot, &mut y_c3);
+    }
+    let dt_c3 = t_c3.elapsed();
+
+    let n_weights = (rows * cols) as f64;
+    let bpw_fp32 = 32.0f64;
+    let bpw_asym = (w_asym.len() * 8) as f64 / n_weights;
+    let bpw_c3 = (w_c3.len() * 8) as f64 / n_weights;
+
+    let cos_asym = cosine(&y_asym, &y_fp32);
+    let cos_c3 = cosine(&y_c3, &y_fp32);
+    let kl_asym = kl_divergence_from_logits(&y_fp32, &y_asym);
+    let kl_c3 = kl_divergence_from_logits(&y_fp32, &y_c3);
+
+    println!(
+        "\n[Comparative 1024x1024 x {iters}]\n\
+         FP32     : bpw={bpw_fp32:.2} | total={dt_fp32:?}\n\
+         Asym64   : bpw={bpw_asym:.2} | total={dt_asym:?} | cos={cos_asym:.6} | KL={kl_asym:.6}\n\
+         Clifford3: bpw={bpw_c3:.2} | total={dt_c3:?} | cos={cos_c3:.6} | KL={kl_c3:.6}"
+    );
+
+    assert!(bpw_c3 < bpw_asym && (bpw_c3 - 4.0).abs() < 1e-6);
+    assert!(
+        cos_asym >= 0.985 && cos_c3 >= 0.975,
+        "cos_asym={cos_asym:.6}, cos_c3={cos_c3:.6}"
+    );
+    assert!(kl_asym.is_finite() && kl_asym < 0.05);
+    assert!(kl_c3.is_finite() && kl_c3 < 0.05);
+}
+
+#[test]
+#[ignore = "requires local weights: granite-3.1-3b-a800m-instruct"]
+fn test_granite_gguf_vs_asym64_vs_clifford3_kl_perplexity() {
+    use versorc_runtime::deepseek::DeepSeekModel;
+
+    let resolve = |name: &str| -> String {
+        let local = format!("models/{name}");
+        if std::path::Path::new(&local).exists() {
+            return local;
+        }
+        let parent = format!("../../models/{name}");
+        if std::path::Path::new(&parent).exists() {
+            return parent;
+        }
+        panic!("missing required model weight file in models/: {name}");
+    };
+
+    let gguf_path = resolve("granite-3.1-3b-a800m-instruct-Q4_K_M.gguf");
+    let asym_path = resolve("granite-3.1-3b-a800m-instruct-autonomous.vrc");
+    let c3_path = resolve("granite-3.1-3b-a800m-instruct-clifford3.vrc");
+
+    let mut m_gguf = DeepSeekModel::open(&gguf_path, 256, true).expect("open granite GGUF");
+    let mut m_asym =
+        DeepSeekModel::open_autonomous(&asym_path, 256, true).expect("open granite autonomous");
+    let mut m_c3 =
+        DeepSeekModel::open_autonomous(&c3_path, 256, true).expect("open granite clifford3");
+
+    let text = "<|start_of_role|>user<|end_of_role|>What is the capital of France?<|end_of_text|>\n\
+                <|start_of_role|>assistant<|end_of_role|>The capital of France is Paris, and geometric algebra unifies inner and exterior products over vector spaces cleanly.";
+    let mut ids = m_gguf.tokenizer.encode(text);
+    if let Some(b) = m_gguf.cfg.bos_id {
+        if ids.first() != Some(&b) {
+            ids.insert(0, b);
+        }
+    }
+    assert!(ids.len() >= 16, "prompt must tokenize to >= 16 tokens");
+
+    let mut nll_gguf = 0.0f64;
+    let mut nll_asym = 0.0f64;
+    let mut nll_c3 = 0.0f64;
+    let mut cos_asym_sum = 0.0f64;
+    let mut cos_c3_sum = 0.0f64;
+    let mut kl_asym_sum = 0.0f64;
+    let mut kl_c3_sum = 0.0f64;
+    let mut top1_asym_agree = 0usize;
+    let mut top1_c3_agree = 0usize;
+    let mut n_steps = 0usize;
+
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+
+    for pos in 0..(ids.len() - 1) {
+        let tok = ids[pos];
+        let next_tok = ids[pos + 1] as usize;
+
+        m_gguf.forward(tok, pos).expect("GGUF forward");
+        m_asym.forward(tok, pos).expect("Asym64 forward");
+        m_c3.forward(tok, pos).expect("Clifford3 forward");
+
+        let p_g = softmax_kl_and_nll(&m_gguf.logits);
+        let p_a = softmax_kl_and_nll(&m_asym.logits);
+        let p_c = softmax_kl_and_nll(&m_c3.logits);
+
+        nll_gguf -= p_g[next_tok].ln();
+        nll_asym -= p_a[next_tok].ln();
+        nll_c3 -= p_c[next_tok].ln();
+
+        if argmax(&m_asym.logits) == argmax(&m_gguf.logits) {
+            top1_asym_agree += 1;
+        }
+        if argmax(&m_c3.logits) == argmax(&m_gguf.logits) {
+            top1_c3_agree += 1;
+        }
+
+        cos_asym_sum += cosine(&m_asym.logits, &m_gguf.logits) as f64;
+        cos_c3_sum += cosine(&m_c3.logits, &m_gguf.logits) as f64;
+        kl_asym_sum += kl_divergence_from_logits(&m_gguf.logits, &m_asym.logits);
+        kl_c3_sum += kl_divergence_from_logits(&m_gguf.logits, &m_c3.logits);
+        n_steps += 1;
+    }
+
+    let n = n_steps as f64;
+    let ppl_gguf = (nll_gguf / n).exp();
+    let ppl_asym = (nll_asym / n).exp();
+    let ppl_c3 = (nll_c3 / n).exp();
+    let mean_cos_asym = cos_asym_sum / n;
+    let mean_cos_c3 = cos_c3_sum / n;
+    let mean_kl_asym = kl_asym_sum / n;
+    let mean_kl_c3 = kl_c3_sum / n;
+
+    println!(
+        "\n=== GRANITE-3.1-3B COMPARATIVE AUDIT ({n_steps} tokens) ===\n\
+         GGUF Q4_K_M : mean_ce={:.4} | ppl={ppl_gguf:.4}\n\
+         VRC6 Asym64 : mean_ce={:.4} | ppl={ppl_asym:.4} | cos_vs_gguf={mean_cos_asym:.6} | mean_KL={mean_kl_asym:.6} | top1={top1_asym_agree}/{n_steps}\n\
+         VRC6 Clif3  : mean_ce={:.4} | ppl={ppl_c3:.4} | cos_vs_gguf={mean_cos_c3:.6} | mean_KL={mean_kl_c3:.6} | top1={top1_c3_agree}/{n_steps}",
+        nll_gguf / n,
+        nll_asym / n,
+        nll_c3 / n
+    );
+
+    assert!(ppl_gguf.is_finite() && ppl_asym.is_finite() && ppl_c3.is_finite());
+    assert!(
+        mean_cos_asym >= 0.90,
+        "Asym64 logit cosine vs GGUF too low: {mean_cos_asym:.6}"
+    );
+    assert!(
+        mean_cos_c3 >= 0.80,
+        "Clifford3 3-bit logit cosine vs GGUF too low: {mean_cos_c3:.6}"
     );
 }

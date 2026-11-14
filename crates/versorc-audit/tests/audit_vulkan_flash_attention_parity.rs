@@ -4,20 +4,12 @@
 //! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
 
 #[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
 fn test_audit_15_vulkan_flash_attention_empirical_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let report =
-        match versorc_audit::audit_15_vulkan_flash_attention::run_audit_15_vulkan_flash_attention()
-        {
-            Ok(rep) => rep,
-            Err(e) => {
-                eprintln!(
-                    "[SKIP/WARN] Vulkan FlashAttention SDPA audit skipped: {}",
-                    e
-                );
-                return;
-            }
-        };
+        versorc_audit::audit_15_vulkan_flash_attention::run_audit_15_vulkan_flash_attention()
+            .expect("Vulkan FlashAttention SDPA audit failed");
 
     assert!(
         report.sdpa_passed,

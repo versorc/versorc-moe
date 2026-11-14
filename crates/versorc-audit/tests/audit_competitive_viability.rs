@@ -20,16 +20,10 @@ fn resolve_olmoe_vrc() -> Option<String> {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_audit_20_competitive_viability_empirical_battery() {
-    let model_path = match resolve_olmoe_vrc() {
-        Some(p) => p,
-        None => {
-            eprintln!(
-                "[AUDIT NOTICE] [SKIP-EXTERNAL-WEIGHTS] OLMoE .vrc model not found. Competitive viability battery skipped."
-            );
-            return;
-        }
-    };
+    let model_path = resolve_olmoe_vrc()
+        .expect("OLMoE .vrc model not found in models/ (olmoe-1b-7b-0924-instruct-q4_k_m.vrc)");
 
     let config = ViabilityBenchmarkConfig {
         model_path,

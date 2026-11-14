@@ -27,12 +27,10 @@ fn stats(v: &mut [f64]) -> (f64, f64, f64) {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc + Vulkan GPU"]
 fn test_fused_moe_pipeline_benchmark_and_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let Some(p) = model_path() else {
-        eprintln!("[SKIP] model missing");
-        return;
-    };
+    let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
     let d = model.cfg.d_model;
     let n_ff = model.cfg.d_ff_exp;
@@ -248,12 +246,10 @@ fn test_fused_moe_pipeline_benchmark_and_parity() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc + Vulkan GPU"]
 fn test_model_full_forward_with_fused_moe() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let Some(p) = model_path() else {
-        eprintln!("[SKIP] model missing");
-        return;
-    };
+    let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
     assert!(
         model.fused_moe_pipeline.is_some(),
@@ -280,12 +276,10 @@ fn test_model_full_forward_with_fused_moe() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc + Vulkan GPU"]
 fn test_step_generate_throughput() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let Some(p) = model_path() else {
-        eprintln!("[SKIP] model missing");
-        return;
-    };
+    let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
     let params = versorc_runtime::sampler::SamplingParams::new(0.7, 0.9, 1.15);
 

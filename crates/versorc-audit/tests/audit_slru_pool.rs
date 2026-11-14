@@ -5,11 +5,9 @@ use versorc_runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn slru_native_pool_telemetry() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     for prompt in ["def add(a, b):", "The capital of France is"] {
         let mut m = DeepSeekModel::open(G, 256, true).expect("open");
         let st = m.generate(prompt, 16).expect("gen");

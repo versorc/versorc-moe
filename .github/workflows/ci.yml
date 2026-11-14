@@ -79,6 +79,12 @@ jobs:
           cargo test --locked --workspace --release
           cargo test --locked --workspace --release --features moe
 
+      - name: Verify C-ABI cdylib (dlopen) and PyO3 smoke test
+        run: |
+          cargo build --locked --release -p versorc-bridge-ffi -p versorc-py
+          cargo test --locked -p versorc-bridge-ffi --test c_abi_dlopen --release -- --ignored --nocapture
+          python3 crates/versorc-py/tests/test_py_smoke.py
+
       - name: Topological Packaging Verification
         run: |
           chmod +x scripts/publish_crates.sh

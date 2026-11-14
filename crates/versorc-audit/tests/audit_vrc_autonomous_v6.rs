@@ -401,6 +401,7 @@ fn test_vrc_autonomous_qwen3next_forward_execution() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_olmoe_real_dialogue_generation() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -408,7 +409,7 @@ fn test_olmoe_real_dialogue_generation() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
@@ -453,6 +454,7 @@ fn test_olmoe_real_dialogue_generation() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_olmoe_tokenizer() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -460,7 +462,7 @@ fn test_olmoe_tokenizer() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 128, false).unwrap();
@@ -479,6 +481,7 @@ fn test_olmoe_tokenizer() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.gguf"]
 fn test_olmoe_gguf_direct_forward() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf").exists() {
@@ -486,7 +489,7 @@ fn test_olmoe_gguf_direct_forward() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf").exists() {
         "../../models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf"
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.gguf missing");
     };
 
     let res = DeepSeekModel::open(p, 128, false);
@@ -513,13 +516,14 @@ fn test_olmoe_gguf_direct_forward() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.gguf"]
 fn dump_olmoe_gguf_metadata() {
     let path = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf").exists() {
         "models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf"
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf").exists() {
         "../../models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf"
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.gguf missing");
     };
 
     let r = versorc_core::gguf::GgufMmapTensorReader::open(path).unwrap();
@@ -552,6 +556,7 @@ fn dump_olmoe_gguf_metadata() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_real_olmoe_vrc_autonomous_forward() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -559,8 +564,7 @@ fn test_real_olmoe_vrc_autonomous_forward() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        eprintln!("Skipping test_real_olmoe_vrc_autonomous_forward: model not present");
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let t_start = Instant::now();
@@ -611,6 +615,7 @@ fn test_real_olmoe_vrc_autonomous_forward() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_real_olmoe_generation_chem_prompt() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -618,7 +623,7 @@ fn test_real_olmoe_generation_chem_prompt() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
@@ -681,6 +686,7 @@ fn test_real_olmoe_generation_chem_prompt() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_real_olmoe_generation_spanish_prompts() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -688,7 +694,7 @@ fn test_real_olmoe_generation_spanish_prompts() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
@@ -751,6 +757,7 @@ fn test_real_olmoe_generation_spanish_prompts() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_real_olmoe_flea_prompt() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = if Path::new("models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
@@ -758,7 +765,7 @@ fn test_real_olmoe_flea_prompt() {
     } else if Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").exists() {
         Path::new("../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc").to_path_buf()
     } else {
-        return;
+        panic!("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();

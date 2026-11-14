@@ -15,7 +15,18 @@ use versorc_core::vrc::VrcMmapModel;
 
 static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-const MODEL: &str = "../../models/Qwen2.5-0.5B-Instruct-fp16.vrc";
+const MODEL_REL: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
+const MODEL_ROOT: &str = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
+
+fn resolve_v4_model() -> &'static str {
+    if Path::new(MODEL_REL).exists() {
+        MODEL_REL
+    } else if Path::new(MODEL_ROOT).exists() {
+        MODEL_ROOT
+    } else {
+        panic!("Missing required local weights: {}", MODEL_REL);
+    }
+}
 
 /// Mirror of the GLSL kernel: gate/up dot with per-row scales, SiLU, then the
 /// down projection. Fixed summation order (ascending index) so the result is
@@ -86,14 +97,11 @@ fn cosine_and_rel(a: &[f32], b: &[f32]) -> (f64, f64) {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 // Verified GPU execution of INT4 Hot Stratum kernel matching CPU reference.
 fn int4_compute_shader_dispatches_on_gpu_and_matches_cpu() {
     let _guard = GPU_TEST_LOCK.lock().unwrap();
-    if !Path::new(MODEL).exists() {
-        eprintln!("SKIP: {} is missing (recompile the container first)", MODEL);
-        return;
-    }
-    let model = VrcMmapModel::open(MODEL).expect("open v3 container");
+    let model = VrcMmapModel::open(resolve_v4_model()).expect("open v4 container");
     let d = model.header().d_model as usize;
     let block = model.hot_block_bytes(0).expect("layer 0 hot block");
 
@@ -106,14 +114,8 @@ fn int4_compute_shader_dispatches_on_gpu_and_matches_cpu() {
     let n_hot = u32::from_le_bytes(block[4..8].try_into().unwrap()) as usize;
     assert!(n_hot > 0, "container has no hot neurons");
 
-    let mut exec = match VulkanInt4Executor::new(d, &[(block, n_hot as u32)], false) {
-        Ok(e) => e,
-        Err(e) => {
-            // No Vulkan compute device on this host: report loudly, do not fake a pass.
-            eprintln!("VULKAN_NOT_AVAILABLE: {}", e);
-            return;
-        }
-    };
+    let mut exec = VulkanInt4Executor::new(d, &[(block, n_hot as u32)], false)
+        .expect("Vulkan compute device required for GPU dispatch test");
     println!(
         "[GPU] device='{}' vendor=0x{:04x} d_model={} n_hot={}",
         exec.device_name, exec.vendor_id, d, n_hot
@@ -148,15 +150,12 @@ fn int4_compute_shader_dispatches_on_gpu_and_matches_cpu() {
 /// host at all? The FP16 hot block is synthesized from the INT4 container
 /// (nibble * row scale), which is a faithful up-conversion, not a substitute.
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn fp16_pipeline_sanity_on_this_host() {
     let _guard = GPU_TEST_LOCK.lock().unwrap();
     use versorc_core::hal::vulkan::VulkanHotStratumExecutor;
 
-    if !Path::new(MODEL).exists() {
-        eprintln!("SKIP: {} is missing", MODEL);
-        return;
-    }
-    let model = VrcMmapModel::open(MODEL).expect("open container");
+    let model = VrcMmapModel::open(resolve_v4_model()).expect("open container");
     let d = model.header().d_model as usize;
     let block = model.hot_block_bytes(0).expect("hot block");
     let n_hot = u32::from_le_bytes(block[4..8].try_into().unwrap()) as usize;
@@ -197,13 +196,8 @@ fn fp16_pipeline_sanity_on_this_host() {
         }
     }
 
-    let exec = match VulkanHotStratumExecutor::new(d, n_hot, &[(&fp16, n_hot as u32)], false) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("FP16_NOT_AVAILABLE: {}", e);
-            return;
-        }
-    };
+    let exec = VulkanHotStratumExecutor::new(d, n_hot, &[(&fp16, n_hot as u32)], false)
+        .expect("Vulkan FP16 hot-stratum executor required");
     println!("[FP16] device='{}'", exec.device_name);
     let x: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.017).sin()).collect();
     let mut y = vec![0.0f32; d];
@@ -243,13 +237,10 @@ fn half_bits(v: f32) -> u16 {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn test_int4_all_layers_dispatch_and_repeat() {
     let _guard = GPU_TEST_LOCK.lock().unwrap();
-    if !Path::new(MODEL).exists() {
-        eprintln!("SKIP: {} is missing", MODEL);
-        return;
-    }
-    let model = VrcMmapModel::open(MODEL).expect("open v3 container");
+    let model = VrcMmapModel::open(resolve_v4_model()).expect("open v4 container");
     let d = model.header().d_model as usize;
     let total_layers = model.total_layers();
 
@@ -260,13 +251,8 @@ fn test_int4_all_layers_dispatch_and_repeat() {
         layer_blocks.push((blk, n_hot));
     }
 
-    let mut exec = match VulkanInt4Executor::new(d, &layer_blocks, false) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("VULKAN_NOT_AVAILABLE: {}", e);
-            return;
-        }
-    };
+    let mut exec = VulkanInt4Executor::new(d, &layer_blocks, false)
+        .expect("Vulkan compute device required for multi-layer INT4 dispatch test");
 
     let x: Vec<f32> = (0..d)
         .map(|i| ((i as f32) * 0.017).sin() * 0.5 + ((i as f32) * 0.0031).cos() * 0.25)

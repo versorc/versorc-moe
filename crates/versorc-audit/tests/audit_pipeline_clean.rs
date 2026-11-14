@@ -2,7 +2,7 @@
 //! coalescing machinery, and the shipped container must have no cold neurons.
 
 const ENGINE_SRC: &str = include_str!("../../versorc-runtime/src/engine.rs");
-const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc";
+const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
 
 #[test]
 fn forward_path_is_dense_only() {
@@ -33,11 +33,9 @@ fn forward_path_is_dense_only() {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn shipped_container_has_zero_cold_neurons() {
-    if !std::path::Path::new(VRC).exists() {
-        eprintln!("SKIP: {} missing", VRC);
-        return;
-    }
+    assert!(std::path::Path::new(VRC).exists(), "{} missing", VRC);
     let engine = versorc_runtime::VrcRuntimeEngine::open(VRC).expect("open container");
     let layers = engine.total_layers();
     for l in 0..layers {

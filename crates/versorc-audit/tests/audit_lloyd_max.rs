@@ -23,11 +23,9 @@ fn encode_with_scale(row: &[f32], scale: f32) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
 fn analytical_scale_is_measured_against_least_squares() {
-    if !std::path::Path::new(GGUF).exists() {
-        eprintln!("SKIP: {} missing", GGUF);
-        return;
-    }
+    assert!(std::path::Path::new(GGUF).exists(), "{} missing", GGUF);
     let reader = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".into());
     let d_model = reader

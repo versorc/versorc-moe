@@ -20,12 +20,9 @@ const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 const LAYER: usize = 1;
 const EXPERT: usize = 0;
 
-fn open() -> Option<GgufMmapTensorReader> {
-    if !std::path::Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return None;
-    }
-    Some(GgufMmapTensorReader::open(G).expect("open deepseek gguf"))
+fn open() -> GgufMmapTensorReader {
+    assert!(std::path::Path::new(G).exists(), "{} missing", G);
+    GgufMmapTensorReader::open(G).expect("open deepseek gguf")
 }
 
 /// One expert's slab out of a stacked bank, plus the tensor metadata.
@@ -84,8 +81,8 @@ struct DownMeasure {
     sym_bytes: usize,
 }
 
-fn measure_down() -> Option<DownMeasure> {
-    let r = open()?;
+fn measure_down() -> DownMeasure {
+    let r = open();
     let (type_id, dims, per_expert, slab) = expert_slab(&r, "down", EXPERT);
     let n = dims[0] as usize * dims[1] as usize;
     assert_eq!(type_id, 8, "expected Q8_0 for down_exps");
@@ -118,21 +115,22 @@ fn measure_down() -> Option<DownMeasure> {
     let sym_bytes = quantize_sym64(&reference).expect("quantize sym64");
     let mut sym = Vec::new();
     dequantize_sym64(&sym_bytes, &mut sym);
-    Some(DownMeasure {
+    DownMeasure {
         cos_sym: cosine(&reference, &sym),
         cos_asym: cosine(&reference, &asym),
         cos_refined: cosine(&reference, &refined_v),
         q8_bytes: per_expert,
         asym_bytes: bytes.len(),
         sym_bytes: sym_bytes.len(),
-    })
+    }
 }
 
 /// The mechanism claim, on real weights: the zero-point must improve fidelity at the same
 /// block geometry, and the format must be exactly 4.50 bpw with zero padding.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn asym64_beats_symmetric_on_real_down_exps() {
-    let Some(m) = measure_down() else { return };
+    let m = measure_down();
     println!(
         "down_exps Q8_0={} B | asym64={} B (4.50 bpw) | sym64={} B (4.25 bpw)\n\
          cosine vs Q8_0: symmetric={:.6} asym(min-max)={:.6} asym(least-sq)={:.6}",
@@ -165,8 +163,9 @@ fn asym64_beats_symmetric_on_real_down_exps() {
 /// Reference: Q8_0 dequantization of the tensor, cross-validated against
 /// `dot_row_q8_0` to a relative error of 6.6e-7. Skips cleanly when the GGUF is absent.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn asym64_down_exps_parity() {
-    let Some(m) = measure_down() else { return };
+    let m = measure_down();
     println!(
         "down_exps parity: sym={:.6} min-max={:.6} refined(production)={:.6} | Q8_0 {} B -> asym64 {} B ({:.2} bpw, 0 padding)",
         m.cos_sym,
@@ -197,8 +196,9 @@ fn asym64_down_exps_parity() {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn asym64_fused_dot_matches_materialised_on_real_weights() {
-    let Some(r) = open() else { return };
+    let r = open();
     let (type_id, dims, _per, slab) = expert_slab(&r, "down", EXPERT);
     let n_embd = dims[0] as usize;
     let n_ff = dims[1] as usize;
@@ -218,8 +218,9 @@ fn asym64_fused_dot_matches_materialised_on_real_weights() {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn asym64_composed_expert_cosine() {
-    let Some(r) = open() else { return };
+    let r = open();
     let (gate_type, gate_dims, _, gate_slab) = expert_slab(&r, "gate", EXPERT);
     let (up_type, _, _, up_slab) = expert_slab(&r, "up", EXPERT);
     let (down_type, down_dims, down_per, down_slab) = expert_slab(&r, "down", EXPERT);

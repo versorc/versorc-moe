@@ -49,38 +49,31 @@ fn test_vault_isolated_lanes_simd_reduction() {
 }
 
 #[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
 fn test_vulkan_tri_attractor_pipeline_creation_on_real_silicon() {
-    let dual_ctx_res = DualGpuVulkanContext::init(0.75);
-    if let Ok(dual_ctx) = dual_ctx_res {
-        // Test Attractor 0: NVIDIA RTX 4050 Laptop GPU (Wave32)
-        if let Some(ref dgpu) = dual_ctx.dgpu {
-            let pipe_res = VulkanTriAttractorPipeline::create(Arc::clone(dgpu));
-            assert!(
-                pipe_res.is_ok(),
-                "Failed to create VulkanTriAttractorPipeline on NVIDIA dGPU: {:?}",
-                pipe_res.err()
-            );
-            let pipe = pipe_res.unwrap();
-            assert_eq!(
-                pipe.wave_size, 32,
-                "NVIDIA dGPU must be configured with Specialization Constant WAVE_SIZE = 32"
-            );
-        }
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext init failed");
+    assert!(
+        dual_ctx.dgpu.is_some() || dual_ctx.igpu.is_some(),
+        "At least one Vulkan compute device (dGPU or iGPU) must be present"
+    );
+    // Test Attractor 0: discrete GPU (Wave32)
+    if let Some(ref dgpu) = dual_ctx.dgpu {
+        let pipe = VulkanTriAttractorPipeline::create(Arc::clone(dgpu))
+            .expect("Failed to create VulkanTriAttractorPipeline on dGPU");
+        assert_eq!(
+            pipe.wave_size, 32,
+            "dGPU must be configured with Specialization Constant WAVE_SIZE = 32"
+        );
+    }
 
-        // Test Attractor 1: AMD Radeon 680M UMA (Wave64)
-        if let Some(ref igpu) = dual_ctx.igpu {
-            let pipe_res = VulkanTriAttractorPipeline::create(Arc::clone(igpu));
-            assert!(
-                pipe_res.is_ok(),
-                "Failed to create VulkanTriAttractorPipeline on AMD iGPU: {:?}",
-                pipe_res.err()
-            );
-            let pipe = pipe_res.unwrap();
-            assert_eq!(
-                pipe.wave_size, 64,
-                "AMD iGPU must be configured with Specialization Constant WAVE_SIZE = 64"
-            );
-        }
+    // Test Attractor 1: integrated UMA GPU (Wave64)
+    if let Some(ref igpu) = dual_ctx.igpu {
+        let pipe = VulkanTriAttractorPipeline::create(Arc::clone(igpu))
+            .expect("Failed to create VulkanTriAttractorPipeline on iGPU");
+        assert_eq!(
+            pipe.wave_size, 64,
+            "AMD iGPU must be configured with Specialization Constant WAVE_SIZE = 64"
+        );
     }
 }
 
@@ -195,110 +188,107 @@ fn test_heterogeneous_coordinator_tri_attractor_layer_forward() {
 }
 
 #[test]
+#[ignore = "requires VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"]
 fn test_vulkan_vrc_asym64_gemv_parity_against_cpu_avx2() {
-    let dual_ctx_res = DualGpuVulkanContext::init(0.75);
-    if let Ok(dual_ctx) = dual_ctx_res {
-        if let Some(ref dgpu) = dual_ctx.dgpu {
-            let pipe = VulkanTriAttractorPipeline::create(Arc::clone(dgpu))
-                .expect("pipeline creation failed");
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext required");
+    let dgpu = dual_ctx
+        .dgpu
+        .as_ref()
+        .expect("VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU required");
+    let pipe =
+        VulkanTriAttractorPipeline::create(Arc::clone(dgpu)).expect("pipeline creation failed");
 
-            let d_model = 2048;
-            let n_rows = 1024;
+    let d_model = 2048;
+    let n_rows = 1024;
 
-            // Generate deterministic continuous weights
-            let raw_weights: Vec<f32> = (0..n_rows * d_model)
-                .map(|i| ((i as f32) * 0.0031).sin() * 0.2)
-                .collect();
-            let x: Vec<f32> = (0..d_model)
-                .map(|i| ((i as f32) * 0.017).cos() * 0.5)
-                .collect();
+    // Generate deterministic continuous weights
+    let raw_weights: Vec<f32> = (0..n_rows * d_model)
+        .map(|i| ((i as f32) * 0.0031).sin() * 0.2)
+        .collect();
+    let x: Vec<f32> = (0..d_model)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+        .collect();
 
-            // Quantize to VrcAsym64 (36 bytes per 64 weights)
-            let q_bytes =
-                versorc_core::gguf::quantize_asym64(&raw_weights).expect("quantization failed");
+    // Quantize to VrcAsym64 (36 bytes per 64 weights)
+    let q_bytes = versorc_core::gguf::quantize_asym64(&raw_weights).expect("quantization failed");
 
-            // Compute CPU AVX2 reference
-            let mut cpu_out = vec![0.0f32; n_rows];
-            versorc_core::gguf::matvec_asym64_auto(&q_bytes, n_rows, d_model, &x, &mut cpu_out);
+    // Compute CPU AVX2 reference
+    let mut cpu_out = vec![0.0f32; n_rows];
+    versorc_core::gguf::matvec_asym64_auto(&q_bytes, n_rows, d_model, &x, &mut cpu_out);
 
-            // Allocate VRAM buffer and upload weights
-            let (buf, mem, ptr_opt) = dgpu
-                .allocate_device_local_buffer(q_bytes.len() as u64, true)
-                .expect("Failed to allocate VRAM buffer for test");
-            let ptr = ptr_opt.expect("Buffer not mapped");
-            unsafe {
-                std::ptr::copy_nonoverlapping(q_bytes.as_ptr(), ptr, q_bytes.len());
-            }
-
-            // Execute GPU Vulkan GEMV
-            let mut gpu_out = vec![0.0f32; n_rows];
-            pipe.dispatch_vram_slot_gemv_quant(
-                buf,
-                0,
-                q_bytes.len() as u64,
-                &x,
-                &mut gpu_out,
-                d_model,
-                n_rows,
-                1.0,
-                5,
-            )
-            .expect("GPU dispatch_vram_slot_gemv_quant failed");
-
-            // Compare CPU AVX2 and GPU Vulkan outputs
-            let mut max_err = 0.0f32;
-            let mut sum_err = 0.0f32;
-            for r in 0..n_rows {
-                let err = (cpu_out[r] - gpu_out[r]).abs();
-                if err > max_err {
-                    max_err = err;
-                }
-                sum_err += err;
-            }
-            let avg_err = sum_err / n_rows as f32;
-            println!("VrcAsym64 CPU AVX2 vs GPU Vulkan: max_err = {:.5e}, avg_err = {:.5e}, cpu[0] = {}, gpu[0] = {}", max_err, avg_err, cpu_out[0], gpu_out[0]);
-
-            unsafe {
-                dgpu.device.unmap_memory(mem);
-                dgpu.device.destroy_buffer(buf, None);
-                dgpu.device.free_memory(mem, None);
-            }
-
-            assert!(
-                max_err < 0.05,
-                "GPU VrcAsym64 output drifted too far from CPU AVX2 reference: max_err = {}",
-                max_err
-            );
-        }
+    // Allocate VRAM buffer and upload weights
+    let (buf, mem, ptr_opt) = dgpu
+        .allocate_device_local_buffer(q_bytes.len() as u64, true)
+        .expect("Failed to allocate VRAM buffer for test");
+    let ptr = ptr_opt.expect("Buffer not mapped");
+    unsafe {
+        std::ptr::copy_nonoverlapping(q_bytes.as_ptr(), ptr, q_bytes.len());
     }
+
+    // Execute GPU Vulkan GEMV
+    let mut gpu_out = vec![0.0f32; n_rows];
+    pipe.dispatch_vram_slot_gemv_quant(
+        buf,
+        0,
+        q_bytes.len() as u64,
+        &x,
+        &mut gpu_out,
+        d_model,
+        n_rows,
+        1.0,
+        5,
+    )
+    .expect("GPU dispatch_vram_slot_gemv_quant failed");
+
+    // Compare CPU AVX2 and GPU Vulkan outputs
+    let mut max_err = 0.0f32;
+    let mut sum_err = 0.0f32;
+    for r in 0..n_rows {
+        let err = (cpu_out[r] - gpu_out[r]).abs();
+        if err > max_err {
+            max_err = err;
+        }
+        sum_err += err;
+    }
+    let avg_err = sum_err / n_rows as f32;
+    println!("VrcAsym64 CPU AVX2 vs GPU Vulkan: max_err = {:.5e}, avg_err = {:.5e}, cpu[0] = {}, gpu[0] = {}", max_err, avg_err, cpu_out[0], gpu_out[0]);
+
+    unsafe {
+        dgpu.device.unmap_memory(mem);
+        dgpu.device.destroy_buffer(buf, None);
+        dgpu.device.free_memory(mem, None);
+    }
+
+    assert!(
+        max_err < 0.05,
+        "GPU VrcAsym64 output drifted too far from CPU AVX2 reference: max_err = {}",
+        max_err
+    );
 }
 
 #[test]
+#[ignore = "requires VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"]
 fn test_vulkan_full_device_local_vram_allocation_for_moe_arena() {
-    let dual_ctx_res = DualGpuVulkanContext::init(0.75);
-    if let Ok(dual_ctx) = dual_ctx_res {
-        if let Some(ref dgpu) = dual_ctx.dgpu {
-            // Test 3.6 GB allocation for all 1024 OLMoE experts
-            let size = 3_623_878_656u64;
-            let res = dgpu.allocate_device_local_buffer(size, false);
-            assert!(
-                res.is_ok(),
-                "Failed to allocate 3.6 GB pure DEVICE_LOCAL VRAM on NVIDIA dGPU: {:?}",
-                res.err()
-            );
-            let (buf, mem, ptr_opt) = res.unwrap();
-            assert!(
-                ptr_opt.is_none(),
-                "Pure DEVICE_LOCAL should not be host-mapped"
-            );
-            unsafe {
-                dgpu.device.destroy_buffer(buf, None);
-                dgpu.device.free_memory(mem, None);
-            }
-            println!(
-                "Successfully allocated and freed 3.6 GB pure DEVICE_LOCAL VRAM on {}",
-                dgpu.device_name
-            );
-        }
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext required");
+    let dgpu = dual_ctx
+        .dgpu
+        .as_ref()
+        .expect("VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU required");
+    // Test 3.6 GB allocation for all 1024 OLMoE experts
+    let size = 3_623_878_656u64;
+    let (buf, mem, ptr_opt) = dgpu
+        .allocate_device_local_buffer(size, false)
+        .expect("Failed to allocate 3.6 GB pure DEVICE_LOCAL VRAM on dGPU");
+    assert!(
+        ptr_opt.is_none(),
+        "Pure DEVICE_LOCAL should not be host-mapped"
+    );
+    unsafe {
+        dgpu.device.destroy_buffer(buf, None);
+        dgpu.device.free_memory(mem, None);
     }
+    println!(
+        "Successfully allocated and freed 3.6 GB pure DEVICE_LOCAL VRAM on {}",
+        dgpu.device_name
+    );
 }

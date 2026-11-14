@@ -42,14 +42,9 @@ struct TestServerHarness {
 }
 
 impl TestServerHarness {
-    pub fn new() -> Option<Self> {
-        let model_path = match resolve_model_path() {
-            Some(p) => p,
-            None => {
-                eprintln!("SKIP: DeepSeek-MoE GGUF missing for API test battery");
-                return None;
-            }
-        };
+    pub fn new() -> Self {
+        let model_path = resolve_model_path()
+            .expect("DeepSeek-MoE GGUF missing for API test battery (models/deepseek-moe-16b-base-q4_k_m.gguf)");
 
         let (backend, tokenizer, model_filename) =
             load_configured_backend(Some(model_path), None, None)
@@ -73,11 +68,11 @@ impl TestServerHarness {
         // Brief delay to allow background listener thread to enter accept loop
         std::thread::sleep(Duration::from_millis(50));
 
-        Some(Self {
+        Self {
             addr,
             shutdown,
             handle: Some(handle),
-        })
+        }
     }
 }
 
@@ -176,11 +171,9 @@ fn request_http(
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn test_serve_full_api_battery() {
-    let harness = match TestServerHarness::new() {
-        Some(h) => h,
-        None => return,
-    };
+    let harness = TestServerHarness::new();
 
     println!("\n================================================================================");
     println!("AUDIT BATTERY: VERSORC-MOE SERVE (OLLAMA & OPENAI PROTOCOLS + SECURITY GATES)");

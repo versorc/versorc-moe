@@ -38,11 +38,10 @@ fn resolve_paths() -> Option<(String, String)> {
 }
 
 #[test]
+#[ignore = "requires v5 VRCC container + DeepSeek-MoE GGUF (VERSORC_V5_VRC_PATH)"]
 fn test_vrc_moe_runtime_fusion_and_execution() {
-    let Some((gguf_path, vrc_path)) = resolve_paths() else {
-        eprintln!("SKIP: DeepSeek-MoE GGUF or VRC container missing on disk");
-        return;
-    };
+    let (gguf_path, vrc_path) =
+        resolve_paths().expect("DeepSeek-MoE GGUF or v5 VRCC container missing on disk");
 
     println!("[TEST] Initializing DeepSeekModel with .vrc v5 MoE container...");
     println!("  * GGUF: {}", gguf_path);

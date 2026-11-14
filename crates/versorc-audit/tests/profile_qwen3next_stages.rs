@@ -8,11 +8,9 @@ use versorc_runtime::qwen3next::Qwen3NextModel;
 const MODEL_PATH: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn profile_detailed_breakdown() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("SKIP: {} missing", MODEL_PATH);
-        return;
-    }
+    assert!(Path::new(MODEL_PATH).exists(), "{} missing", MODEL_PATH);
 
     println!("\n========================================================");
     println!("=== HIGH-RESOLUTION EMPIRICAL STAGE PROFILE: 46 GB MoE ==");

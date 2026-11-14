@@ -53,7 +53,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let vrc_p = vrc_path
         .map(|p| p.as_ref().to_path_buf())
-        .unwrap_or_else(|| resolve_file("Qwen2.5-Coder-1.5B-Instruct-fp16.vrc"));
+        .unwrap_or_else(|| resolve_file("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"));
 
     let gguf_p = gguf_path
         .map(|p| p.as_ref().to_path_buf())

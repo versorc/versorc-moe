@@ -4,11 +4,9 @@ use versorc_core::gguf::GgufMmapTensorReader;
 const GGUF: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn qwen3moe_metadata_and_layer0_tensors() {
-    if !std::path::Path::new(GGUF).exists() {
-        eprintln!("SKIP: {} missing", GGUF);
-        return;
-    }
+    assert!(std::path::Path::new(GGUF).exists(), "{} missing", GGUF);
     let r = GgufMmapTensorReader::open(GGUF).expect("open moe gguf");
     let arch = r.get_architecture().unwrap_or_default();
     println!("arch = {}", arch);

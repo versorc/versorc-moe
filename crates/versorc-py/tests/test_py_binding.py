@@ -10,7 +10,7 @@ import os
 import sys
 
 MODEL = os.environ.get(
-    "VERSORC_MODEL", "models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc"
+    "VERSORC_MODEL", "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"
 )
 DEVICE = os.environ.get("VERSORC_DEVICE", "cpu")
 

@@ -1278,6 +1278,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn test_real_qwen_q4k_matvec() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
@@ -1287,29 +1288,33 @@ mod tests {
             fallback_path
         };
 
-        if let Ok(reader) = crate::GgufMmapTensorReader::open(target_path) {
-            // Find blk.0.attn_q.weight: shape is (1536, 1536)
-            let tensor_name = "blk.0.attn_q.weight";
-            if let Some(t_info) = reader.tensors.get(tensor_name) {
-                if let Some(raw) = reader.get_tensor_data(tensor_name) {
-                    let k = t_info.dims[0] as usize;
-                    let n = t_info.dims[1] as usize;
-                    let x = vec![0.01f32; k];
-                    let mut y = vec![0.0f32; n];
+        let reader = crate::GgufMmapTensorReader::open(target_path)
+            .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
+        // Find blk.0.attn_q.weight: shape is (1536, 1536)
+        let tensor_name = "blk.0.attn_q.weight";
+        let t_info = reader
+            .tensors
+            .get(tensor_name)
+            .expect("blk.0.attn_q.weight missing");
+        let raw = reader
+            .get_tensor_data(tensor_name)
+            .expect("tensor data missing");
+        let k = t_info.dims[0] as usize;
+        let n = t_info.dims[1] as usize;
+        let x = vec![0.01f32; k];
+        let mut y = vec![0.0f32; n];
 
-                    let res = gguf_matvec_in_place(t_info, raw, &x, &mut y, None);
-                    assert!(res.is_ok(), "Matvec in place must execute cleanly");
-                    let sum: f32 = y.iter().sum();
-                    assert!(
-                        !sum.is_nan() && sum != 0.0,
-                        "Result must be real non-zero floats"
-                    );
-                }
-            }
-        }
+        let res = gguf_matvec_in_place(t_info, raw, &x, &mut y, None);
+        assert!(res.is_ok(), "Matvec in place must execute cleanly");
+        let sum: f32 = y.iter().sum();
+        assert!(
+            !sum.is_nan() && sum != 0.0,
+            "Result must be real non-zero floats"
+        );
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn test_real_qwen_q6k_matvec() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
@@ -1319,23 +1324,26 @@ mod tests {
             fallback_path
         };
 
-        if let Ok(reader) = crate::GgufMmapTensorReader::open(target_path) {
-            let tensor_name = "output.weight";
-            if let Some(t_info) = reader.tensors.get(tensor_name) {
-                if let Some(raw) = reader.get_tensor_data(tensor_name) {
-                    assert_eq!(t_info.tensor_type, 14, "output.weight must be Q6_K");
-                    let k = t_info.dims[0] as usize;
-                    // Test first 16 rows
-                    let bpr = raw.len() / (t_info.dims[1] as usize);
-                    let x = vec![0.01f32; k];
-                    let dot_first_row = dot_row_q6_k(&raw[..bpr], &x);
-                    assert!(
-                        !dot_first_row.is_nan() && dot_first_row != 0.0,
-                        "Dot product must be non-zero"
-                    );
-                }
-            }
-        }
+        let reader = crate::GgufMmapTensorReader::open(target_path)
+            .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
+        let tensor_name = "output.weight";
+        let t_info = reader
+            .tensors
+            .get(tensor_name)
+            .expect("output.weight missing");
+        let raw = reader
+            .get_tensor_data(tensor_name)
+            .expect("tensor data missing");
+        assert_eq!(t_info.tensor_type, 14, "output.weight must be Q6_K");
+        let k = t_info.dims[0] as usize;
+        // Test first 16 rows
+        let bpr = raw.len() / (t_info.dims[1] as usize);
+        let x = vec![0.01f32; k];
+        let dot_first_row = dot_row_q6_k(&raw[..bpr], &x);
+        assert!(
+            !dot_first_row.is_nan() && dot_first_row != 0.0,
+            "Dot product must be non-zero"
+        );
     }
 
     #[test]

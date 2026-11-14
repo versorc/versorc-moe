@@ -843,13 +843,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.{vrc,gguf}"]
     fn test_compare_ffn_vrc_vs_gguf() {
-        let vrc_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc";
+        let vrc_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
         let gguf_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let vrc_target = if std::path::Path::new(vrc_path).exists() {
             vrc_path
         } else {
-            "models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc"
+            "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"
         };
         let gguf_target = if std::path::Path::new(gguf_path).exists() {
             gguf_path
@@ -857,10 +858,12 @@ mod tests {
             "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"
         };
 
-        if !std::path::Path::new(vrc_target).exists() || !std::path::Path::new(gguf_target).exists()
-        {
-            return;
-        }
+        assert!(
+            std::path::Path::new(vrc_target).exists() && std::path::Path::new(gguf_target).exists(),
+            "Missing required local weights: {} / {}",
+            vrc_target,
+            gguf_target
+        );
 
         let mut engine = VrcRuntimeEngine::open(vrc_target).expect("Failed to open VRC engine");
         let reader = GgufMmapTensorReader::open(gguf_target).expect("Failed to open GGUF");
@@ -972,13 +975,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.{vrc,gguf}"]
     fn test_real_transformer_step() {
-        let vrc_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc";
+        let vrc_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
         let gguf_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let vrc_target = if std::path::Path::new(vrc_path).exists() {
             vrc_path
         } else {
-            "models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc"
+            "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"
         };
         let gguf_target = if std::path::Path::new(gguf_path).exists() {
             gguf_path
@@ -986,11 +990,12 @@ mod tests {
             "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"
         };
 
-        if !std::path::Path::new(vrc_target).exists() || !std::path::Path::new(gguf_target).exists()
-        {
-            println!("Models not found, skipping real transformer test.");
-            return;
-        }
+        assert!(
+            std::path::Path::new(vrc_target).exists() && std::path::Path::new(gguf_target).exists(),
+            "Missing required local weights: {} / {}",
+            vrc_target,
+            gguf_target
+        );
 
         let engine = VrcRuntimeEngine::open(vrc_target).expect("Failed to open VRC engine");
         let reader =
@@ -1255,12 +1260,15 @@ mod transformer_config_tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn dense_gguf_reports_zero_experts() {
-        let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("SKIP: {} missing", path);
-            return;
-        }
+        let path = [
+            "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf",
+            "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
         let r = versorc_core::gguf::GgufMmapTensorReader::open(path).expect("open gguf");
         let cfg = TransformerConfig::from_gguf(&r);
         println!("config: {:?}", cfg);

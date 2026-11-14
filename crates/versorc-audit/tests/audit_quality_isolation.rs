@@ -61,9 +61,10 @@ fn tui_like(p: &str, prompt: &str, params: versorc_runtime::sampler::SamplingPar
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn sampler_isolation_spanish() {
     use versorc_runtime::sampler::SamplingParams;
-    let Some(p) = path() else { return };
+    let p = path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let prompt_es = "<|user|>\ncomo se forma una laguna\n<|assistant|>\n";
     let prompt_en = "<|user|>\nHow is a lake formed?\n<|assistant|>\n";
     let prompt_flea = "<|user|>\nWhat is the danger of a flea?\n<|assistant|>\n";
@@ -85,8 +86,9 @@ fn sampler_isolation_spanish() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn quality_gpu_vs_cpu() {
-    let Some(p) = path() else { return };
+    let p = path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let prompt = "<|user|>\nWhat is the capital of France?\n<|assistant|>\n";
     let mut cpu = DeepSeekModel::open_autonomous(&p, 256, true).unwrap();
     let kv_dim = cpu.cfg.kv_dim();
@@ -121,9 +123,10 @@ fn quality_gpu_vs_cpu() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn multiturn_kv_cache_stability() {
     use versorc_runtime::sampler::SamplingParams;
-    let Some(p) = path() else { return };
+    let p = path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut m = DeepSeekModel::open_autonomous(&p, 4096, true).unwrap();
     let kv_dim = m.cfg.kv_dim();
     if m.full_model_pipeline.is_none() {

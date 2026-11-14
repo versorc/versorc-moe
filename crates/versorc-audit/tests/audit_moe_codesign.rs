@@ -20,11 +20,9 @@ fn lcg(s: &mut u64) -> f32 {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn early_draft_recall_and_slru() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
 
     // ---- Task 1: draft recall + faults + latency
     for prompt in ["def add(a, b):", "The capital of France is"] {

@@ -533,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn test_real_qwen1_5b_gqa_layer() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
@@ -542,7 +543,9 @@ mod tests {
             fallback_path
         };
 
-        if let Ok(reader) = GgufMmapTensorReader::open(target_path) {
+        let reader = GgufMmapTensorReader::open(target_path)
+            .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing for GQA test");
+        {
             let config = GqaConfig {
                 d_model: 1536,
                 n_heads: 12,

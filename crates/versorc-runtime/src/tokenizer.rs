@@ -673,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn test_qwen_gguf_tokenizer_roundtrip() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
@@ -682,27 +683,27 @@ mod tests {
             fallback_path
         };
 
-        if let Ok(reader) = GgufMmapTensorReader::open(target_path) {
-            let tokenizer =
-                VersorCTokenizer::from_gguf_reader(&reader).expect("Failed to build tokenizer");
-            assert!(tokenizer.vocab_size() >= 151936);
+        let reader = GgufMmapTensorReader::open(target_path)
+            .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
+        let tokenizer =
+            VersorCTokenizer::from_gguf_reader(&reader).expect("Failed to build tokenizer");
+        assert!(tokenizer.vocab_size() >= 151936);
 
-            // Test 1: Special tokens
-            let prompt = "<|im_start|>system\nYou are an expert assistant.<|im_end|>\n<|im_start|>user\nfn add(a: i32, b: i32) -> i32 { a + b }<|im_end|>";
-            let encoded = tokenizer.encode(prompt);
-            println!("Encoded prompt: {:?}", encoded);
-            for t in &encoded {
-                println!("  Token {} -> {:?}", t, tokenizer.decode(&[*t]));
-            }
-            assert!(encoded.contains(&151644), "<|im_start|> must map to 151644");
-            assert!(encoded.contains(&151645), "<|im_end|> must map to 151645");
-
-            let decoded = tokenizer.decode(&encoded);
-            assert_eq!(
-                decoded, prompt,
-                "Roundtrip must be 100% exact character-for-character"
-            );
+        // Test 1: Special tokens
+        let prompt = "<|im_start|>system\nYou are an expert assistant.<|im_end|>\n<|im_start|>user\nfn add(a: i32, b: i32) -> i32 { a + b }<|im_end|>";
+        let encoded = tokenizer.encode(prompt);
+        println!("Encoded prompt: {:?}", encoded);
+        for t in &encoded {
+            println!("  Token {} -> {:?}", t, tokenizer.decode(&[*t]));
         }
+        assert!(encoded.contains(&151644), "<|im_start|> must map to 151644");
+        assert!(encoded.contains(&151645), "<|im_end|> must map to 151645");
+
+        let decoded = tokenizer.decode(&encoded);
+        assert_eq!(
+            decoded, prompt,
+            "Roundtrip must be 100% exact character-for-character"
+        );
     }
 
     #[test]

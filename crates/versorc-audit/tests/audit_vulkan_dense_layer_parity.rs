@@ -4,16 +4,11 @@
 //! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
 
 #[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
 fn test_audit_16_vulkan_dense_layer_empirical_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let report = match versorc_audit::audit_16_vulkan_dense_layer::run_audit_16_vulkan_dense_layer()
-    {
-        Ok(rep) => rep,
-        Err(e) => {
-            eprintln!("[SKIP/WARN] Vulkan dense layer audit skipped: {}", e);
-            return;
-        }
-    };
+    let report = versorc_audit::audit_16_vulkan_dense_layer::run_audit_16_vulkan_dense_layer()
+        .expect("Vulkan dense layer audit failed");
 
     assert!(
         report.layer_passed,

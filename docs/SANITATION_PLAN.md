@@ -91,13 +91,13 @@ Fuera de `versorc-sys` y `versorc-audit`, el único consumo en producción son *
 - [x] Evaluadas caso a caso las pilas activas sin caller único (`AnalyticRidgeSolver::fit` consumido por `vrc_compiler.rs` y `crucible_pareto_test.rs`; `core/math/{avx2_bcsr_gemm, jagged_cluster_pool, lsh_router, e8_lattice_decoder, lut_gemm_avx2, ip_rht}` y `tiering/{tick, quota, compiler_router, cache_topo, vram_dense_layer}` conservados e intactos como bloques constructivos activos/testados).
 
 ### Fase 4 — Suite de pruebas honesta (Cero `SKIP` silenciosos)
-- [ ] Reemplazar los ~37 tests en `crates/versorc-audit/tests/` y ~8 de `core/runtime/cli` que retornan `ok` tras imprimir `SKIP` por `#[ignore = "requires local weights: <modelo>"]`, manteniendo verdes los tests sintéticos deterministas en `cargo test` estándar.
-- [ ] Actualizar nombres/magic obsoletos (`-fp16.vrc`, `b"VRCC"` $\to$ `Q4_K_M` / `VRC6`).
-- [ ] Incorporar pruebas reales de: `cc -fsyntax-only tools/versorc_client.h`, carga `cdylib` de `versorc-bridge-ffi`, `versorc-py`, `tool_choice: "auto"` + `llguidance`, Path B (`PhysicalTierStore` > VRAM), `versorc-libdis` P2P y benchmark comparativo `FP16`/`Asym64`/`Clifford3`.
+- [x] Reemplazar los ~37 tests en `crates/versorc-audit/tests/` y ~8 de `core/runtime/cli` que retornan `ok` tras imprimir `SKIP` por `#[ignore = "requires local weights: <modelo>"]`, manteniendo verdes los tests sintéticos deterministas en `cargo test` estándar.
+- [x] Actualizar nombres/magic obsoletos (`-fp16.vrc`, `b"VRCC"` $\to$ `Q4_K_M` / `VRC6`).
+- [x] Incorporar pruebas reales de: `cc -fsyntax-only tools/versorc_client.h`, carga `cdylib` de `versorc-bridge-ffi`, `versorc-py`, `tool_choice: "auto"` + `llguidance`, Path B (`PhysicalTierStore` > VRAM), `versorc-libdis` P2P y benchmark comparativo `FP16`/`Asym64`/`Clifford3`.
 
 ### Fase 5 — Sincronización documental y extensión GPU de `Clifford3`
-- [ ] Actualizar [`README.md`](../README.md), [`CITATION.cff`](../CITATION.cff), [`.zenodo.json`](../.zenodo.json), [`explanations/README.md`](../explanations/README.md), [`packaging/PKGBUILD`](../packaging/PKGBUILD) y [`services/versorc.service`](../services/versorc.service) (manteniendo consistencia con `00_versorc-math`).
-- [ ] Implementar shaders SPIR-V de FWHT + GEMV/MoE `Clifford3` en `00_versorc-math/src/gpu/` + `versorc-tiering` para desbloquear `Clifford3` en Vulkan GPU.
+- [ ] Actualizar [`README.md`](../README.md), [`CITATION.cff`](../CITATION.cff), [`.zenodo.json`](../.zenodo.json), [`explanations/README.md`](../explanations/README.md), [`packaging/PKGBUILD`](../packaging/PKGBUILD) y [`services/versorc.service`](../services/versorc.service) (manteniendo `../00_versorc-math` en modo lectura a `v0.1.2`).
+- [ ] Implementar shaders SPIR-V de FWHT + GEMV/MoE `Clifford3` en `crates/versorc-tiering/shaders/` + integración en `versorc-tiering` y `versorc-runtime` para desbloquear `Clifford3` en Vulkan GPU.
 
 ---
 

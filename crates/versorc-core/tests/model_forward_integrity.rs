@@ -9,8 +9,8 @@
 //
 // The test walks the real FFN stack (gate -> SiLU * up -> down) of every layer
 // with the fast in-place matvec kernels and asserts that nothing explodes.
-// It FAILS (not skips) when the model is present; it returns early only when
-// the optional model file is absent from the checkout.
+// Marked #[ignore] because it requires the optional Qwen2.5-0.5B-Instruct-Q4_K_M.gguf
+// artifact; when invoked via `--ignored`, it FAILS if the weights are missing.
 // ============================================================================
 
 use versorc_core::gguf::{gguf_matvec_in_place, GgufMmapTensorReader};
@@ -48,14 +48,9 @@ fn finite_or_panic(label: &str, v: &[f32], bound: f32) {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"]
 fn test_qwen05b_ffn_stack_forward_is_finite() {
-    let path = match model_path() {
-        Some(p) => p,
-        None => {
-            eprintln!("[skip] Qwen2.5-0.5B-Instruct-Q4_K_M.gguf not present in models/");
-            return;
-        }
-    };
+    let path = model_path().expect("Qwen2.5-0.5B-Instruct-Q4_K_M.gguf not present in models/");
 
     let reader = GgufMmapTensorReader::open(path).expect("GGUF must open");
     let (layers, d_model, d_ff) = reader.infer_model_architecture();

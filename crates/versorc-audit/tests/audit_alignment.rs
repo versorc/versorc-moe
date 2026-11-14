@@ -2,19 +2,17 @@
 use versorc_core::vrc::{HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4};
 use versorc_runtime::VrcRuntimeEngine;
 
-const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc";
+const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn hot_block_payload_starts_on_a_cache_line() {
     assert_eq!(
         HOT_HEADER_BYTES, 64,
         "header must occupy one full cache line"
     );
 
-    if !std::path::Path::new(VRC).exists() {
-        eprintln!("SKIP: {} missing", VRC);
-        return;
-    }
+    assert!(std::path::Path::new(VRC).exists(), "{} missing", VRC);
     let engine = VrcRuntimeEngine::open(VRC).expect("open v4 container");
     let raw = engine.hot_block(0).expect("layer 0 hot block present");
     assert_eq!(

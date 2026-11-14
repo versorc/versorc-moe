@@ -2824,21 +2824,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
     fn test_qwen3next_512_expert_slice_indexing() {
         let candidate_paths = [
             "models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
             "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
         ];
-        let gguf_path = match candidate_paths
+        let gguf_path = candidate_paths
             .iter()
+            .copied()
             .find(|p| std::path::Path::new(p).exists())
-        {
-            Some(p) => *p,
-            None => {
-                eprintln!("SKIP: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf missing");
-                return;
-            }
-        };
+            .expect("Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf missing");
 
         let reader = GgufMmapTensorReader::open(gguf_path).expect("open gguf");
         let g = reader

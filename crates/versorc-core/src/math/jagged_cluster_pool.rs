@@ -889,18 +889,19 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-0.5B-Instruct-Q4_K_M.nrtr"]
     fn test_load_from_nrtr_roundtrip() {
         let candidate_path = std::path::Path::new("models/Qwen2.5-0.5B-Instruct-Q4_K_M.nrtr");
         let alt_path = std::path::Path::new("../../models/Qwen2.5-0.5B-Instruct-Q4_K_M.nrtr");
-        let path = if candidate_path.exists() {
-            Some(candidate_path)
+        let p = if candidate_path.exists() {
+            candidate_path
         } else if alt_path.exists() {
-            Some(alt_path)
+            alt_path
         } else {
-            None
+            panic!("Qwen2.5-0.5B-Instruct-Q4_K_M.nrtr missing");
         };
 
-        if let Some(p) = path {
+        {
             let engine = JaggedSlicedFfnEngine::load_from_nrtr(p.to_str().unwrap())
                 .expect("Failed to load .nrtr v2");
             assert_eq!(engine.num_layers, 24);

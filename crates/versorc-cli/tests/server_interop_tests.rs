@@ -16,18 +16,14 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn test_wire_protocol_mock_harness() {
-    // Point at a container this build can actually read. `qwen-0.5b` resolves to
-    // Qwen2.5-0.5B-Instruct-full.vrc, which is a v1 artifact this runtime rejects
-    // (the server then exits the process, killing the harness before its skip path).
-    let model_path = "../../models/Qwen2.5-0.5B-Instruct-fp16.vrc";
-    if !std::path::Path::new(model_path).exists() {
-        eprintln!(
-            "SKIP: {} is missing; recompile it to run the wire-protocol test",
-            model_path
-        );
-        return;
-    }
+    let model_path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
+    assert!(
+        std::path::Path::new(model_path).exists(),
+        "{} is missing; cannot run the wire-protocol test",
+        model_path
+    );
     let test_port: u16 = 19434;
     let _server_thread = thread::spawn(move || {
         // handle_serve returns a Result: surface it rather than dropping it, so a server
@@ -42,17 +38,17 @@ fn test_wire_protocol_mock_harness() {
         }
     });
 
-    // Allow server 800ms to bind port and load engine
-    thread::sleep(Duration::from_millis(800));
-
     let addr = format!("127.0.0.1:{}", test_port);
-    let mut stream = match TcpStream::connect(&addr) {
-        Ok(s) => s,
-        Err(_) => {
-            // If already bound or model not present in isolated environment, pass gracefully
-            return;
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(s) = TcpStream::connect(&addr) {
+            stream = Some(s);
+            break;
         }
-    };
+        thread::sleep(Duration::from_millis(100));
+    }
+    let mut stream =
+        stream.expect("serve wire-protocol server must bind and accept TCP connections");
 
     // 1. Verify OPTIONS Preflight
     let req = format!(

@@ -99,61 +99,61 @@ fn test_knapsack_utility_density_monotonic_ranking() {
 }
 
 #[test]
+#[ignore = "requires VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"]
 fn test_dual_vulkan_real_hardware_vram_hot_arena_read_write() {
-    let dual_ctx_res = DualGpuVulkanContext::init(0.75);
-    if let Ok(dual_ctx) = dual_ctx_res {
-        if let Some(ref dgpu) = dual_ctx.dgpu {
-            // Test 1: Allocate a 16 MiB VramHotExpertArena with 2 MiB slots (8 slots)
-            let slot_size = 2 * 1024 * 1024;
-            let arena_res = VramHotExpertArena::new(Arc::clone(dgpu), 16 * 1024 * 1024, slot_size);
-            if let Ok(arena) = arena_res {
-                let arc_arena = Arc::new(arena);
-                let store = PhysicalTierStore::with_vram_and_backing(
-                    Some(Arc::clone(&arc_arena)),
-                    32 * 1024 * 1024,
-                    16 * 1024 * 1024,
-                    Some(Arc::new(InMemoryBackingReader::new(64 * 1024 * 1024))),
-                )
-                .expect("Failed to create store with vram backing");
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext required");
+    let dgpu = dual_ctx
+        .dgpu
+        .as_ref()
+        .expect("VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU required");
+    // Test 1: Allocate a 16 MiB VramHotExpertArena with 2 MiB slots (8 slots)
+    let slot_size = 2 * 1024 * 1024;
+    let arena = VramHotExpertArena::new(Arc::clone(dgpu), 16 * 1024 * 1024, slot_size)
+        .expect("VramHotExpertArena allocation on discrete GPU failed");
+    let arc_arena = Arc::new(arena);
+    let store = PhysicalTierStore::with_vram_and_backing(
+        Some(Arc::clone(&arc_arena)),
+        32 * 1024 * 1024,
+        16 * 1024 * 1024,
+        Some(Arc::new(InMemoryBackingReader::new(64 * 1024 * 1024))),
+    )
+    .expect("Failed to create store with vram backing");
 
-                let dummy_data = vec![0xABu8; slot_size];
-                let digest = WeightDigest::of(&[&dummy_data]);
-                let third = slot_size as u32 / 3;
-                let desc = BlockDescriptor {
-                    id: BlockId::new(1, 0, BlockKind::RoutedExpert),
-                    gate_bytes: third,
-                    up_bytes: third,
-                    down_bytes: slot_size as u32 - 2 * third,
-                    down_ggml_type: 12,
-                    digest,
-                };
+    let dummy_data = vec![0xABu8; slot_size];
+    let digest = WeightDigest::of(&[&dummy_data]);
+    let third = slot_size as u32 / 3;
+    let desc = BlockDescriptor {
+        id: BlockId::new(1, 0, BlockKind::RoutedExpert),
+        gate_bytes: third,
+        up_bytes: third,
+        down_bytes: slot_size as u32 - 2 * third,
+        down_ggml_type: 12,
+        digest,
+    };
 
-                store
-                    .ingest_block(desc.clone(), &dummy_data, MemoryTier::VramHot)
-                    .expect("Failed to ingest block into VRAM hot tier");
+    store
+        .ingest_block(desc.clone(), &dummy_data, MemoryTier::VramHot)
+        .expect("Failed to ingest block into VRAM hot tier");
 
-                assert_eq!(
-                    store.vram_hot_blocks(),
-                    1,
-                    "Expected 1 block resident in VRAM hot tier"
-                );
-                assert_eq!(
-                    store.get_tier(&desc.id),
-                    Some(MemoryTier::VramHot),
-                    "Expected query_block_tier to report VramHot"
-                );
+    assert_eq!(
+        store.vram_hot_blocks(),
+        1,
+        "Expected 1 block resident in VRAM hot tier"
+    );
+    assert_eq!(
+        store.get_tier(&desc.id),
+        Some(MemoryTier::VramHot),
+        "Expected query_block_tier to report VramHot"
+    );
 
-                let mut out_buf = vec![0u8; slot_size];
-                let read_bytes = store
-                    .read_expert(desc.id, &mut out_buf)
-                    .expect("Failed to read block from VRAM slot");
+    let mut out_buf = vec![0u8; slot_size];
+    let read_bytes = store
+        .read_expert(desc.id, &mut out_buf)
+        .expect("Failed to read block from VRAM slot");
 
-                assert_eq!(read_bytes, slot_size);
-                assert_eq!(&out_buf[..32], &dummy_data[..32]);
+    assert_eq!(read_bytes, slot_size);
+    assert_eq!(&out_buf[..32], &dummy_data[..32]);
 
-                let telem = store.telemetry();
-                assert_eq!(telem.hits_vram_hot, 1, "Expected hits_vram_hot == 1");
-            }
-        }
-    }
+    let telem = store.telemetry();
+    assert_eq!(telem.hits_vram_hot, 1, "Expected hits_vram_hot == 1");
 }

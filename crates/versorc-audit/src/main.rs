@@ -94,9 +94,9 @@ fn default_vrc_path() -> Option<String> {
     let candidates = [
         "./models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc",
         "./models/deepseek-moe-16b-base-q4_k_m.vrc",
-        "./models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc",
-        "./models/Qwen2.5-Coder-1.5B-Instruct-full.vrc",
-        "./models/Qwen2.5-0.5B-Instruct-fp16.vrc",
+        "./models/granite-3.1-3b-a800m-instruct-clifford3.vrc",
+        "./models/granite-3.1-3b-a800m-instruct-autonomous.vrc",
+        "./models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc",
         "./models/Qwen2.5-0.5B-Instruct-Q4_K_M.vrc",
     ];
     for p in &candidates {

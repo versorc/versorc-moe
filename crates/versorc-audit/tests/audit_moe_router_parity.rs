@@ -19,11 +19,9 @@ fn lcg(seed: &mut u64) -> f32 {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn router_matches_independent_reference() {
-    if !std::path::Path::new(GGUF).exists() {
-        eprintln!("SKIP: {} missing", GGUF);
-        return;
-    }
+    assert!(std::path::Path::new(GGUF).exists(), "{} missing", GGUF);
     std::fs::create_dir_all(OUT).unwrap();
     let r = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = r.get_architecture().unwrap_or_default();

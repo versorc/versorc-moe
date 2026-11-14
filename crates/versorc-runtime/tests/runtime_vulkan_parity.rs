@@ -13,7 +13,8 @@ use std::time::Instant;
 
 use versorc_runtime::{DeviceTarget, VrcRuntimeEngine};
 
-const MODEL: &str = "../../models/Qwen2.5-0.5B-Instruct-fp16.vrc";
+const MODEL_REL: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
+const MODEL_ROOT: &str = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
 
 fn stimulus(d: usize) -> Vec<f32> {
     (0..d)
@@ -41,12 +42,13 @@ fn cosine(a: &[f32], b: &[f32]) -> (f64, f64) {
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc"]
 fn gpu_hot_stratum_matches_cpu_fallback() {
-    if !Path::new(MODEL).exists() {
-        eprintln!("SKIP: {} missing (recompile the v3 container)", MODEL);
-        return;
-    }
-    let mut engine = VrcRuntimeEngine::open(MODEL).expect("open v3 container");
+    let model_path = [MODEL_REL, MODEL_ROOT]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc missing");
+    let mut engine = VrcRuntimeEngine::open(model_path).expect("open v4 container");
     let d = engine.d_model();
     let x = stimulus(d);
 
@@ -67,10 +69,10 @@ fn gpu_hot_stratum_matches_cpu_fallback() {
     let bound = engine
         .set_device_target(DeviceTarget::Auto)
         .expect("switch to GPU");
-    if !bound || !engine.int4_gpu_active() {
-        eprintln!("SKIP: no Vulkan INT4 device on this host; GPU parity not exercised");
-        return;
-    }
+    assert!(
+        bound && engine.int4_gpu_active(),
+        "Vulkan INT4 GPU compute device required for GPU parity test"
+    );
     println!(
         "[GPU] Active device: {}",
         engine.active_gpu_name().unwrap_or("<unknown>")

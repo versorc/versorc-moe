@@ -62,10 +62,10 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let vrc_p = vrc_path
         .map(|p| p.as_ref().to_path_buf())
         .unwrap_or_else(|| {
-            if resolve_file("Qwen2.5-Coder-1.5B-Instruct-fp16.vrc").exists() {
-                resolve_file("Qwen2.5-Coder-1.5B-Instruct-fp16.vrc")
+            if resolve_file("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc").exists() {
+                resolve_file("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc")
             } else {
-                resolve_file("Qwen2.5-0.5B-Instruct-fp16.vrc")
+                resolve_file("Qwen2.5-0.5B-Instruct-Q4_K_M.vrc")
             }
         });
 

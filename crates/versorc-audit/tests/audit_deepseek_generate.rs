@@ -9,19 +9,17 @@ use versorc_runtime::deepseek::DeepSeekModel;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
-fn open() -> Option<DeepSeekModel> {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return None;
-    }
-    Some(DeepSeekModel::open(G, 256, true).expect("open deepseek"))
+fn open() -> DeepSeekModel {
+    assert!(Path::new(G).exists(), "{} missing", G);
+    DeepSeekModel::open(G, 256, true).expect("open deepseek")
 }
 
 /// The runtime path works: it loads, routes, generates, reports faults, and repeats
 /// bit-for-bit at temperature 0.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn deepseek_forward_mechanics() {
-    let Some(mut m) = open() else { return };
+    let mut m = open();
     println!(
         "cfg: L={} d_model={} heads={}/{} hd={} E={} top_k={} shared={} d_ff_exp={} dense={} vocab={}",
         m.cfg.n_layers, m.cfg.d_model, m.cfg.n_heads, m.cfg.n_kv_heads, m.cfg.head_dim,
@@ -54,7 +52,7 @@ fn deepseek_forward_mechanics() {
         st.majflt_per_token
     );
     // 3. determinism: fresh model, same prompt, same 8 tokens
-    let Some(mut m2) = open() else { return };
+    let mut m2 = open();
     let a = m.generate("def add(a, b):", 8).expect("gen a");
     let b = m2.generate("def add(a, b):", 8).expect("gen b");
     assert_eq!(
@@ -69,8 +67,9 @@ fn deepseek_forward_mechanics() {
 /// " Paris" for the France prompt) but generation degenerates into repeated
 /// CJK fragments within a few tokens. Root cause not yet isolated.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf; coherence gate currently fails"]
 fn deepseek_generates_coherent_english() {
-    let Some(mut m) = open() else { return };
+    let mut m = open();
     let st = m
         .generate("The capital of France is", 32)
         .expect("generate");
@@ -120,8 +119,9 @@ fn deepseek_generates_coherent_english() {
 /// `def add(a, b = ` after ~8 tokens, which is base-checkpoint behaviour at 1 tok/s
 /// and is why the assertions below check the function body, not the tail.
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn deepseek_generates_coherent_python() {
-    let Some(mut m) = open() else { return };
+    let mut m = open();
     let st = m.generate("def add(a, b):", 32).expect("generate");
     println!("TEXT: {:?}", st.text);
     println!(

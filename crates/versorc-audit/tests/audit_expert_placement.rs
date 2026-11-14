@@ -20,11 +20,9 @@ fn lcg(s: &mut u64) -> f32 {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn deepseek_placement_policy() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let r = GgufMmapTensorReader::open(G).expect("open");
     let arch = r.get_architecture().unwrap_or_default();
     let d_model = r

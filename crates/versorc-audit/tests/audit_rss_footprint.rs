@@ -46,11 +46,9 @@ fn snapshot(label: &str) -> u64 {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn rssanon_stays_under_gate_during_32_token_decode() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP: {} missing", G);
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let mut peak = snapshot("before open");
     let mut m = DeepSeekModel::open(G, 256, true).expect("open deepseek");
     peak = peak.max(snapshot("after open"));

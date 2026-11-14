@@ -9,11 +9,9 @@ use versorc_runtime::expert_tier::route_topk;
 const GGUF: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
 fn topk_selection_and_weights_are_consistent() {
-    if !std::path::Path::new(GGUF).exists() {
-        eprintln!("SKIP: {} missing", GGUF);
-        return;
-    }
+    assert!(std::path::Path::new(GGUF).exists(), "{} missing", GGUF);
     let reader = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".into());
     let d_model = reader

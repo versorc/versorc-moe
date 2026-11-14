@@ -1,11 +1,9 @@
 use versorc_core::gguf::GgufMmapTensorReader;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn deepseek_moe_geometry() {
-    if !std::path::Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(std::path::Path::new(G).exists(), "{} missing", G);
     let r = GgufMmapTensorReader::open(G).expect("open");
     let arch = r.get_architecture().unwrap_or_default();
     println!("arch = {}", arch);

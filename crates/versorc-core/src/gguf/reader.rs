@@ -786,6 +786,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen3.5-9B-abliterated-F16.gguf"]
     fn test_inspect_qwen35_ssm_params() {
         let path = "../../models/Qwen3.5-9B-abliterated-F16.gguf";
         let target = if std::path::Path::new(path).exists() {
@@ -793,9 +794,11 @@ mod tests {
         } else {
             "models/Qwen3.5-9B-abliterated-F16.gguf"
         };
-        if !std::path::Path::new(target).exists() {
-            return;
-        }
+        assert!(
+            std::path::Path::new(target).exists(),
+            "Missing required local weights: {}",
+            target
+        );
         let reader = GgufMmapTensorReader::open(target).expect("Failed to open GGUF");
         if let Some(a_data) = reader.get_tensor_data("blk.0.ssm_a") {
             let ssm_a: &[f32] = unsafe {
@@ -895,12 +898,15 @@ mod expert_topology_tests {
     }
 
     #[test]
+    #[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
     fn dense_container_reports_no_expert_tensors() {
-        let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        if !std::path::Path::new(path).exists() {
-            eprintln!("SKIP: {} missing", path);
-            return;
-        }
+        let path = [
+            "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf",
+            "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf missing");
         let r = GgufMmapTensorReader::open(path).expect("open gguf");
         assert!(r.expert_tensors().is_empty(), "dense model reports experts");
         assert_eq!(r.expert_shape("blk.0.ffn_gate.weight"), None);

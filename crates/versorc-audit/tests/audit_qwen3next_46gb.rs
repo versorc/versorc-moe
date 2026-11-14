@@ -204,15 +204,14 @@ fn create_synthetic_qwen3next_vrc(path: &Path) {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn audit_qwen3next_header_and_tier_registration() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!(
-            "[AUDIT NOTICE] [SKIP-EXTERNAL-WEIGHTS] Physical 46GB weights '{}' not found on local disk. Real hardware tiering multi-strata benchmark skipped.",
-            MODEL_PATH
-        );
-        return;
-    }
+    assert!(
+        Path::new(MODEL_PATH).exists(),
+        "Physical 46GB weights '{}' not found on local disk",
+        MODEL_PATH
+    );
 
     let rss_before = get_rss_bytes();
     let t0 = Instant::now();
@@ -272,15 +271,14 @@ fn audit_qwen3next_header_and_tier_registration() {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn audit_qwen3next_single_token_strata_telemetry() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!(
-            "[AUDIT NOTICE] [SKIP-EXTERNAL-WEIGHTS] Physical 46GB weights '{}' not found on local disk. Real hardware tiering multi-strata benchmark skipped.",
-            MODEL_PATH
-        );
-        return;
-    }
+    assert!(
+        Path::new(MODEL_PATH).exists(),
+        "Physical 46GB weights '{}' not found on local disk",
+        MODEL_PATH
+    );
 
     let mut model = Qwen3NextModel::open(
         MODEL_PATH,
@@ -369,15 +367,14 @@ fn audit_qwen3next_single_token_strata_telemetry() {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn audit_qwen3next_coherent_code_generation() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!(
-            "[AUDIT NOTICE] [SKIP-EXTERNAL-WEIGHTS] Physical 46GB weights '{}' not found on local disk. Real hardware tiering multi-strata benchmark skipped.",
-            MODEL_PATH
-        );
-        return;
-    }
+    assert!(
+        Path::new(MODEL_PATH).exists(),
+        "Physical 46GB weights '{}' not found on local disk",
+        MODEL_PATH
+    );
 
     let mut model = Qwen3NextModel::open(
         MODEL_PATH,
@@ -471,26 +468,25 @@ fn audit_qwen3next_coherent_code_generation() {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf + versorc-moe binary"]
 fn audit_cli_resolution_from_external_directory() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!(
-            "[AUDIT NOTICE] [SKIP-EXTERNAL-WEIGHTS] Physical 46GB weights '{}' not found on local disk. Real hardware tiering multi-strata benchmark skipped.",
-            MODEL_PATH
-        );
-        return;
-    }
+    assert!(
+        Path::new(MODEL_PATH).exists(),
+        "Physical 46GB weights '{}' not found on local disk",
+        MODEL_PATH
+    );
     let candidate_bins = [
         "target/release/versorc-moe",
         "../../target/release/versorc-moe",
+        "target-moe/release/versorc-moe",
+        "../../target-moe/release/versorc-moe",
     ];
-    let bin_path = match candidate_bins.iter().find(|p| Path::new(p).exists()) {
-        Some(p) => Path::new(p),
-        None => {
-            eprintln!("SKIP: versorc-moe binary not built in target/release");
-            return;
-        }
-    };
+    let bin_path = candidate_bins
+        .iter()
+        .find(|p| Path::new(p).exists())
+        .map(Path::new)
+        .expect("versorc-moe release binary not built");
     let canonical_bin = bin_path.canonicalize().expect("canonicalize bin");
 
     // Execute with working directory set outside workspace (e.g. system temp directory)

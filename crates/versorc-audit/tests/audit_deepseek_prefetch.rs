@@ -21,11 +21,9 @@ fn run(prompt: &str, prefetch: bool, n: usize) -> (String, f64, f64, i64, u64) {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn prefetch_reduces_major_faults() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     for prompt in ["The capital of France is", "def add(a, b):"] {
         let (t_off, s_off, r_off, maj_off, _) = run(prompt, false, 16);
         let (t_on, s_on, r_on, maj_on, calls) = run(prompt, true, 16);

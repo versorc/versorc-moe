@@ -28,12 +28,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-#[ignore = "0.9942 < 0.995: symmetric block-64 INT4 cannot exceed Q4_K (the reference) without a zero point; gate/up repack to 100% of Q4_K size, only down (Q8_0) compacts"]
+#[ignore = "requires local weights (deepseek-moe-16b-base-q4_k_m.gguf); 0.9942 < 0.995: symmetric block-64 INT4 cannot exceed Q4_K without zero point"]
 fn expert_int4_compaction_parity() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let r = GgufMmapTensorReader::open(G).expect("open");
     let layer = 1usize;
     let expert = 0usize;

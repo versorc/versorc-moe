@@ -29,11 +29,9 @@ fn stats(v: &mut [f64]) -> (f64, f64, f64) {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc + Vulkan GPU"]
 fn test_optimized_asym64_gemv_benchmark_and_parity() {
-    let Some(p) = model_path() else {
-        eprintln!("[SKIP] model missing");
-        return;
-    };
+    let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
     let d = model.cfg.d_model;
     let n_ff = model.cfg.d_ff_exp;
@@ -248,10 +246,9 @@ fn test_optimized_asym64_gemv_benchmark_and_parity() {
 }
 
 #[test]
+#[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn test_forward_stage_breakdown() {
-    let Some(p) = model_path() else {
-        return;
-    };
+    let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
     let d = model.cfg.d_model;
     let vrc = model.vrc_autonomous.clone().unwrap();

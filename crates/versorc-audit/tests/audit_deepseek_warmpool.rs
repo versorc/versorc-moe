@@ -38,11 +38,9 @@ fn run(prompt: &str, cfg: &M, n: usize) -> (String, f64, f64, i64) {
 }
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn warm_pool_reduces_faults() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let cfgs = [
         M {
             label: "prefetch only",

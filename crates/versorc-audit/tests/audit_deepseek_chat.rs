@@ -6,12 +6,9 @@ use versorc_runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]
-#[ignore = "diagnostic: 4 generations on a 10.85 GB model, minutes of page-cache work"]
+#[ignore = "diagnostic: requires local weights (deepseek-moe-16b-base-q4_k_m.gguf), 4 generations on 10.85 GB model"]
 fn deepseek_template_vs_raw() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let tmpl = "<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n";
     for q in ["def add(a, b):", "The capital of France is"] {
         for (label, prompt) in [("raw", q.to_string()), ("chatml", tmpl.replace("{q}", q))] {

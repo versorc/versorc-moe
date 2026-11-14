@@ -20,11 +20,9 @@ fn lcg_x(d: usize) -> Vec<f32> {
 }
 
 #[test]
+#[ignore = "requires local weights: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"]
 fn gate2_layer0_moe_forward_real_weights() {
-    if !Path::new(GGUF).exists() {
-        eprintln!("SKIP: {} missing", GGUF);
-        return;
-    }
+    assert!(Path::new(GGUF).exists(), "{} missing", GGUF);
     let reader = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let shape = MoeShape::from_reader(&reader).expect("MoE shape");
     println!(

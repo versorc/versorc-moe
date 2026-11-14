@@ -4,11 +4,9 @@ use versorc_runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]
+#[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]
 fn dump_special_tokens() {
-    if !Path::new(G).exists() {
-        eprintln!("SKIP");
-        return;
-    }
+    assert!(Path::new(G).exists(), "{} missing", G);
     let m = DeepSeekModel::open(G, 32, false).expect("open");
     let tok = &m.tokenizer;
     println!("vocab_size = {}", tok.vocab_size());

@@ -310,11 +310,10 @@ fn load_rows(path: &str, tensor: &str, rows: usize) -> Option<(Vec<f32>, usize)>
 }
 
 #[test]
+#[ignore = "requires local weights: Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"]
 fn acs_l1_codebook_fidelity_and_lookup_throughput() {
-    let Some((flat, row_len)) = load_rows(G15, "blk.0.ffn_gate.weight", 8) else {
-        eprintln!("SKIP: {} missing", G15);
-        return;
-    };
+    let (flat, row_len) =
+        load_rows(G15, "blk.0.ffn_gate.weight", 8).unwrap_or_else(|| panic!("{} missing", G15));
     let groups_per_row = row_len / DIM;
     let total_groups = groups_per_row * 8;
     // split: build the codebook on the first 4 rows, evaluate on the remaining 4
