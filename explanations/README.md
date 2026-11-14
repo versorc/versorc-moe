@@ -2,11 +2,12 @@
 
 Welcome to the technical documentation of **VersorC MoE: Distributed Post-Tensor Mixture-of-Experts Engine & Universal Hardware Acceleration Layer (v0.0.1)**.
 
-> **Reading note & Architectural Evolution.** This repository has evolved across two core milestones:
-> 1. **Dense INT4 Milestone (v4 Container):** 100% symmetric INT4 FFN (4.02 bpw) with in-register AVX2 `VrcAsym64` micro-kernels and IP-RHT rotation (cosine 0.9766, 3.38 ms/layer on Qwen2.5-Coder-1.5B).
-> 2. **MoE Single-Submit VRAM & Multi-Strata Milestone (v6 Container / Release v0.0.1):** Native 100% VRAM single-submit Vulkan graph execution (`VramFullModelPipeline`), hardware-fused MoE SPIR-V compute kernels, IEEE 754 FP16 KV-Cache, and architectural QK-Norm calibration for OLMoE-1B-7B (66.8 tok/s sustained decode throughput at 88 µs VRAM forward latency). Ultra-large sparse models (DeepSeek-MoE 16B and Qwen3-Next 46 GB) are orchestrated across physical hardware tiers via `PhysicalTierStore` (VRAM -> DRAM -> ZRAM LZ4 -> NVMe Direct I/O via `io_uring`).
+> **Reading note & Architectural Evolution.** This repository has evolved across three core milestones:
+> 1. **Dense INT4 Milestone (v4 Container):** Symmetric/asymmetric INT4 FFN (`VrcAsym64`, 36 B / 64 weights = 4.50 bpw; 4.02 bpw effective container with hot/cold split) with in-register AVX2 micro-kernels and IP-RHT rotation on Qwen2.5-Coder-1.5B.
+> 2. **MoE Single-Submit VRAM & Multi-Strata Milestone (v6 Container / Release v0.0.1):** Native VRAM single-submit Vulkan graph execution (`VramFullModelPipeline`), hardware-fused MoE SPIR-V compute kernels, IEEE 754 FP16 KV-Cache, and architectural QK-Norm calibration for OLMoE-1B-7B, plus multi-strata `PhysicalTierStore` (VRAM -> DRAM -> ZRAM LZ4 -> NVMe Direct I/O via `io_uring`) for larger sparse models.
+> 3. **Clifford3 Geometric Milestone (`.vrc` v6 `--clifford3` + Vulkan 1.3 SPIR-V):** Uses [`00_versorc-math`](../../00_versorc-math) (`versorc-math v0.1.2`) `DyadicWalshVersor` FWHT rotations and 3-bit Lloyd-Max `Clifford3BitCacheLine64` blocks (64 B / 128 weights = 4.00 bpw, `-11.11%` byte footprint vs. `VrcAsym64`) executed on AVX2 and Vulkan 1.3 SPIR-V (`dyadic_fwht.comp`, `clifford3_gemv.comp` in `VulkanTriAttractorPipeline` and `VramFusedMoePipeline`).
 >
-> Early research prototypes involving experimental 2-bit cold strata or alternate lattice quantization schemes were benchmarked and superseded by the 100% INT4 and MoE VRAM pipelines. See `08_reports_and_audits/` and `10_vulkan_vram_moe_pipeline_and_quality_alignment/` for the deciding measurements.
+> Early prototypes such as the 2-bit `DualRotor` value path (`0.7936` cosine) were benchmarked and superseded (`archive_legacy`). See `08_reports_and_audits/` and `crates/versorc-audit/tests/audit_vrc_clifford3_e2e.rs`.
 
 This documentation is structured conceptually and modularly across seven core architectural domains:
 
@@ -112,7 +113,7 @@ VersorC implements two distinct high-performance paths:
 | `05_runtime/04_llamacpp_symbiotic_interception.md` | Archived — C++ bridge was never compiled |
 | `05_runtime/05_speculative_tree_decoding.md` | Not implemented |
 | `05_runtime/06_dynamic_autotuning_feedback_loop.md` | Not implemented |
-| `01_foundations/01_geometric_algebra_and_clifford.md` | Archived — DualRotor 0.7936 cosine as a value path |
+| `01_foundations/01_geometric_algebra_and_clifford.md` | **Split Status** — `DualRotor` 2-bit path archived (`archive_legacy`); `Clifford3` (`DyadicWalshVersor` FWHT + 3-bit Lloyd-Max via `versorc-math v0.1.2`) active on AVX2 and Vulkan 1.3 (`dyadic_fwht.comp`, `clifford3_gemv.comp`) |
 | `01_foundations/03_puf_nco_hardware_signatures.md` | Corrected — deterministic ARX hash, no silicon entropy |
 | `06_container/01_canonical_vrc_container_format.md` | **Current** — v4 container format (64-byte hot-block header, 4.02 bpw) |
 | `07_verification/*` | **Current** — drives the audit suite |

@@ -10,7 +10,6 @@ depends=('gcc-libs' 'glibc' 'vulkan-icd-loader')
 makedepends=('cargo' 'shaderc' 'vulkan-headers')
 optdepends=(
     'vulkan-driver: GPU compute shader acceleration (AMD, Intel, NVIDIA)'
-    'cuda: NVIDIA GPU Tensor Core acceleration'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -27,18 +26,21 @@ build() {
     export CARGO_TARGET_DIR=target
     # Sanitize local paths from final binary
     export RUSTFLAGS="--remap-path-prefix $srcdir=/build -C target-cpu=x86-64-v3"
-    cargo build --frozen --release --all-features
+    cargo build --frozen --release --workspace --features moe
 }
 
 check() {
     cd "$pkgname-$pkgver"
     export RUSTUP_TOOLCHAIN=stable
-    cargo test --frozen --release
+    export CARGO_TARGET_DIR=target
+    cargo test --frozen --release --workspace --features moe
 }
 
 package() {
     cd "$pkgname-$pkgver"
-    install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/versorc-moe"
+    install -Dm0755 -t "$pkgdir/usr/bin/" \
+        "target/release/versorc-moe" \
+        "target/release/versorc-moe-worker"
     ln -sf "versorc-moe" "$pkgdir/usr/bin/versorc"
     install -Dm0644 "services/versorc.service" "$pkgdir/usr/lib/systemd/system/versorc.service"
     install -Dm0644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

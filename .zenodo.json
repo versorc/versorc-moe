@@ -1,6 +1,6 @@
 {
   "title": "VersorC MoE: Modular Local and Distributed Mixture-of-Experts Inference Engine",
-  "description": "<p><b>VersorC MoE (<code>versorc-moe</code>)</b> is a modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. It comprises a cross-platform Vulkan 1.3 and SIMD compute runtime, a four-tier physical memory manager (<code>PhysicalTierStore</code>) for out-of-core execution, an ahead-of-time model compiler (<code>.gguf</code> to <code>.vrc</code>), a 64-bit peer-to-peer distributed wire protocol (<code>versorc-libdis</code>), C/Python bindings, and an OpenAI/Ollama-compatible HTTP server.</p>",
+  "description": "<p><b>VersorC MoE (<code>versorc-moe</code>)</b> is a modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. It comprises a Vulkan 1.3 SPIR-V and AVX2 compute runtime supporting <code>VrcAsym64</code> INT4 and <code>Clifford3</code> (3-bit Lloyd-Max + DyadicWalshVersor FWHT via <code>versorc-math v0.1.2</code>), the <code>PhysicalTierStore</code> four-tier memory manager, an ahead-of-time <code>.gguf</code>-to-<code>.vrc</code> compiler, a 64-bit peer-to-peer distributed wire protocol (<code>versorc-libdis</code>), C/Python bindings, and an OpenAI/Ollama-compatible HTTP server.</p>",
   "upload_type": "software",
   "access_right": "open",
   "license": "Apache-2.0",
@@ -14,12 +14,13 @@
     "mixture-of-experts",
     "llm-inference",
     "quantization",
+    "clifford-algebra",
+    "walsh-hadamard-transform",
     "distributed-computing",
     "rust",
     "vulkan",
     "avx2",
-    "kanerva-sparse-memory",
-    "thermodynamic-tiering"
+    "physical-tier-store"
   ],
   "related_identifiers": [
     {

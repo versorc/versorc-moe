@@ -1,0 +1,119 @@
+#version 450
+
+// Workgroup size 128 is universally supported (Vulkan spec minimum maxComputeWorkGroupInvocations)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint orig_dim;      // Logical input vector length (elements >= orig_dim are zero-padded)
+    uint padded_dim;    // Padded vector length (multiple of block_size and 128)
+    uint block_size;    // Dyadic FWHT block size (pow2 <= padded_dim, else 256/128/64)
+    uint seed_lo;       // Lower 32 bits of 64-bit versor seed
+    uint seed_hi;       // Upper 32 bits of 64-bit versor seed
+    uint mode;          // 0 = Rademacher + local shared FWHT (<= 2048); 1 = global butterfly pass
+    uint stage_h;       // Butterfly half-stride for mode 1 (>= 2048)
+    float norm_factor;  // 1.0 / sqrt(float(block_size))
+} pc;
+
+layout(std430, binding = 0) readonly buffer InputVector {
+    float x_in[];
+};
+
+layout(std430, binding = 1) buffer OutputVector {
+    float x_out[];
+};
+
+shared float s_data[2048];
+
+uvec2 mul64(uvec2 x, uvec2 y) {
+    uint hi0, lo0;
+    umulExtended(x.x, y.x, hi0, lo0);
+    uint hi = hi0 + x.x * y.y + x.y * y.x;
+    return uvec2(lo0, hi);
+}
+
+uvec2 add64(uvec2 a, uvec2 b) {
+    uint carry;
+    uint lo = uaddCarry(a.x, b.x, carry);
+    uint hi = a.y + b.y + carry;
+    return uvec2(lo, hi);
+}
+
+// Evaluates exact Rademacher sign for element `idx` matching versorc_math::DyadicWalshVersor::new
+float rademacher_sign(uvec2 s0, uint idx) {
+    uvec2 acc_a = uvec2(1u, 0u);
+    uvec2 acc_c = uvec2(0u, 0u);
+    uvec2 cur_a = uvec2(0x4C957F2Du, 0x5851F42Du); // 6364136223846793005
+    uvec2 cur_c = uvec2(1u, 0u);
+
+    uint rem = idx + 1u;
+    while (rem > 0u) {
+        if ((rem & 1u) != 0u) {
+            acc_a = mul64(acc_a, cur_a);
+            acc_c = add64(mul64(acc_c, cur_a), cur_c);
+        }
+        rem >>= 1u;
+        if (rem == 0u) {
+            break;
+        }
+        cur_c = add64(mul64(cur_c, cur_a), cur_c);
+        cur_a = mul64(cur_a, cur_a);
+    }
+
+    uvec2 state = add64(mul64(acc_a, s0), acc_c);
+    uint bit = (state.y >> 1u) & 1u; // (state >> 33) & 1
+    return (bit == 0u) ? 1.0 : -1.0;
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        uint tid = gl_LocalInvocationID.x;
+        uint local_block = min(pc.block_size, 2048u);
+        uint block_base = gl_WorkGroupID.x * local_block;
+        uvec2 s0 = uvec2(pc.seed_lo ^ 0x7F4A7C15u, pc.seed_hi ^ 0x9E3779B9u);
+
+        for (uint k = tid; k < local_block; k += 128u) {
+            uint g_idx = block_base + k;
+            float v = 0.0;
+            if (g_idx < pc.orig_dim) {
+                v = x_in[g_idx] * rademacher_sign(s0, g_idx);
+            }
+            s_data[k] = v;
+        }
+        barrier();
+
+        uint half_b = local_block >> 1u;
+        for (uint h = 1u; h < local_block; h <<= 1u) {
+            for (uint p = tid; p < half_b; p += 128u) {
+                uint j = p & (h - 1u);
+                uint i = (p - j) << 1u;
+                uint i0 = i + j;
+                uint i1 = i0 + h;
+                float u = s_data[i0];
+                float v = s_data[i1];
+                s_data[i0] = u + v;
+                s_data[i1] = u - v;
+            }
+            barrier();
+        }
+
+        float final_scale = (pc.block_size <= 2048u) ? pc.norm_factor : 1.0;
+        for (uint k = tid; k < local_block; k += 128u) {
+            x_out[block_base + k] = s_data[k] * final_scale;
+        }
+    } else {
+        uint p = gl_GlobalInvocationID.x;
+        if (p >= (pc.padded_dim >> 1u)) {
+            return;
+        }
+        uint h = pc.stage_h;
+        uint j = p & (h - 1u);
+        uint i = (p - j) << 1u;
+        uint i0 = i + j;
+        uint i1 = i0 + h;
+        float u = x_out[i0];
+        float v = x_out[i1];
+        float scale = ((h << 1u) >= pc.block_size) ? pc.norm_factor : 1.0;
+        x_out[i0] = (u + v) * scale;
+        x_out[i1] = (u - v) * scale;
+    }
+}

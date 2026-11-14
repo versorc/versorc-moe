@@ -292,3 +292,277 @@ fn test_vulkan_full_device_local_vram_allocation_for_moe_arena() {
         dgpu.device_name
     );
 }
+
+#[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
+fn test_vulkan_clifford3_dyadic_fwht_parity_against_cpu() {
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext required");
+    let dev = dual_ctx
+        .dgpu
+        .as_ref()
+        .or(dual_ctx.igpu.as_ref())
+        .expect("Vulkan compute device (dGPU or iGPU) required");
+    let pipe =
+        VulkanTriAttractorPipeline::create(Arc::clone(dev)).expect("pipeline creation failed");
+
+    let seeds = [0x5645_5253_4F52_4331u64, 0xA5A5_1234_5678_9ABCu64];
+    for &seed in &seeds {
+        for &orig_dim in &[192usize, 1024, 1408, 1536, 2048, 4096] {
+            let padded_dim = orig_dim.div_ceil(128) * 128;
+            let x_in: Vec<f32> = (0..orig_dim)
+                .map(|i| ((i as f32) * 0.0137 + 0.25).sin() * 1.5)
+                .collect();
+
+            let mut cpu_rot = vec![0.0f32; padded_dim];
+            cpu_rot[..orig_dim].copy_from_slice(&x_in);
+            versorc_math::versor::DyadicWalshVersor::new(padded_dim, seed)
+                .apply_in_place(&mut cpu_rot);
+
+            let mut gpu_rot = vec![0.0f32; padded_dim];
+            pipe.dispatch_clifford3_fwht(&x_in, orig_dim, seed, &mut gpu_rot)
+                .expect("dispatch_clifford3_fwht failed");
+
+            let max_err = cpu_rot
+                .iter()
+                .zip(gpu_rot.iter())
+                .map(|(&c, &g)| (c - g).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "Clifford3 FWHT parity [{}] orig={} padded={} seed=0x{:X}: max_err={:.3e}",
+                dev.device_name, orig_dim, padded_dim, seed, max_err
+            );
+            assert!(
+                max_err < 1e-4,
+                "FWHT GPU parity error too high for dim {}->{}: max_err={}",
+                orig_dim,
+                padded_dim,
+                max_err
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan compute device (GPU)"]
+fn test_vulkan_clifford3_gemv_and_fused_moe_parity_against_cpu_avx2() {
+    let dual_ctx = DualGpuVulkanContext::init(0.75).expect("DualGpuVulkanContext required");
+    let dev = dual_ctx
+        .dgpu
+        .as_ref()
+        .or(dual_ctx.igpu.as_ref())
+        .expect("Vulkan compute device (dGPU or iGPU) required");
+    let pipe =
+        VulkanTriAttractorPipeline::create(Arc::clone(dev)).expect("pipeline creation failed");
+
+    let seed = 0x5645_5253_4F52_4331u64;
+
+    let encode_c3_matrix = |rows: usize, cols: usize, phase: f32| -> (usize, Vec<u8>) {
+        let padded_cols = cols.div_ceil(128) * 128;
+        let versor = versorc_math::versor::DyadicWalshVersor::new(padded_cols, seed);
+        let lines_per_row = padded_cols / 128;
+        let mut cache_lines = Vec::with_capacity(rows * lines_per_row);
+        let mut row_buf = vec![0.0f32; padded_cols];
+        for r in 0..rows {
+            row_buf.fill(0.0);
+            for (c, cell) in row_buf.iter_mut().enumerate().take(cols) {
+                *cell = (((r * 131 + c * 17) as f32) * 0.011 + phase).sin() * 0.2;
+            }
+            versor.apply_in_place(&mut row_buf);
+            for l in 0..lines_per_row {
+                let chunk: &[f32; 128] = row_buf[l * 128..(l + 1) * 128].try_into().unwrap();
+                cache_lines
+                    .push(versorc_math::quantization::Clifford3BitCacheLine64::pack_128(chunk));
+            }
+        }
+        (
+            padded_cols,
+            versorc_math::quantization::Clifford3BitCacheLine64::slice_to_le_bytes(&cache_lines),
+        )
+    };
+
+    // 1. Standalone Clifford3 GEMV parity (modulo-64 non-128 dim and Granite dims)
+    for &(rows, cols) in &[(128usize, 192usize), (1408, 2048)] {
+        let (padded_cols, c3_bytes) = encode_c3_matrix(rows, cols, 0.13);
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+            .collect();
+
+        let mut x_rot_cpu = vec![0.0f32; padded_cols];
+        x_rot_cpu[..cols].copy_from_slice(&x);
+        versorc_math::versor::DyadicWalshVersor::new(padded_cols, seed)
+            .apply_in_place(&mut x_rot_cpu);
+        let mut cpu_out = vec![0.0f32; rows];
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            &c3_bytes,
+            rows,
+            padded_cols,
+            &x_rot_cpu,
+            &mut cpu_out,
+        );
+
+        let mut x_rot_gpu = vec![0.0f32; padded_cols];
+        pipe.dispatch_clifford3_fwht(&x, cols, seed, &mut x_rot_gpu)
+            .expect("GPU FWHT failed");
+        let mut gpu_out = vec![0.0f32; rows];
+        pipe.dispatch_host_clifford3_gemv(
+            &c3_bytes,
+            &x_rot_gpu,
+            &mut gpu_out,
+            padded_cols,
+            rows,
+            1.0,
+        )
+        .expect("GPU Clifford3 GEMV failed");
+
+        let max_err = cpu_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(&c, &g)| (c - g).abs())
+            .fold(0.0f32, f32::max);
+        let dot: f64 = cpu_out
+            .iter()
+            .zip(gpu_out.iter())
+            .map(|(&a, &b)| a as f64 * b as f64)
+            .sum();
+        let nc: f64 = cpu_out
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let ng: f64 = gpu_out
+            .iter()
+            .map(|&a| (a as f64) * (a as f64))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (nc * ng).max(1e-12);
+        println!(
+            "Clifford3 GEMV [{}] {}x{} (padded {}): max_err={:.3e}, cos={:.7}",
+            dev.device_name, rows, cols, padded_cols, max_err, cos
+        );
+        assert!(max_err < 0.05 && cos > 0.9999);
+    }
+
+    // 2. End-to-end VramFusedMoePipeline (quant_type=6: FWHT + Gate + Up + SiLU + FWHT + Down)
+    let d_model = 2048usize;
+    let n_ff = 1408usize;
+    let d_padded = d_model.div_ceil(128) * 128;
+    let ff_padded = n_ff.div_ceil(128) * 128;
+
+    let mut experts_cpu = Vec::new();
+    let mut arena_blob = Vec::new();
+    let mut slot_offsets = Vec::new();
+    let weights_routing = [0.65f32, 0.35f32];
+    for (idx, &rw) in weights_routing.iter().enumerate() {
+        let (_, g_bytes) = encode_c3_matrix(n_ff, d_model, 0.1 + idx as f32);
+        let (_, u_bytes) = encode_c3_matrix(n_ff, d_model, 0.7 + idx as f32);
+        let (_, d_bytes) = encode_c3_matrix(d_model, n_ff, 1.3 + idx as f32);
+        let off = arena_blob.len() as u64;
+        arena_blob.extend_from_slice(&g_bytes);
+        arena_blob.extend_from_slice(&u_bytes);
+        arena_blob.extend_from_slice(&d_bytes);
+        slot_offsets.push((off, rw));
+        experts_cpu.push((g_bytes, u_bytes, d_bytes, rw));
+    }
+
+    let h_in: Vec<f32> = (0..d_model)
+        .map(|i| ((i as f32) * 0.0113).sin() * 0.8)
+        .collect();
+    let mut h_rot = h_in.clone();
+    versorc_math::versor::DyadicWalshVersor::new(d_padded, seed).apply_in_place(&mut h_rot);
+    let versor_ff = versorc_math::versor::DyadicWalshVersor::new(ff_padded, seed);
+
+    let mut cpu_moe_out = vec![0.0f32; d_model];
+    for (g_bytes, u_bytes, d_bytes, rw) in &experts_cpu {
+        let mut gate = vec![0.0f32; n_ff];
+        let mut up = vec![0.0f32; n_ff];
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            g_bytes, n_ff, d_padded, &h_rot, &mut gate,
+        );
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            u_bytes, n_ff, d_padded, &h_rot, &mut up,
+        );
+        let mut act: Vec<f32> = (0..n_ff)
+            .map(|i| (gate[i] / (1.0 + (-gate[i]).exp())) * up[i])
+            .collect();
+        versor_ff.apply_in_place(&mut act);
+        let mut exp_out = vec![0.0f32; d_model];
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            d_bytes,
+            d_model,
+            ff_padded,
+            &act,
+            &mut exp_out,
+        );
+        for i in 0..d_model {
+            cpu_moe_out[i] += exp_out[i] * rw;
+        }
+    }
+
+    let (arena_buf, arena_mem, arena_ptr_opt) = dev
+        .allocate_device_local_buffer(arena_blob.len() as u64, true)
+        .expect("Failed to allocate Clifford3 MoE arena buffer");
+    let arena_ptr = arena_ptr_opt.expect("Arena buffer must be host mapped");
+    unsafe {
+        std::ptr::copy_nonoverlapping(arena_blob.as_ptr(), arena_ptr, arena_blob.len());
+    }
+
+    let fused_pipe = versorc_tiering::VramFusedMoePipeline::create(Arc::clone(dev), arena_buf)
+        .expect("VramFusedMoePipeline::create failed");
+    let g_len = experts_cpu[0].0.len() as u64;
+    let u_len = experts_cpu[0].1.len() as u64;
+    let d_len = experts_cpu[0].2.len() as u64;
+    let mut gpu_moe_out = vec![0.0f32; d_model];
+    fused_pipe
+        .execute_layer_fused_quant(
+            &h_in,
+            &slot_offsets,
+            g_len,
+            u_len,
+            d_len,
+            d_model,
+            n_ff,
+            6,
+            seed,
+            &mut gpu_moe_out,
+        )
+        .expect("execute_layer_fused_quant Clifford3 failed");
+    drop(fused_pipe);
+
+    unsafe {
+        dev.device.unmap_memory(arena_mem);
+        dev.device.destroy_buffer(arena_buf, None);
+        dev.device.free_memory(arena_mem, None);
+    }
+
+    let max_moe_err = cpu_moe_out
+        .iter()
+        .zip(gpu_moe_out.iter())
+        .map(|(&c, &g)| (c - g).abs())
+        .fold(0.0f32, f32::max);
+    let dot: f64 = cpu_moe_out
+        .iter()
+        .zip(gpu_moe_out.iter())
+        .map(|(&a, &b)| a as f64 * b as f64)
+        .sum();
+    let nc: f64 = cpu_moe_out
+        .iter()
+        .map(|&a| (a as f64) * (a as f64))
+        .sum::<f64>()
+        .sqrt();
+    let ng: f64 = gpu_moe_out
+        .iter()
+        .map(|&a| (a as f64) * (a as f64))
+        .sum::<f64>()
+        .sqrt();
+    let moe_cos = dot / (nc * ng).max(1e-12);
+    println!(
+        "Clifford3 FusedMoePipeline [{}] {}x{}: max_err={:.3e}, cos={:.7}",
+        dev.device_name, d_model, n_ff, max_moe_err, moe_cos
+    );
+    assert!(
+        max_moe_err < 0.05 && moe_cos > 0.9999,
+        "GPU Clifford3 FusedMoE parity mismatch: max_err={}, cos={}",
+        max_moe_err,
+        moe_cos
+    );
+}

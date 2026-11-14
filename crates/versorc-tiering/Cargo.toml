@@ -32,3 +32,4 @@ io-uring = "0.7.15"
 proptest = "1.5"
 tempfile = "3.27"
 versorc-core = { path = "../versorc-core" }
+versorc-math = { workspace = true }

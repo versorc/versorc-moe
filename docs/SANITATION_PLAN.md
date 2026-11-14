@@ -96,8 +96,8 @@ Fuera de `versorc-sys` y `versorc-audit`, el único consumo en producción son *
 - [x] Incorporar pruebas reales de: `cc -fsyntax-only tools/versorc_client.h`, carga `cdylib` de `versorc-bridge-ffi`, `versorc-py`, `tool_choice: "auto"` + `llguidance`, Path B (`PhysicalTierStore` > VRAM), `versorc-libdis` P2P y benchmark comparativo `FP16`/`Asym64`/`Clifford3`.
 
 ### Fase 5 — Sincronización documental y extensión GPU de `Clifford3`
-- [ ] Actualizar [`README.md`](../README.md), [`CITATION.cff`](../CITATION.cff), [`.zenodo.json`](../.zenodo.json), [`explanations/README.md`](../explanations/README.md), [`packaging/PKGBUILD`](../packaging/PKGBUILD) y [`services/versorc.service`](../services/versorc.service) (manteniendo `../00_versorc-math` en modo lectura a `v0.1.2`).
-- [ ] Implementar shaders SPIR-V de FWHT + GEMV/MoE `Clifford3` en `crates/versorc-tiering/shaders/` + integración en `versorc-tiering` y `versorc-runtime` para desbloquear `Clifford3` en Vulkan GPU.
+- [x] Actualizar [`README.md`](../README.md), [`CITATION.cff`](../CITATION.cff), [`.zenodo.json`](../.zenodo.json), [`explanations/README.md`](../explanations/README.md), [`packaging/PKGBUILD`](../packaging/PKGBUILD) y [`services/versorc.service`](../services/versorc.service) (manteniendo `../00_versorc-math` en modo lectura a `v0.1.2`).
+- [x] Implementar shaders SPIR-V de FWHT + GEMV/MoE `Clifford3` en `crates/versorc-tiering/shaders/` + integración en `versorc-tiering` y `versorc-runtime` para desbloquear `Clifford3` en Vulkan GPU.
 
 ---
 

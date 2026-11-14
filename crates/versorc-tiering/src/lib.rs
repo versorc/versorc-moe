@@ -59,9 +59,10 @@ pub use tick::{
     UniversalTickCoordinator, UniversalTickMetrics,
 };
 pub use tri_attractor::{
-    cpu_avx2_gemv_accumulate, scale_slice_simd, HeterogeneousMoECoordinator, RoutedOperatorTask,
+    clifford3_dyadic_block_size, cpu_avx2_gemv_accumulate, scale_slice_simd,
+    DyadicFwhtPushConstants, HeterogeneousMoECoordinator, RoutedOperatorTask,
     TriAttractorLayerVault, TriAttractorPushConstants, UniversalAttractorEngine,
-    VulkanTriAttractorPipeline, TRI_ATTRACTOR_GEMV_SPV,
+    VulkanTriAttractorPipeline, CLIFFORD3_GEMV_SPV, DYADIC_FWHT_SPV, TRI_ATTRACTOR_GEMV_SPV,
 };
 pub use vram_ash::{
     probe_discrete_gpu_vram, probe_uma_zero_copy_capabilities, probe_vulkan_topology,

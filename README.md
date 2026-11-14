@@ -13,7 +13,7 @@
 `versorc-moe` is a modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. It comprises a cross-platform Vulkan 1.3 and SIMD compute runtime, a four-tier physical memory manager (`PhysicalTierStore`) for out-of-core execution, an ahead-of-time model compiler (`.gguf` to `.vrc`), a peer-to-peer distributed wire protocol (`versorc-libdis`), C/Python language bindings, and an OpenAI/Ollama-compatible HTTP server.
 
 > [!NOTE]
-> Low-level Clifford Geometric Algebra primitives, multivectors, and Hamilton versor operators are maintained as a separate standalone mathematical library in [`00_versorc-math`](../00_versorc-math). `versorc-moe` focuses strictly on model execution, memory hierarchy management, and serving infrastructure.
+> `versorc-moe` integrates with the standalone sibling mathematics crate [`00_versorc-math`](../00_versorc-math) (`versorc-math v0.1.2`, `default = []`) for `Clifford3` 3-bit Lloyd-Max codebooks (`Clifford3BitCacheLine64`) and `DyadicWalshVersor` FWHT isometries, alongside Vulkan 1.3 SPIR-V compute kernels (`dyadic_fwht.comp`, `clifford3_gemv.comp`) in `crates/versorc-tiering/shaders/`.
 
 ---
 
@@ -63,9 +63,9 @@ The project is organized as an 11-crate workspace with strict separation between
 
 | Crate | Responsibility & Core Abstractions |
 | :--- | :--- |
-| [`versorc-core`](crates/versorc-core) | Zero-copy `.gguf` and `.vrc` memory-mapped readers, 64-byte aligned elastic virtual memory manager (VMM), and AVX2/FMA INT4 micro-kernels (`VrcAsym64` and `BlockQ4K`). |
-| [`versorc-tiering`](crates/versorc-tiering) | `PhysicalTierStore` multi-strata memory manager orchestrating expert residency across VRAM, pinned DRAM, LZ4-compressed ZRAM, and NVMe via Segmented LRU (SLRU) and lookahead prefetching. |
-| [`versorc-runtime`](crates/versorc-runtime) | Inference engine implementing the full-VRAM Vulkan 1.3 compute pipeline (`VramFullModelPipeline`), multi-tier heterogeneous forward pass, Top-$K$ softmax gating, and FP16 KV-cache. |
+| [`versorc-core`](crates/versorc-core) | Zero-copy `.gguf` and `.vrc` memory-mapped readers, 64-byte aligned elastic virtual memory manager (VMM), and AVX2/FMA micro-kernels (`VrcAsym64` INT4, `BlockQ4K`, and `Clifford3` 3-bit Lloyd-Max). |
+| [`versorc-tiering`](crates/versorc-tiering) | `PhysicalTierStore` multi-strata memory manager orchestrating expert residency across VRAM, pinned DRAM, LZ4-compressed ZRAM, and NVMe via Segmented LRU (SLRU), lookahead prefetching, and Vulkan 1.3 compute pipelines (including `dyadic_fwht` & `clifford3_gemv`). |
+| [`versorc-runtime`](crates/versorc-runtime) | Inference engine implementing the full-VRAM Vulkan 1.3 compute pipeline (`VramFullModelPipeline`), multi-tier heterogeneous forward pass (`VrcAsym64` and `Clifford3`), Top-$K$ softmax gating, and FP16 KV-cache. |
 | [`versorc-compiler`](crates/versorc-compiler) | Ahead-of-time (AOT) compiler converting `.gguf` weights into 64-byte cache-aligned and 4 KB page-aligned `.vrc` containers, paired with an ILP knapsack solver for memory budget allocation. |
 | [`versorc-libdis`](crates/versorc-libdis) | Standalone 64-bit peer-to-peer distributed wire engine (`VMOE` protocol) for sharding MoE expert evaluations across networked nodes over persistent low-latency socket pools. |
 | [`versorc-sys`](crates/versorc-sys) | Operating system and hardware telemetry interfaces: Linux DRM `sysfs` counters, NVML thermal governance, hardware memory topology profiler, and experimental geometric clustering utilities. |
@@ -179,9 +179,10 @@ When a model exceeds available VRAM (e.g., running a 26.5 GB or 45 GB MoE model 
 ```
 
 1. **Processor Division of Labor:**
-   - **GPU (Vulkan 1.3):** Executes embeddings, RMSNorm, RoPE attention, gating routers, and high-frequency "hot" experts pinned in Tier 0 VRAM.
-   - **CPU (Rayon / AVX2 SIMD):** Evaluates "warm" experts resident in Tier 1 host DRAM using fused in-register INT4 dot-product kernels:
+   - **GPU (Vulkan 1.3):** Executes embeddings, RMSNorm, RoPE attention, gating routers, `VramFusedMoePipeline` (`VrcAsym64` and `Clifford3` with `dyadic_fwht.comp` + `clifford3_gemv.comp`), and high-frequency "hot" experts pinned in Tier 0 VRAM.
+   - **CPU (Rayon / AVX2 SIMD):** Evaluates "warm" experts resident in Tier 1 host DRAM using in-register `VrcAsym64` INT4 (4.50 bpw, 36 B / 64 weights):
      $$\sum_{i} (d \cdot q_i + m) x_i = d \sum_{i} q_i x_i + m \sum_{i} x_i$$
+     or `Clifford3` 3-bit Lloyd-Max + `DyadicWalshVersor` FWHT (4.00 bpw, 64 B / 128 weights, `-11.11%` bandwidth vs. `VrcAsym64`).
    - **ZRAM & NVMe Tiers:** Less frequent experts are decompressed on the fly from Tier 2 (LZ4) or streamed from Tier 3 (NVMe).
 2. **Early-Draft $L+1$ Lookahead Prefetching:**
    While layer $l$ is computing its forward pass, the engine evaluates a draft routing projection for layer $l+1$ and issues non-blocking `posix_fadvise(..., POSIX_FADV_WILLNEED)` or `io_uring` requests, overlapping storage read latency behind active compute.
@@ -265,9 +266,13 @@ Implemented in [`crates/versorc-cli/src/dop_tui.rs`](crates/versorc-cli/src/dop_
 
 ### Build from Source
 ```bash
+# Default build (dense runtime, C-ABI, PyO3, HTTP server)
 cargo build --release
+
+# Full Mixture-of-Experts (MoE) & distributed build
+cargo build --release --features moe
 ```
-The unified binary is output to `./target/release/versorc-moe`.
+The unified CLI binary is `./target/release/versorc-moe` and the distributed worker daemon is `./target/release/versorc-moe-worker`.
 
 ### Discover Local Models & Hardware Topology
 ```bash
@@ -281,22 +286,22 @@ The unified binary is output to `./target/release/versorc-moe`.
 ### Run Interactive Chat or Terminal UI (`.gguf` or `.vrc`)
 ```bash
 # In-terminal chat REPL
-./target/release/versorc-moe chat -m ./models/olmoe-1b-7b-instruct.gguf
+./target/release/versorc-moe chat -m ./models/olmoe-1b-7b-0924-instruct-q4_k_m.gguf
 
 # Full-screen Data-Oriented Terminal UI with live hardware telemetry
-./target/release/versorc-moe tui -m ./models/olmoe-1b-7b-instruct.vrc
+./target/release/versorc-moe tui -m ./models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc
 ```
 
 ### Launch the OpenAI / Ollama HTTP Server
 ```bash
-./target/release/versorc-moe serve -m ./models/olmoe-1b-7b-instruct.vrc --port 11434
+./target/release/versorc-moe serve -m ./models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc --port 11434
 ```
 Query the endpoint with any standard client:
 ```bash
 curl http://127.0.0.1:11434/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "olmoe-1b-7b",
+    "model": "qwen2.5-coder",
     "messages": [{"role": "user", "content": "Explain sparse Mixture-of-Experts routing."}],
     "stream": true
   }'
@@ -304,8 +309,11 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 ### Compile `.gguf` to `.vrc` & Inspect Container Layout
 ```bash
-# Compile a GGUF model into a 64B/4KB-aligned .vrc v6 container with an 8 GB VRAM tier budget
-./target/release/versorc-moe compile -i ./models/model.gguf -o ./models/model.vrc --vram-budget 8GB
+# Compile a GGUF model into a standalone 64B/4KB-aligned .vrc v6 container (VrcAsym64)
+./target/release/versorc-moe compile -i ./models/model.gguf -o ./models/model.vrc --autonomous --vram-budget 8GB
+
+# Or compile with Clifford3 geometric quantization (4.00 bpw, 3-bit Lloyd-Max + DyadicWalshVersor FWHT)
+./target/release/versorc-moe compile -i ./models/model.gguf -o ./models/model-clifford3.vrc --autonomous --clifford3
 
 # Inspect header tables, layer offsets, and byte alignment
 ./target/release/versorc-moe inspect -m ./models/model.vrc
@@ -314,21 +322,24 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 ### Launch a Distributed P2P Worker Node
 ```bash
 ./target/release/versorc-moe worker -m ./models/qwen3-coder-next.gguf --bind 0.0.0.0:8089
+# Or standalone worker binary:
+./target/release/versorc-moe-worker --model ./models/qwen3-coder-next.gguf --bind 0.0.0.0:8089
 ```
 
 ---
 
-## 7. Verification & Benchmarking Suite (`versorc-audit`)
+## 7. Verification & Benchmarking Suite (`versorc-audit` & Workspace Tests)
 
-The [`versorc-audit`](crates/versorc-audit) crate provides automated integration tests and hardware verification benchmarks that validate system invariants directly on silicon:
+Deterministic synthetic tests run out-of-the-box with `cargo test --workspace --features moe`. Hardware GPU/weights tests are explicitly tagged with `#[ignore]` and can be invoked when local models or Vulkan GPUs are present:
 
 | Audit Suite | Target Command | Verified Invariants |
 | :--- | :--- | :--- |
-| **Competitive Viability (Audit 20)** | `cargo test -p versorc-audit --test audit_competitive_viability -- --nocapture` | 9-stage gate: clean dynamic linking (`ldd`), Vulkan 1.3 multi-device enumeration, `.vrc` vs `.gguf` open latency, MoE roofline bandwidth, KV prefix reuse speedup, ITL frame pacing jitter, zero major disk page faults (`ru_majflt = 0`), energy per token, and numerical cosine similarity ($\ge 0.999$). |
-| **MoE Fusion & Numerical Parity** | `cargo test -p versorc-audit --test audit_vrc_moe_fusion` | Verifies 64-byte container alignment, `VrcAsym64` AVX2 vs. IEEE 754 FP32 cosine parity, lookahead prefetch accuracy, and zero heap allocation delta in the forward loop. |
+| **Workspace Deterministic Suite** | `cargo test --locked --workspace --release` / `--features moe` | Unit & integration coverage for VRC containers, grammar engine (`tool_choice: "auto"`), LRU tiering (`PhysicalTierStore`), TCP P2P framing (`versorc-libdis`), C-ABI header syntax (`versorc_client.h`), and synthetic `Clifford3` vs. `Asym64` parity. |
+| **Clifford3 E2E & GPU Parity** | `cargo test -p versorc-audit --test audit_vrc_clifford3_e2e` / `cargo test -p versorc-tiering --test tri_attractor_pipeline_and_vault_suite -- --ignored test_vulkan_clifford3` | Verifies CPU AVX2 and Vulkan 1.3 SPIR-V (`dyadic_fwht.spv`, `clifford3_gemv.spv`, `VramFusedMoePipeline`) numerical parity and modulo-64 padding. |
+| **Competitive Viability (Audit 20)** | `cargo test -p versorc-audit --test audit_competitive_viability -- --ignored --nocapture` | 9-stage hardware gate (requires local OLMoE `.vrc` & Vulkan GPU): `.vrc` vs `.gguf` open latency, MoE roofline, KV prefix reuse, ITL jitter, zero major page faults, and cosine similarity. |
+| **MoE Fusion & Numerical Parity** | `cargo test -p versorc-audit --test audit_vrc_moe_fusion -- --ignored` | Verifies 64-byte container alignment, `VrcAsym64` vs. FP32 cosine parity, and zero heap allocation delta in the forward loop. |
 | **Cache-Line Alignment & Straddling** | `cargo test -p versorc-audit --test audit_alignment` | Empirically measures L1/L2 cache-line straddling penalties on unaligned vs. 64-byte aligned tensor blocks. |
-| **Multi-Strata Out-of-Core Tiering** | `cargo test -p versorc-audit --test audit_qwen3next_46gb` | Tests 46 GB MoE multi-tier spilling, SLRU eviction, and canonical accumulation determinism without swap thrashing. |
-| **Server & Tool-Calling Telemetry** | `cargo test -p versorc-audit --test audit_18_19_server_and_sampler` | Validates HTTP SSE streaming, Hermes JSON tool-call extraction, and 4-gram DRY repetition breakers. |
+| **HTTP Serve & Tool Grammar** | `cargo test -p versorc-cli --tests` | Validates OpenAI/Ollama HTTP handlers (`audit_serve_api`, `server_interop_tests`) and `llguidance` `tool_choice: "auto"` constraints (`tool_choice_auto_grammar`). |
 
 ---
 

@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 message: "If you use this software in your research or system, please cite it as below."
 title: "VersorC MoE: Modular Local and Distributed Mixture-of-Experts Inference Engine"
-abstract: "A modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. Comprises a cross-platform Vulkan 1.3 and SIMD compute runtime, a four-tier physical memory manager (PhysicalTierStore) for out-of-core execution, an ahead-of-time model compiler (.gguf to .vrc), a 64-bit peer-to-peer distributed wire protocol (versorc-libdis), C/Python bindings, and an OpenAI/Ollama-compatible HTTP server."
+abstract: "A modular Rust workspace for local and distributed Mixture-of-Experts (MoE) and dense Transformer inference. Comprises a Vulkan 1.3 SPIR-V and AVX2 compute runtime supporting VrcAsym64 INT4 and Clifford3 (3-bit Lloyd-Max + DyadicWalshVersor FWHT via versorc-math v0.1.2) quantization, the PhysicalTierStore four-tier out-of-core memory manager, an ahead-of-time .gguf-to-.vrc compiler, a 64-bit P2P distributed wire protocol (versorc-libdis), C/Python bindings, and an OpenAI/Ollama-compatible HTTP server."
 version: 0.0.1
-date-released: 2026-11-04
+date-released: 2026-11-14
 license: "Apache-2.0"
 repository-code: "https://github.com/versorc/versorc-moe"
 url: "https://github.com/versorc/versorc-moe"
@@ -14,10 +14,11 @@ keywords:
   - "mixture-of-experts"
   - "llm-inference"
   - "quantization"
+  - "clifford-algebra"
+  - "walsh-hadamard-transform"
   - "rust"
   - "distributed-systems"
   - "simd"
   - "vulkan"
-  - "thermo-kinetic-tiering"
-  - "hyperbolic-geometry"
+  - "physical-tier-store"
 type: software

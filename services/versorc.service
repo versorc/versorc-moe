@@ -8,12 +8,11 @@ Type=simple
 DynamicUser=yes
 SupplementaryGroups=video render
 
-# Default Configuration
-Environment="VERSORC_MODE=dynamic"
-Environment="VERSORC_BIND_ADDR=127.0.0.1:11435"
-Environment="VERSORC_UPSTREAM_URL=http://127.0.0.1:11434"
+# Default Configuration (actual flags supported by `versorc-moe serve`)
+Environment="VERSORC_MODELS_PATH=/var/lib/versorc/models"
+StateDirectory=versorc
 
-ExecStart=/usr/bin/versorc-moe serve
+ExecStart=/usr/bin/versorc-moe serve --port 11434
 Restart=on-failure
 RestartSec=3
 

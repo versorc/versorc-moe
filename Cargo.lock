@@ -1444,6 +1444,7 @@ dependencies = [
  "rayon",
  "tempfile",
  "versorc-core",
+ "versorc-math",
 ]
 
 [[package]]

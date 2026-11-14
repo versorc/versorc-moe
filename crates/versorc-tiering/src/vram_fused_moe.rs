@@ -7,7 +7,11 @@
 // Eliminates all intermediate host-GPU roundtrips and driver submission stalls.
 // ============================================================================
 
-use crate::tri_attractor::{TriAttractorPushConstants, TRI_ATTRACTOR_GEMV_SPV};
+use crate::tri_attractor::{
+    create_compute_pipeline_with_spv, create_storage_descriptor_layout,
+    record_dyadic_fwht_dispatches, DyadicFwhtPushConstants, TriAttractorPushConstants,
+    CLIFFORD3_GEMV_SPV, DYADIC_FWHT_SPV, TRI_ATTRACTOR_GEMV_SPV,
+};
 use crate::vram_ash::GpuDeviceContext;
 use crate::vulkan_dense::{SiluMulPushConstants, SILU_MUL_SPV};
 use ash::vk;
@@ -22,10 +26,15 @@ pub struct VramFusedMoePipeline {
     pub gemv_desc_layout: vk::DescriptorSetLayout,
     pub gemv_pipe_layout: vk::PipelineLayout,
     pub gemv_pipeline: vk::Pipeline,
+    pub clifford3_pipeline: vk::Pipeline,
 
     pub silu_desc_layout: vk::DescriptorSetLayout,
     pub silu_pipe_layout: vk::PipelineLayout,
     pub silu_pipeline: vk::Pipeline,
+
+    pub fwht_desc_layout: vk::DescriptorSetLayout,
+    pub fwht_pipe_layout: vk::PipelineLayout,
+    pub fwht_pipeline: vk::Pipeline,
 
     // Descriptor pool & static sets
     pub descriptor_pool: vk::DescriptorPool,
@@ -33,6 +42,11 @@ pub struct VramFusedMoePipeline {
     pub set_up: vk::DescriptorSet,
     pub set_silu: vk::DescriptorSet,
     pub set_down: vk::DescriptorSet,
+    pub set_fwht_in: vk::DescriptorSet,
+    pub set_fwht_act: vk::DescriptorSet,
+    pub set_gate_c3: vk::DescriptorSet,
+    pub set_up_c3: vk::DescriptorSet,
+    pub set_down_c3: vk::DescriptorSet,
 
     // Execution primitives
     pub command_pool: vk::CommandPool,
@@ -44,6 +58,9 @@ pub struct VramFusedMoePipeline {
     pub h_in_mem: vk::DeviceMemory,
     pub h_in_ptr: *mut u8,
 
+    pub h_rot_buf: vk::Buffer,
+    pub h_rot_mem: vk::DeviceMemory,
+
     pub gate_buf: vk::Buffer,
     pub gate_mem: vk::DeviceMemory,
 
@@ -52,6 +69,9 @@ pub struct VramFusedMoePipeline {
 
     pub act_buf: vk::Buffer,
     pub act_mem: vk::DeviceMemory,
+
+    pub act_rot_buf: vk::Buffer,
+    pub act_rot_mem: vk::DeviceMemory,
 
     pub y_out_buf: vk::Buffer,
     pub y_out_mem: vk::DeviceMemory,
@@ -66,40 +86,14 @@ impl VramFusedMoePipeline {
         device: Arc<GpuDeviceContext>,
         vram_arena_buf: vk::Buffer,
     ) -> Result<Self, String> {
-        let entry_name = c"main";
-
         let wave_size: u32 = if device.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             32
         } else {
             64
         };
 
-        // 1. GEMV Descriptor Set Layout & Pipeline Layout
-        let gemv_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
-        let gemv_layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&gemv_bindings);
-        let gemv_desc_layout = unsafe {
-            device
-                .device
-                .create_descriptor_set_layout(&gemv_layout_info, None)
-                .map_err(|e| format!("FusedMoe gemv_desc_layout: {}", e))?
-        };
+        // 1. GEMV Descriptor Set Layout & Pipeline Layout (shared by Asym64/F32 and Clifford3)
+        let gemv_desc_layout = create_storage_descriptor_layout(&device, 3)?;
 
         let gemv_pc_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -115,71 +109,21 @@ impl VramFusedMoePipeline {
                 .map_err(|e| format!("FusedMoe gemv_pipe_layout: {}", e))?
         };
 
-        let gemv_spv_words = ash::util::read_spv(&mut std::io::Cursor::new(TRI_ATTRACTOR_GEMV_SPV))
-            .map_err(|e| format!("FusedMoe read GEMV SPV: {}", e))?;
-        let gemv_sm_info = vk::ShaderModuleCreateInfo::default().code(&gemv_spv_words);
-        let gemv_sm = unsafe {
-            device
-                .device
-                .create_shader_module(&gemv_sm_info, None)
-                .map_err(|e| format!("FusedMoe create GEMV module: {}", e))?
-        };
-
-        let spec_entry = vk::SpecializationMapEntry {
-            constant_id: 0,
-            offset: 0,
-            size: std::mem::size_of::<u32>(),
-        };
-        let spec_data = wave_size.to_ne_bytes();
-        let spec_info = vk::SpecializationInfo::default()
-            .map_entries(std::slice::from_ref(&spec_entry))
-            .data(&spec_data);
-
-        let gemv_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(gemv_sm)
-            .name(entry_name)
-            .specialization_info(&spec_info);
-
-        let gemv_compute_info = vk::ComputePipelineCreateInfo::default()
-            .stage(gemv_stage)
-            .layout(gemv_pipe_layout);
-
-        let gemv_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[gemv_compute_info], None)
-                .map_err(|(_, e)| format!("FusedMoe create GEMV pipeline: {}", e))?;
-            device.device.destroy_shader_module(gemv_sm, None);
-            pipes[0]
-        };
+        let gemv_pipeline = create_compute_pipeline_with_spv(
+            &device,
+            TRI_ATTRACTOR_GEMV_SPV,
+            gemv_pipe_layout,
+            Some(wave_size),
+        )?;
+        let clifford3_pipeline = create_compute_pipeline_with_spv(
+            &device,
+            CLIFFORD3_GEMV_SPV,
+            gemv_pipe_layout,
+            Some(wave_size),
+        )?;
 
         // 2. SiLU-Mul Pipeline Layout & Pipeline
-        let silu_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
-        let silu_layout_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&silu_bindings);
-        let silu_desc_layout = unsafe {
-            device
-                .device
-                .create_descriptor_set_layout(&silu_layout_info, None)
-                .map_err(|e| format!("FusedMoe silu_desc_layout: {}", e))?
-        };
+        let silu_desc_layout = create_storage_descriptor_layout(&device, 3)?;
 
         let silu_pc_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -195,56 +139,53 @@ impl VramFusedMoePipeline {
                 .map_err(|e| format!("FusedMoe silu_pipe_layout: {}", e))?
         };
 
-        let silu_spv_words = ash::util::read_spv(&mut std::io::Cursor::new(SILU_MUL_SPV))
-            .map_err(|e| format!("FusedMoe read SiLU SPV: {}", e))?;
-        let silu_sm_info = vk::ShaderModuleCreateInfo::default().code(&silu_spv_words);
-        let silu_sm = unsafe {
+        let silu_pipeline =
+            create_compute_pipeline_with_spv(&device, SILU_MUL_SPV, silu_pipe_layout, None)?;
+
+        // 2b. Dyadic FWHT Pipeline Layout & Pipeline (for Clifford3 activations)
+        let fwht_desc_layout = create_storage_descriptor_layout(&device, 2)?;
+        let fwht_pc_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(std::mem::size_of::<DyadicFwhtPushConstants>() as u32);
+        let fwht_pipe_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&fwht_desc_layout))
+            .push_constant_ranges(std::slice::from_ref(&fwht_pc_range));
+        let fwht_pipe_layout = unsafe {
             device
                 .device
-                .create_shader_module(&silu_sm_info, None)
-                .map_err(|e| format!("FusedMoe create SiLU module: {}", e))?
+                .create_pipeline_layout(&fwht_pipe_info, None)
+                .map_err(|e| format!("FusedMoe fwht_pipe_layout: {}", e))?
         };
-
-        let silu_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(silu_sm)
-            .name(entry_name);
-
-        let silu_compute_info = vk::ComputePipelineCreateInfo::default()
-            .stage(silu_stage)
-            .layout(silu_pipe_layout);
-
-        let silu_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[silu_compute_info], None)
-                .map_err(|(_, e)| format!("FusedMoe create SiLU pipeline: {}", e))?;
-            device.device.destroy_shader_module(silu_sm, None);
-            pipes[0]
-        };
+        let fwht_pipeline =
+            create_compute_pipeline_with_spv(&device, DYADIC_FWHT_SPV, fwht_pipe_layout, None)?;
 
         // 3. Persistent Scratch Buffers
         let (h_in_buf, h_in_mem, h_in_ptr_opt) =
             device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, true)?;
         let h_in_ptr = h_in_ptr_opt.ok_or_else(|| "Failed to map h_in_buf".to_string())?;
 
+        let (h_rot_buf, h_rot_mem, _) =
+            device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, false)?;
         let (gate_buf, gate_mem, _) =
             device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, false)?;
         let (up_buf, up_mem, _) =
             device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, false)?;
         let (act_buf, act_mem, _) =
             device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, false)?;
+        let (act_rot_buf, act_rot_mem, _) =
+            device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, false)?;
 
         let (y_out_buf, y_out_mem, y_out_ptr_opt) =
             device.allocate_device_local_buffer(FUSED_SCRATCH_BYTES as u64, true)?;
         let y_out_ptr = y_out_ptr_opt.ok_or_else(|| "Failed to map y_out_buf".to_string())?;
 
-        // 4. Descriptor Pool & Allocation (3 GEMV sets + 1 SiLU set = 4 sets)
+        // 4. Descriptor Pool & Allocation (6 GEMV sets + 1 SiLU set + 2 FWHT sets = 9 sets, 25 descriptors)
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(12)];
+            .descriptor_count(25)];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(4)
+            .max_sets(9)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe {
             device
@@ -253,7 +194,14 @@ impl VramFusedMoePipeline {
                 .map_err(|e| format!("FusedMoe create descriptor pool: {}", e))?
         };
 
-        let gemv_layouts = [gemv_desc_layout, gemv_desc_layout, gemv_desc_layout];
+        let gemv_layouts = [
+            gemv_desc_layout,
+            gemv_desc_layout,
+            gemv_desc_layout,
+            gemv_desc_layout,
+            gemv_desc_layout,
+            gemv_desc_layout,
+        ];
         let gemv_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&gemv_layouts);
@@ -266,6 +214,9 @@ impl VramFusedMoePipeline {
         let set_gate = gemv_sets[0];
         let set_up = gemv_sets[1];
         let set_down = gemv_sets[2];
+        let set_gate_c3 = gemv_sets[3];
+        let set_up_c3 = gemv_sets[4];
+        let set_down_c3 = gemv_sets[5];
 
         let silu_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
@@ -277,6 +228,19 @@ impl VramFusedMoePipeline {
                 .map_err(|e| format!("FusedMoe allocate silu set: {}", e))?[0]
         };
 
+        let fwht_layouts = [fwht_desc_layout, fwht_desc_layout];
+        let fwht_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&fwht_layouts);
+        let fwht_sets = unsafe {
+            device
+                .device
+                .allocate_descriptor_sets(&fwht_alloc)
+                .map_err(|e| format!("FusedMoe allocate fwht sets: {}", e))?
+        };
+        let set_fwht_in = fwht_sets[0];
+        let set_fwht_act = fwht_sets[1];
+
         // Bind Static Descriptor Sets
         let b_vram = vk::DescriptorBufferInfo::default()
             .buffer(vram_arena_buf)
@@ -284,6 +248,10 @@ impl VramFusedMoePipeline {
             .range(vk::WHOLE_SIZE);
         let b_hin = vk::DescriptorBufferInfo::default()
             .buffer(h_in_buf)
+            .offset(0)
+            .range(FUSED_SCRATCH_BYTES as u64);
+        let b_hrot = vk::DescriptorBufferInfo::default()
+            .buffer(h_rot_buf)
             .offset(0)
             .range(FUSED_SCRATCH_BYTES as u64);
         let b_gate = vk::DescriptorBufferInfo::default()
@@ -298,77 +266,55 @@ impl VramFusedMoePipeline {
             .buffer(act_buf)
             .offset(0)
             .range(FUSED_SCRATCH_BYTES as u64);
+        let b_act_rot = vk::DescriptorBufferInfo::default()
+            .buffer(act_rot_buf)
+            .offset(0)
+            .range(FUSED_SCRATCH_BYTES as u64);
         let b_yout = vk::DescriptorBufferInfo::default()
             .buffer(y_out_buf)
             .offset(0)
             .range(FUSED_SCRATCH_BYTES as u64);
 
-        let writes = [
-            // set_gate: (vram, h_in, gate)
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_gate)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_vram)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_gate)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_hin)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_gate)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_gate)),
-            // set_up: (vram, h_in, up)
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_up)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_vram)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_up)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_hin)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_up)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_up)),
-            // set_silu: (gate, up, act)
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_silu)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_gate)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_silu)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_up)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_silu)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_act)),
-            // set_down: (vram, act, y_out)
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_down)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_vram)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_down)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_act)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(set_down)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&b_yout)),
+        let desc_triplets: [(vk::DescriptorSet, [&vk::DescriptorBufferInfo; 3]); 7] = [
+            (set_gate, [&b_vram, &b_hin, &b_gate]),
+            (set_up, [&b_vram, &b_hin, &b_up]),
+            (set_silu, [&b_gate, &b_up, &b_act]),
+            (set_down, [&b_vram, &b_act, &b_yout]),
+            (set_gate_c3, [&b_vram, &b_hrot, &b_gate]),
+            (set_up_c3, [&b_vram, &b_hrot, &b_up]),
+            (set_down_c3, [&b_vram, &b_act_rot, &b_yout]),
         ];
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(25);
+        for (set, bufs) in desc_triplets {
+            for (binding, info) in bufs.into_iter().enumerate() {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(binding as u32)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(info)),
+                );
+            }
+        }
+        for (set, b0, b1) in [
+            (set_fwht_in, &b_hin, &b_hrot),
+            (set_fwht_act, &b_act, &b_act_rot),
+        ] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(b0)),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(b1)),
+            );
+        }
 
         unsafe {
             device.device.update_descriptor_sets(&writes, &[]);
@@ -409,33 +355,46 @@ impl VramFusedMoePipeline {
             gemv_desc_layout,
             gemv_pipe_layout,
             gemv_pipeline,
+            clifford3_pipeline,
             silu_desc_layout,
             silu_pipe_layout,
             silu_pipeline,
+            fwht_desc_layout,
+            fwht_pipe_layout,
+            fwht_pipeline,
             descriptor_pool,
             set_gate,
             set_up,
             set_silu,
             set_down,
+            set_fwht_in,
+            set_fwht_act,
+            set_gate_c3,
+            set_up_c3,
+            set_down_c3,
             command_pool,
             command_buffer,
             fence,
             h_in_buf,
             h_in_mem,
             h_in_ptr,
+            h_rot_buf,
+            h_rot_mem,
             gate_buf,
             gate_mem,
             up_buf,
             up_mem,
             act_buf,
             act_mem,
+            act_rot_buf,
+            act_rot_mem,
             y_out_buf,
             y_out_mem,
             y_out_ptr,
         })
     }
 
-    /// Executes all resident experts in a layer in a single command buffer with a single fence wait.
+    /// Executes all resident experts in a layer in a single command buffer (`quant_type == 5` Asym64).
     #[allow(clippy::too_many_arguments)]
     pub fn execute_layer_fused(
         &self,
@@ -448,15 +407,74 @@ impl VramFusedMoePipeline {
         n_ff: usize,
         y_accum: &mut [f32],
     ) -> Result<(), String> {
+        self.execute_layer_fused_quant(
+            h_in, experts, g_len, u_len, d_len, d_model, n_ff, 5, 0, y_accum,
+        )
+    }
+
+    /// Executes all resident experts in a layer (`quant_type`: `5` = Asym64, `6` = Clifford3 with FWHT).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_layer_fused_quant(
+        &self,
+        h_in: &[f32],
+        experts: &[(u64, f32)], // (slot_offset, routing_weight)
+        g_len: u64,
+        u_len: u64,
+        d_len: u64,
+        d_model: usize,
+        n_ff: usize,
+        quant_type: u32,
+        versor_seed: u64,
+        y_accum: &mut [f32],
+    ) -> Result<(), String> {
         let _ = d_len;
         if experts.is_empty() {
             return Ok(());
+        }
+        if quant_type != 5 && quant_type != 6 {
+            return Err(format!(
+                "Unsupported quant_type {} in VramFusedMoePipeline (supports 5=Asym64, 6=Clifford3)",
+                quant_type
+            ));
+        }
+
+        let d_padded = if quant_type == 6 {
+            d_model.div_ceil(128) * 128
+        } else {
+            d_model
+        };
+        let ff_padded = if quant_type == 6 {
+            n_ff.div_ceil(128) * 128
+        } else {
+            n_ff
+        };
+        if d_padded * 4 > FUSED_SCRATCH_BYTES || ff_padded * 4 > FUSED_SCRATCH_BYTES {
+            return Err(format!(
+                "SEC-02 scratch capacity exceeded in FusedMoe: d_padded={}, ff_padded={}",
+                d_padded, ff_padded
+            ));
         }
 
         let h_bytes = d_model * std::mem::size_of::<f32>();
         unsafe {
             std::ptr::copy_nonoverlapping(h_in.as_ptr() as *const u8, self.h_in_ptr, h_bytes);
         }
+
+        let (active_pipe, active_set_gate, active_set_up, active_set_down) = if quant_type == 6 {
+            (
+                self.clifford3_pipeline,
+                self.set_gate_c3,
+                self.set_up_c3,
+                self.set_down_c3,
+            )
+        } else {
+            (
+                self.gemv_pipeline,
+                self.set_gate,
+                self.set_up,
+                self.set_down,
+            )
+        };
 
         unsafe {
             self.device
@@ -493,6 +511,32 @@ impl VramFusedMoePipeline {
                 &[],
             );
 
+            let compute_rw_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ);
+
+            if quant_type == 6 {
+                record_dyadic_fwht_dispatches(
+                    &self.device,
+                    self.command_buffer,
+                    self.fwht_pipe_layout,
+                    self.fwht_pipeline,
+                    self.set_fwht_in,
+                    d_model,
+                    d_padded,
+                    versor_seed,
+                );
+                self.device.device.cmd_pipeline_barrier(
+                    self.command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[compute_rw_barrier],
+                    &[],
+                    &[],
+                );
+            }
+
             // Record all active experts into the single command buffer
             for &(slot_off, w) in experts {
                 let g_off = slot_off;
@@ -503,20 +547,20 @@ impl VramFusedMoePipeline {
                 self.device.device.cmd_bind_pipeline(
                     self.command_buffer,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.gemv_pipeline,
+                    active_pipe,
                 );
                 self.device.device.cmd_bind_descriptor_sets(
                     self.command_buffer,
                     vk::PipelineBindPoint::COMPUTE,
                     self.gemv_pipe_layout,
                     0,
-                    &[self.set_gate],
+                    &[active_set_gate],
                     &[],
                 );
                 let pc_gate = TriAttractorPushConstants {
-                    d_model: d_model as u32,
+                    d_model: d_padded as u32,
                     n_rows: n_ff as u32,
-                    quant_type: 5,
+                    quant_type,
                     routing_weight: 1.0,
                     out_offset: 0,
                     weights_offset_u32: (g_off / 4) as u32,
@@ -534,15 +578,12 @@ impl VramFusedMoePipeline {
                     .device
                     .cmd_dispatch(self.command_buffer, n_ff as u32, 1, 1);
 
-                let b_gate = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
                 self.device.device.cmd_pipeline_barrier(
                     self.command_buffer,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
-                    &[b_gate],
+                    &[compute_rw_barrier],
                     &[],
                     &[],
                 );
@@ -553,13 +594,13 @@ impl VramFusedMoePipeline {
                     vk::PipelineBindPoint::COMPUTE,
                     self.gemv_pipe_layout,
                     0,
-                    &[self.set_up],
+                    &[active_set_up],
                     &[],
                 );
                 let pc_up = TriAttractorPushConstants {
-                    d_model: d_model as u32,
+                    d_model: d_padded as u32,
                     n_rows: n_ff as u32,
-                    quant_type: 5,
+                    quant_type,
                     routing_weight: 1.0,
                     out_offset: 0,
                     weights_offset_u32: (u_off / 4) as u32,
@@ -577,15 +618,12 @@ impl VramFusedMoePipeline {
                     .device
                     .cmd_dispatch(self.command_buffer, n_ff as u32, 1, 1);
 
-                let b_up = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
                 self.device.device.cmd_pipeline_barrier(
                     self.command_buffer,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
-                    &[b_up],
+                    &[compute_rw_barrier],
                     &[],
                     &[],
                 );
@@ -622,37 +660,57 @@ impl VramFusedMoePipeline {
                     .device
                     .cmd_dispatch(self.command_buffer, wg_silu, 1, 1);
 
-                let b_act = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
                 self.device.device.cmd_pipeline_barrier(
                     self.command_buffer,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
-                    &[b_act],
+                    &[compute_rw_barrier],
                     &[],
                     &[],
                 );
+
+                // 3b. Clifford3 Dyadic FWHT on SwiGLU activation vector
+                if quant_type == 6 {
+                    record_dyadic_fwht_dispatches(
+                        &self.device,
+                        self.command_buffer,
+                        self.fwht_pipe_layout,
+                        self.fwht_pipeline,
+                        self.set_fwht_act,
+                        n_ff,
+                        ff_padded,
+                        versor_seed,
+                    );
+                    self.device.device.cmd_pipeline_barrier(
+                        self.command_buffer,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[compute_rw_barrier],
+                        &[],
+                        &[],
+                    );
+                }
 
                 // 4. Down GEMV (accumulates directly into y_out_buf with routing weight w)
                 self.device.device.cmd_bind_pipeline(
                     self.command_buffer,
                     vk::PipelineBindPoint::COMPUTE,
-                    self.gemv_pipeline,
+                    active_pipe,
                 );
                 self.device.device.cmd_bind_descriptor_sets(
                     self.command_buffer,
                     vk::PipelineBindPoint::COMPUTE,
                     self.gemv_pipe_layout,
                     0,
-                    &[self.set_down],
+                    &[active_set_down],
                     &[],
                 );
                 let pc_down = TriAttractorPushConstants {
-                    d_model: n_ff as u32,
+                    d_model: ff_padded as u32,
                     n_rows: d_model as u32,
-                    quant_type: 5,
+                    quant_type,
                     routing_weight: w,
                     out_offset: 0,
                     weights_offset_u32: (d_off / 4) as u32,
@@ -750,6 +808,9 @@ impl Drop for VramFusedMoePipeline {
             self.device.device.destroy_buffer(self.h_in_buf, None);
             self.device.device.free_memory(self.h_in_mem, None);
 
+            self.device.device.destroy_buffer(self.h_rot_buf, None);
+            self.device.device.free_memory(self.h_rot_mem, None);
+
             self.device.device.destroy_buffer(self.gate_buf, None);
             self.device.device.free_memory(self.gate_mem, None);
 
@@ -759,6 +820,9 @@ impl Drop for VramFusedMoePipeline {
             self.device.device.destroy_buffer(self.act_buf, None);
             self.device.device.free_memory(self.act_mem, None);
 
+            self.device.device.destroy_buffer(self.act_rot_buf, None);
+            self.device.device.free_memory(self.act_rot_mem, None);
+
             self.device.device.unmap_memory(self.y_out_mem);
             self.device.device.destroy_buffer(self.y_out_buf, None);
             self.device.device.free_memory(self.y_out_mem, None);
@@ -766,6 +830,9 @@ impl Drop for VramFusedMoePipeline {
             self.device
                 .device
                 .destroy_pipeline(self.gemv_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline(self.clifford3_pipeline, None);
             self.device
                 .device
                 .destroy_pipeline_layout(self.gemv_pipe_layout, None);
@@ -782,6 +849,16 @@ impl Drop for VramFusedMoePipeline {
             self.device
                 .device
                 .destroy_descriptor_set_layout(self.silu_desc_layout, None);
+
+            self.device
+                .device
+                .destroy_pipeline(self.fwht_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.fwht_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.fwht_desc_layout, None);
         }
     }
 }

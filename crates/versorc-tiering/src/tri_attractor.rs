@@ -16,11 +16,13 @@ use std::sync::Arc;
 pub static TRI_ATTRACTOR_GEMV_SPV: &[u8] = include_bytes!("../shaders/tri_attractor_gemv.spv");
 pub static TRI_ATTRACTOR_GEMV_OPT_SPV: &[u8] =
     include_bytes!("../shaders/tri_attractor_gemv_opt.spv");
+pub static CLIFFORD3_GEMV_SPV: &[u8] = include_bytes!("../shaders/clifford3_gemv.spv");
+pub static DYADIC_FWHT_SPV: &[u8] = include_bytes!("../shaders/dyadic_fwht.spv");
 
 pub const GPU_SCRATCH_WEIGHTS_CAP: usize = 16 * 1024 * 1024; // 16 MiB (2048 x 2048 F32)
 pub const GPU_SCRATCH_VEC_CAP: usize = 65_536; // 64 KiB (16,384 F32)
 
-/// Push constants matching `tri_attractor_gemv.comp`.
+/// Push constants matching `tri_attractor_gemv.comp` and `clifford3_gemv.comp`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TriAttractorPushConstants {
@@ -34,14 +36,208 @@ pub struct TriAttractorPushConstants {
     pub _pad2: u32,
 }
 
+/// Push constants matching `dyadic_fwht.comp`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DyadicFwhtPushConstants {
+    pub orig_dim: u32,
+    pub padded_dim: u32,
+    pub block_size: u32,
+    pub seed_lo: u32,
+    pub seed_hi: u32,
+    pub mode: u32,
+    pub stage_h: u32,
+    pub norm_factor: f32,
+}
+
+/// Block size rule matching `versorc_math::versor::DyadicWalshVersor::new`.
+pub const fn clifford3_dyadic_block_size(padded_dim: usize) -> usize {
+    if padded_dim.is_power_of_two() {
+        padded_dim
+    } else if padded_dim.is_multiple_of(256) {
+        256
+    } else if padded_dim.is_multiple_of(128) {
+        128
+    } else {
+        64
+    }
+}
+
+pub(crate) fn create_storage_descriptor_layout(
+    device: &GpuDeviceContext,
+    binding_count: u32,
+) -> Result<vk::DescriptorSetLayout, String> {
+    let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..binding_count)
+        .map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    unsafe {
+        device
+            .device
+            .create_descriptor_set_layout(&layout_info, None)
+            .map_err(|e| format!("Failed to create descriptor set layout: {}", e))
+    }
+}
+
+pub(crate) fn create_compute_pipeline_with_spv(
+    device: &GpuDeviceContext,
+    spv_bytes: &[u8],
+    pipeline_layout: vk::PipelineLayout,
+    wave_size_opt: Option<u32>,
+) -> Result<vk::Pipeline, String> {
+    let spv_words = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))
+        .map_err(|e| format!("Failed to read embedded SPIR-V bytecode: {}", e))?;
+    let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
+    let shader_module = unsafe {
+        device
+            .device
+            .create_shader_module(&sm_info, None)
+            .map_err(|e| format!("Failed to create shader module: {}", e))?
+    };
+
+    let spec_entry = vk::SpecializationMapEntry {
+        constant_id: 0,
+        offset: 0,
+        size: std::mem::size_of::<u32>(),
+    };
+    let spec_data = wave_size_opt.unwrap_or(0).to_ne_bytes();
+    let spec_info = vk::SpecializationInfo::default()
+        .map_entries(std::slice::from_ref(&spec_entry))
+        .data(&spec_data);
+
+    let entry_name = c"main";
+    let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(shader_module)
+        .name(entry_name);
+    if wave_size_opt.is_some() {
+        stage_info = stage_info.specialization_info(&spec_info);
+    }
+
+    let compute_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage_info)
+        .layout(pipeline_layout);
+
+    let res = unsafe {
+        let pipes = device
+            .device
+            .create_compute_pipelines(vk::PipelineCache::null(), &[compute_info], None)
+            .map_err(|(_, e)| format!("create_compute_pipelines failed: {}", e));
+        device.device.destroy_shader_module(shader_module, None);
+        pipes
+    }?;
+    Ok(res[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn record_dyadic_fwht_dispatches(
+    device: &GpuDeviceContext,
+    command_buffer: vk::CommandBuffer,
+    fwht_pipe_layout: vk::PipelineLayout,
+    fwht_pipeline: vk::Pipeline,
+    fwht_desc_set: vk::DescriptorSet,
+    orig_dim: usize,
+    padded_dim: usize,
+    seed: u64,
+) {
+    let block_size = clifford3_dyadic_block_size(padded_dim);
+    let norm_factor = 1.0f32 / (block_size as f32).sqrt();
+    let seed_lo = seed as u32;
+    let seed_hi = (seed >> 32) as u32;
+    let local_block = block_size.min(2048);
+
+    device.device.cmd_bind_pipeline(
+        command_buffer,
+        vk::PipelineBindPoint::COMPUTE,
+        fwht_pipeline,
+    );
+    device.device.cmd_bind_descriptor_sets(
+        command_buffer,
+        vk::PipelineBindPoint::COMPUTE,
+        fwht_pipe_layout,
+        0,
+        &[fwht_desc_set],
+        &[],
+    );
+
+    let pc_local = DyadicFwhtPushConstants {
+        orig_dim: orig_dim as u32,
+        padded_dim: padded_dim as u32,
+        block_size: block_size as u32,
+        seed_lo,
+        seed_hi,
+        mode: 0,
+        stage_h: 0,
+        norm_factor,
+    };
+    device.device.cmd_push_constants(
+        command_buffer,
+        fwht_pipe_layout,
+        vk::ShaderStageFlags::COMPUTE,
+        0,
+        bytemuck::bytes_of(&pc_local),
+    );
+    device
+        .device
+        .cmd_dispatch(command_buffer, (padded_dim / local_block) as u32, 1, 1);
+
+    let mut stage_h = 2048usize;
+    while stage_h < block_size {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        device.device.cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::empty(),
+            &[barrier],
+            &[],
+            &[],
+        );
+
+        let pc_global = DyadicFwhtPushConstants {
+            orig_dim: orig_dim as u32,
+            padded_dim: padded_dim as u32,
+            block_size: block_size as u32,
+            seed_lo,
+            seed_hi,
+            mode: 1,
+            stage_h: stage_h as u32,
+            norm_factor,
+        };
+        device.device.cmd_push_constants(
+            command_buffer,
+            fwht_pipe_layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            bytemuck::bytes_of(&pc_global),
+        );
+        let groups = (padded_dim / 2).div_ceil(128) as u32;
+        device.device.cmd_dispatch(command_buffer, groups, 1, 1);
+        stage_h *= 2;
+    }
+}
+
 /// Multi-vendor Vulkan compute pipeline for MoE expert evaluation.
 pub struct VulkanTriAttractorPipeline {
     pub device: Arc<GpuDeviceContext>,
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
+    pub clifford3_pipeline: vk::Pipeline,
+    pub fwht_desc_layout: vk::DescriptorSetLayout,
+    pub fwht_pipe_layout: vk::PipelineLayout,
+    pub fwht_pipeline: vk::Pipeline,
     pub descriptor_pool: vk::DescriptorPool,
     pub descriptor_set: vk::DescriptorSet,
+    pub fwht_desc_set: vk::DescriptorSet,
     pub command_pool: vk::CommandPool,
     pub command_buffer: vk::CommandBuffer,
     pub fence: vk::Fence,
@@ -77,34 +273,11 @@ impl VulkanTriAttractorPipeline {
             64 // AMD Radeon 680M wave64
         };
 
-        // 1. Descriptor Set Layout (3 storage buffers: weights, x_in, y_out)
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE),
-        ];
+        // 1. Descriptor Set Layouts (3 storage buffers for GEMV, 2 storage buffers for FWHT)
+        let descriptor_set_layout = create_storage_descriptor_layout(&device, 3)?;
+        let fwht_desc_layout = create_storage_descriptor_layout(&device, 2)?;
 
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let descriptor_set_layout = unsafe {
-            device
-                .device
-                .create_descriptor_set_layout(&layout_info, None)
-                .map_err(|e| format!("Failed to create descriptor set layout: {}", e))?
-        };
-
-        // 2. Pipeline Layout with push constants
+        // 2. Pipeline Layouts with push constants
         let push_constant_range = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
@@ -123,59 +296,39 @@ impl VulkanTriAttractorPipeline {
                 .map_err(|e| format!("Failed to create pipeline layout: {}", e))?
         };
 
-        // 3. SPIR-V Shader Module with Wave Specialization Constants
-        let spv_words = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))
-            .map_err(|e| format!("Failed to read embedded SPIR-V bytecode: {}", e))?;
-
-        let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
-        let shader_module = unsafe {
+        let fwht_pc_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(std::mem::size_of::<DyadicFwhtPushConstants>() as u32);
+        let fwht_pipe_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&fwht_desc_layout))
+            .push_constant_ranges(std::slice::from_ref(&fwht_pc_range));
+        let fwht_pipe_layout = unsafe {
             device
                 .device
-                .create_shader_module(&sm_info, None)
-                .map_err(|e| format!("Failed to create shader module: {}", e))?
+                .create_pipeline_layout(&fwht_pipe_info, None)
+                .map_err(|e| format!("Failed to create FWHT pipeline layout: {}", e))?
         };
 
-        let spec_entry = vk::SpecializationMapEntry {
-            constant_id: 0,
-            offset: 0,
-            size: std::mem::size_of::<u32>(),
-        };
-        let spec_data = wave_size.to_ne_bytes();
-        let spec_info = vk::SpecializationInfo::default()
-            .map_entries(std::slice::from_ref(&spec_entry))
-            .data(&spec_data);
+        // 3. SPIR-V Compute Pipelines (Asym64/F32, Clifford3, and Dyadic FWHT)
+        let pipeline =
+            create_compute_pipeline_with_spv(&device, spv_bytes, pipeline_layout, Some(wave_size))?;
+        let clifford3_pipeline = create_compute_pipeline_with_spv(
+            &device,
+            CLIFFORD3_GEMV_SPV,
+            pipeline_layout,
+            Some(wave_size),
+        )?;
+        let fwht_pipeline =
+            create_compute_pipeline_with_spv(&device, DYADIC_FWHT_SPV, fwht_pipe_layout, None)?;
 
-        let entry_name = c"main";
-        let stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader_module)
-            .name(entry_name)
-            .specialization_info(&spec_info);
-
-        let compute_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage_info)
-            .layout(pipeline_layout);
-
-        let pipelines = unsafe {
-            device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[compute_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines failed: {}", e))?
-        };
-        let pipeline = pipelines[0];
-
-        // Clean up temporary shader module
-        unsafe {
-            device.device.destroy_shader_module(shader_module, None);
-        }
-
-        // 4. Descriptor Pool & Set Allocation
+        // 4. Descriptor Pool & Set Allocation (1 GEMV set + 1 FWHT set)
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(3)];
+            .descriptor_count(5)];
 
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(2)
             .pool_sizes(&pool_sizes);
 
         let descriptor_pool = unsafe {
@@ -196,6 +349,16 @@ impl VulkanTriAttractorPipeline {
                 .map_err(|e| format!("allocate_descriptor_sets failed: {}", e))?
         };
         let descriptor_set = descriptor_sets[0];
+
+        let fwht_alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(std::slice::from_ref(&fwht_desc_layout));
+        let fwht_desc_set = unsafe {
+            device
+                .device
+                .allocate_descriptor_sets(&fwht_alloc_info)
+                .map_err(|e| format!("allocate_descriptor_sets (FWHT) failed: {}", e))?[0]
+        };
 
         // 5. Allocate persistent ReBAR/UMA Host-Mapped Storage Buffers for real hardware compute dispatch
         let (weights_buf, weights_mem, weights_ptr_opt) =
@@ -251,8 +414,13 @@ impl VulkanTriAttractorPipeline {
             descriptor_set_layout,
             pipeline_layout,
             pipeline,
+            clifford3_pipeline,
+            fwht_desc_layout,
+            fwht_pipe_layout,
+            fwht_pipeline,
             descriptor_pool,
             descriptor_set,
+            fwht_desc_set,
             command_pool,
             command_buffer,
             fence,
@@ -407,7 +575,196 @@ impl VulkanTriAttractorPipeline {
         Ok(())
     }
 
-    /// Dispatches GEMV with explicit quant_type (e.g. 0=F32, 5=VrcAsym64) directly in VRAM.
+    /// Executes DyadicWalshVersor FWHT on GPU (`x_in` of length `orig_dim` -> `x_rot_out` of `padded_dim`).
+    pub fn dispatch_clifford3_fwht(
+        &self,
+        x_in: &[f32],
+        orig_dim: usize,
+        seed: u64,
+        x_rot_out: &mut [f32],
+    ) -> Result<(), String> {
+        let padded_dim = orig_dim.div_ceil(128) * 128;
+        if x_in.len() < orig_dim || x_rot_out.len() < padded_dim {
+            return Err(format!(
+                "SEC-01 bounds violation in dispatch_clifford3_fwht: x_in={}, orig={}, x_rot_out={}, padded={}",
+                x_in.len(),
+                orig_dim,
+                x_rot_out.len(),
+                padded_dim
+            ));
+        }
+        let in_bytes = orig_dim * std::mem::size_of::<f32>();
+        let out_bytes = padded_dim * std::mem::size_of::<f32>();
+        if in_bytes > GPU_SCRATCH_VEC_CAP || out_bytes > GPU_SCRATCH_VEC_CAP {
+            return Err(
+                "SEC-02 scratch buffer capacity exceeded in dispatch_clifford3_fwht".into(),
+            );
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(x_in.as_ptr() as *const u8, self.x_ptr, in_bytes);
+        }
+
+        let b_in = vk::DescriptorBufferInfo::default()
+            .buffer(self.x_buf)
+            .offset(0)
+            .range(in_bytes as u64);
+        let b_out = vk::DescriptorBufferInfo::default()
+            .buffer(self.y_buf)
+            .offset(0)
+            .range(out_bytes as u64);
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.fwht_desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&b_in)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.fwht_desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&b_out)),
+        ];
+
+        unsafe {
+            self.device.device.update_descriptor_sets(&writes, &[]);
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset_command_buffer failed: {}", e))?;
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin_info)
+                .map_err(|e| format!("begin_command_buffer failed: {}", e))?;
+
+            record_dyadic_fwht_dispatches(
+                &self.device,
+                self.command_buffer,
+                self.fwht_pipe_layout,
+                self.fwht_pipeline,
+                self.fwht_desc_set,
+                orig_dim,
+                padded_dim,
+                seed,
+            );
+
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| format!("end_command_buffer failed: {}", e))?;
+
+            let cmds = [self.command_buffer];
+            let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit_info], self.fence)
+                .map_err(|e| format!("queue_submit failed: {}", e))?;
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(|e| format!("wait_for_fences failed: {}", e))?;
+            self.device
+                .device
+                .reset_fences(&[self.fence])
+                .map_err(|e| format!("reset_fences failed: {}", e))?;
+
+            std::ptr::copy_nonoverlapping(
+                self.y_ptr as *const f32,
+                x_rot_out.as_mut_ptr(),
+                padded_dim,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Transfers host Clifford3 cache-line bytes and pre-rotated input vector (`padded_cols`) to GPU,
+    /// executes `clifford3_gemv.spv`, and accumulates `routing_weight * W * x_rot` into `y_accum`.
+    pub fn dispatch_host_clifford3_gemv(
+        &self,
+        weights_c3_bytes: &[u8],
+        x_rot: &[f32],
+        y_accum: &mut [f32],
+        padded_cols: usize,
+        n_rows: usize,
+        routing_weight: f32,
+    ) -> Result<(), String> {
+        if !padded_cols.is_multiple_of(128) || padded_cols == 0 {
+            return Err(format!(
+                "Clifford3 padded_cols={} must be a non-zero multiple of 128",
+                padded_cols
+            ));
+        }
+        if !routing_weight.is_finite() {
+            return Err(format!(
+                "SEC-05 violation: non-finite routing weight {}",
+                routing_weight
+            ));
+        }
+        let expected_w_bytes = n_rows
+            .checked_mul((padded_cols / 128) * 64)
+            .ok_or_else(|| "SEC-01 overflow in Clifford3 weights size".to_string())?;
+        if weights_c3_bytes.len() < expected_w_bytes
+            || x_rot.len() < padded_cols
+            || y_accum.len() < n_rows
+        {
+            return Err(format!(
+                "SEC-01 bounds violation in dispatch_host_clifford3_gemv: w={} (need {}), x={}, y={}",
+                weights_c3_bytes.len(),
+                expected_w_bytes,
+                x_rot.len(),
+                y_accum.len()
+            ));
+        }
+        let x_bytes = padded_cols * std::mem::size_of::<f32>();
+        let y_bytes = n_rows * std::mem::size_of::<f32>();
+        if expected_w_bytes > GPU_SCRATCH_WEIGHTS_CAP
+            || x_bytes > GPU_SCRATCH_VEC_CAP
+            || y_bytes > GPU_SCRATCH_VEC_CAP
+        {
+            return Err("SEC-02 scratch buffer capacity exceeded in Clifford3 GEMV".into());
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_c3_bytes.as_ptr(),
+                self.weights_ptr,
+                expected_w_bytes,
+            );
+            std::ptr::copy_nonoverlapping(x_rot.as_ptr() as *const u8, self.x_ptr, x_bytes);
+            std::ptr::copy_nonoverlapping(y_accum.as_ptr() as *const u8, self.y_ptr, y_bytes);
+        }
+
+        let pc = TriAttractorPushConstants {
+            d_model: padded_cols as u32,
+            n_rows: n_rows as u32,
+            quant_type: 6,
+            routing_weight,
+            out_offset: 0,
+            weights_offset_u32: 0,
+            accumulate: 1,
+            _pad2: 0,
+        };
+        self.execute_gemv_at(
+            self.weights_buf,
+            0,
+            expected_w_bytes as u64,
+            self.x_buf,
+            x_bytes as u64,
+            self.y_buf,
+            y_bytes as u64,
+            pc,
+        )?;
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.y_ptr as *const f32, y_accum.as_mut_ptr(), n_rows);
+        }
+        Ok(())
+    }
+
+    /// Dispatches GEMV with explicit quant_type (0=F32, 5=VrcAsym64, 6=Clifford3 pre-rotated) directly in VRAM.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_vram_slot_gemv_quant(
         &self,
@@ -421,9 +778,9 @@ impl VulkanTriAttractorPipeline {
         routing_weight: f32,
         quant_type: u32,
     ) -> Result<(), String> {
-        if quant_type != 0 && quant_type != 5 {
+        if quant_type != 0 && quant_type != 5 && quant_type != 6 {
             return Err(format!(
-                "Unsupported quant_type {} for VulkanTriAttractorPipeline (shader only implements 0=F32 and 5=VrcAsym64)",
+                "Unsupported quant_type {} for VulkanTriAttractorPipeline (supports 0=F32, 5=VrcAsym64, 6=Clifford3)",
                 quant_type
             ));
         }
@@ -557,10 +914,15 @@ impl VulkanTriAttractorPipeline {
                 .begin_command_buffer(self.command_buffer, &begin_info)
                 .map_err(|e| format!("begin_command_buffer failed: {}", e))?;
 
+            let target_pipeline = if pc.quant_type == 6 {
+                self.clifford3_pipeline
+            } else {
+                self.pipeline
+            };
             self.device.device.cmd_bind_pipeline(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
-                self.pipeline,
+                target_pipeline,
             );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
@@ -636,10 +998,22 @@ impl Drop for VulkanTriAttractorPipeline {
             self.device.device.destroy_pipeline(self.pipeline, None);
             self.device
                 .device
+                .destroy_pipeline(self.clifford3_pipeline, None);
+            self.device
+                .device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
                 .device
                 .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.fwht_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.fwht_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.fwht_desc_layout, None);
         }
     }
 }

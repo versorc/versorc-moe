@@ -775,10 +775,7 @@ impl DeepSeekModel {
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
         );
         let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): VulkanMoEPipelineBundle =
-            if !is_clifford3_container
-                && cfg.d_model.is_multiple_of(64)
-                && cfg.d_ff_exp.is_multiple_of(64)
-            {
+            if cfg.d_model.is_multiple_of(64) && cfg.d_ff_exp.is_multiple_of(64) {
                 if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
                     let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
                         let budget = gpu_probe
@@ -926,7 +923,8 @@ impl DeepSeekModel {
         {
             let total_exp = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
             let out_fmt = vrc.global_tensors.output_format;
-            let all_vram = cfg.n_dense_layers == 0
+            let all_vram = !is_clifford3_container
+                && cfg.n_dense_layers == 0
                 && cfg.n_shared == 0
                 && store.vram_hot_blocks() == total_exp
                 && (out_fmt == versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64
@@ -2185,6 +2183,34 @@ impl DeepSeekModel {
         dram_accum
     }
 
+    fn vrc_expert_entry_layout(
+        vrc_autonomous: &Option<Arc<versorc_core::vrc::VrcAutonomousModel>>,
+        vrc_model: &Option<Arc<versorc_core::vrc::VrcMmapModel>>,
+        l: usize,
+        expert: usize,
+    ) -> (u64, u64, u64, u32) {
+        if let Some(ref vrc) = vrc_autonomous {
+            if let Some(entry) = vrc.moe_expert_entry(l, expert) {
+                return (
+                    entry.gate_bytes as u64,
+                    entry.up_bytes as u64,
+                    entry.down_bytes as u64,
+                    entry.format_type,
+                );
+            }
+        } else if let Some(ref vrc) = vrc_model {
+            if let Some(entry) = vrc.moe_expert_entry(l, expert) {
+                return (
+                    entry.gate_bytes as u64,
+                    entry.up_bytes as u64,
+                    entry.down_bytes as u64,
+                    entry.format_type,
+                );
+            }
+        }
+        (0, 0, 0, 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_vram_experts(
         l: usize,
@@ -2197,6 +2223,7 @@ impl DeepSeekModel {
         vrc_model: &Option<Arc<versorc_core::vrc::VrcMmapModel>>,
         n_ff: usize,
         d: usize,
+        versor_seed: u64,
         vram_out: &mut [f32],
     ) {
         // Fast-path: batch all resident experts of the layer into a single Vulkan command buffer
@@ -2205,6 +2232,8 @@ impl DeepSeekModel {
             let mut g_len = 0u64;
             let mut u_len = 0u64;
             let mut d_len = 0u64;
+            let mut fused_quant_type = 0u32;
+            let mut uniform_format = true;
 
             for &(expert, w) in vram_selected {
                 let id = versorc_tiering::BlockId::new(
@@ -2213,41 +2242,28 @@ impl DeepSeekModel {
                     versorc_tiering::BlockKind::RoutedExpert,
                 );
                 if let Some((_vram_buf, vram_offset, _vram_len)) = store.get_vram_slot_info(&id) {
+                    let (gl, ul, dl, fmt) =
+                        Self::vrc_expert_entry_layout(vrc_autonomous, vrc_model, l, expert);
+                    let q_type = if fmt == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3 {
+                        6
+                    } else {
+                        5
+                    };
                     if g_len == 0 {
-                        let (gl, ul, dl) = if let Some(ref vrc) = vrc_autonomous {
-                            if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                                (
-                                    entry.gate_bytes as u64,
-                                    entry.up_bytes as u64,
-                                    entry.down_bytes as u64,
-                                )
-                            } else {
-                                (0, 0, 0)
-                            }
-                        } else if let Some(ref vrc) = vrc_model {
-                            if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                                (
-                                    entry.gate_bytes as u64,
-                                    entry.up_bytes as u64,
-                                    entry.down_bytes as u64,
-                                )
-                            } else {
-                                (0, 0, 0)
-                            }
-                        } else {
-                            (0, 0, 0)
-                        };
                         g_len = gl;
                         u_len = ul;
                         d_len = dl;
+                        fused_quant_type = q_type;
+                    } else if fused_quant_type != q_type {
+                        uniform_format = false;
                     }
                     fused_items.push((vram_offset, w));
                 }
             }
 
-            if !fused_items.is_empty() && g_len > 0 {
+            if !fused_items.is_empty() && g_len > 0 && uniform_format {
                 let t_vram = std::time::Instant::now();
-                match fused_pipe.execute_layer_fused(
+                match fused_pipe.execute_layer_fused_quant(
                     h,
                     &fused_items,
                     g_len,
@@ -2255,6 +2271,8 @@ impl DeepSeekModel {
                     d_len,
                     d,
                     n_ff,
+                    fused_quant_type,
+                    versor_seed,
                     vram_out,
                 ) {
                     Ok(()) => {
@@ -2273,6 +2291,10 @@ impl DeepSeekModel {
         }
 
         if let (Some(store), Some(gpu_pipe)) = (store_opt, gpu_pipeline) {
+            let mut h_rot_cached: Option<Vec<f32>> = None;
+            let d_padded = d.div_ceil(128) * 128;
+            let ff_padded = n_ff.div_ceil(128) * 128;
+
             for &(expert, w) in vram_selected {
                 let id = versorc_tiering::BlockId::new(
                     l as u16,
@@ -2281,56 +2303,56 @@ impl DeepSeekModel {
                 );
                 if let Some((vram_buf, vram_offset, _vram_len)) = store.get_vram_slot_info(&id) {
                     let t_vram = std::time::Instant::now();
-                    let (g_len, u_len, d_len) = if let Some(ref vrc) = vrc_autonomous {
-                        if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                            (
-                                entry.gate_bytes as usize,
-                                entry.up_bytes as usize,
-                                entry.down_bytes as usize,
-                            )
-                        } else {
-                            (0, 0, 0)
-                        }
-                    } else if let Some(ref vrc) = vrc_model {
-                        if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                            (
-                                entry.gate_bytes as usize,
-                                entry.up_bytes as usize,
-                                entry.down_bytes as usize,
-                            )
-                        } else {
-                            (0, 0, 0)
-                        }
-                    } else {
-                        (0, 0, 0)
-                    };
+                    let (g_len, u_len, d_len, fmt) =
+                        Self::vrc_expert_entry_layout(vrc_autonomous, vrc_model, l, expert);
 
                     if g_len > 0 {
+                        let is_c3 = fmt == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3;
+                        let quant_type = if is_c3 { 6 } else { 5 };
+                        let in_cols = if is_c3 { d_padded } else { d };
+                        let ff_cols = if is_c3 { ff_padded } else { n_ff };
+
+                        let h_vec: &[f32] = if is_c3 {
+                            if h_rot_cached.is_none() {
+                                let mut rot = vec![0.0f32; d_padded];
+                                if let Err(e) =
+                                    gpu_pipe.dispatch_clifford3_fwht(h, d, versor_seed, &mut rot)
+                                {
+                                    eprintln!("[WARN] GPU Clifford3 FWHT(h) failed: {}", e);
+                                    continue;
+                                }
+                                h_rot_cached = Some(rot);
+                            }
+                            h_rot_cached.as_deref().unwrap_or(h)
+                        } else {
+                            h
+                        };
+
                         let mut gate = vec![0.0f32; n_ff];
                         if let Err(e) = gpu_pipe.dispatch_vram_slot_gemv_quant(
                             vram_buf,
                             vram_offset,
-                            g_len as u64,
-                            h,
+                            g_len,
+                            h_vec,
                             &mut gate,
-                            d,
+                            in_cols,
                             n_ff,
                             1.0,
-                            5,
+                            quant_type,
                         ) {
                             eprintln!("[WARN] GPU VRAM Gate GEMV failed: {}", e);
                         } else {
                             let mut up = vec![0.0f32; n_ff];
                             if let Err(e) = gpu_pipe.dispatch_vram_slot_gemv_quant(
                                 vram_buf,
-                                vram_offset + g_len as u64,
-                                u_len as u64,
-                                h,
+                                vram_offset + g_len,
+                                u_len,
+                                h_vec,
                                 &mut up,
-                                d,
+                                in_cols,
                                 n_ff,
                                 1.0,
-                                5,
+                                quant_type,
                             ) {
                                 eprintln!("[WARN] GPU VRAM Up GEMV failed: {}", e);
                             } else {
@@ -2339,16 +2361,33 @@ impl DeepSeekModel {
                                     act[i] = silu(gate[i]) * up[i];
                                 }
 
+                                let act_rot_opt = if is_c3 {
+                                    let mut act_rot = vec![0.0f32; ff_padded];
+                                    if let Err(e) = gpu_pipe.dispatch_clifford3_fwht(
+                                        &act,
+                                        n_ff,
+                                        versor_seed,
+                                        &mut act_rot,
+                                    ) {
+                                        eprintln!("[WARN] GPU Clifford3 FWHT(act) failed: {}", e);
+                                        continue;
+                                    }
+                                    Some(act_rot)
+                                } else {
+                                    None
+                                };
+                                let act_vec = act_rot_opt.as_deref().unwrap_or(&act);
+
                                 if let Err(e) = gpu_pipe.dispatch_vram_slot_gemv_quant(
                                     vram_buf,
-                                    vram_offset + (g_len + u_len) as u64,
-                                    d_len as u64,
-                                    &act,
+                                    vram_offset + g_len + u_len,
+                                    d_len,
+                                    act_vec,
                                     vram_out,
-                                    n_ff,
+                                    ff_cols,
                                     d,
                                     w,
-                                    5,
+                                    quant_type,
                                 ) {
                                     eprintln!("[WARN] GPU VRAM Down GEMV failed: {}", e);
                                 } else {
@@ -2409,6 +2448,7 @@ impl DeepSeekModel {
                             &self.vrc_model,
                             n_ff,
                             d,
+                            self.versor_seed,
                             &mut vram_out,
                         );
                     },
@@ -2442,6 +2482,7 @@ impl DeepSeekModel {
                     &self.vrc_model,
                     n_ff,
                     d,
+                    self.versor_seed,
                     &mut vram_out,
                 );
                 vec![0.0f32; d]

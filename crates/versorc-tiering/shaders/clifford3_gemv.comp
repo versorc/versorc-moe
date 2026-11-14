@@ -1,0 +1,117 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Specialization constant 0: hardware wavefront/warp size (32 on NVIDIA, 64 on AMD)
+layout(constant_id = 0) const uint WAVE_SIZE = 32;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;             // Padded column count (must be multiple of 128 for Clifford3BitCacheLine64)
+    uint n_rows;              // Output row count
+    uint quant_type;          // 6 = Clifford3 (16 weights/word64, 8 words/64B cache line)
+    float routing_weight;     // MoE Softmax routing weight (1.0 for dense layers)
+    uint out_offset;          // Output offset in floats
+    uint weights_offset_u32;  // Offset in uint32 words into WeightsBuffer
+    uint accumulate;          // 0 = direct write (=), 1 = accumulate (+=)
+    uint _pad2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputAccumulator {
+    float y_out[];
+};
+
+shared float s_reduction[64];
+
+// Exact N(0, 1) Lloyd-Max 3-bit symmetric codebook matching LLOYD_MAX_3BIT_CENTROIDS
+const float CLIFFORD3_LUT[8] = float[8](
+     0.2450863,  0.7560414,  1.3439182,  2.1520142,
+    -0.2450863, -0.7560414, -1.3439182, -2.1520142
+);
+
+// Evaluates 16 3-bit weights + BF16 scale inside a Clifford3BitWord64 (w_lo, w_hi)
+float dot_clifford3_word64(uint w_lo, uint w_hi, uint xv_base) {
+    vec4 x0 = x_vec4[xv_base + 0u];
+    vec4 x1 = x_vec4[xv_base + 1u];
+    vec4 x2 = x_vec4[xv_base + 2u];
+    vec4 x3 = x_vec4[xv_base + 3u];
+
+    vec4 q0 = vec4(
+        CLIFFORD3_LUT[w_lo & 7u],
+        CLIFFORD3_LUT[(w_lo >> 3u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 6u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 9u) & 7u]
+    );
+    vec4 q1 = vec4(
+        CLIFFORD3_LUT[(w_lo >> 12u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 15u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 18u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 21u) & 7u]
+    );
+    // Weight 10 spans bits 30..31 of w_lo and bit 0 of w_hi
+    uint code10 = ((w_lo >> 30u) & 3u) | ((w_hi & 1u) << 2u);
+    vec4 q2 = vec4(
+        CLIFFORD3_LUT[(w_lo >> 24u) & 7u],
+        CLIFFORD3_LUT[(w_lo >> 27u) & 7u],
+        CLIFFORD3_LUT[code10],
+        CLIFFORD3_LUT[(w_hi >> 1u) & 7u]
+    );
+    vec4 q3 = vec4(
+        CLIFFORD3_LUT[(w_hi >> 4u) & 7u],
+        CLIFFORD3_LUT[(w_hi >> 7u) & 7u],
+        CLIFFORD3_LUT[(w_hi >> 10u) & 7u],
+        CLIFFORD3_LUT[(w_hi >> 13u) & 7u]
+    );
+
+    float scale = uintBitsToFloat(w_hi & 0xFFFF0000u);
+    return scale * ((dot(q0, x0) + dot(q1, x1)) + (dot(q2, x2) + dot(q3, x3)));
+}
+
+void main() {
+    uint row_idx = gl_WorkGroupID.x;
+    if (row_idx >= pc.n_rows) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint total_words = pc.d_model >> 4u; // d_model / 16 weights per word
+    uint row_base = pc.weights_offset_u32 + row_idx * (total_words << 1u);
+
+    float acc = 0.0;
+    for (uint w = tid; w < total_words; w += gl_WorkGroupSize.x) {
+        uint u_idx = row_base + (w << 1u);
+        uint w_lo = weights_u32[u_idx];
+        uint w_hi = weights_u32[u_idx + 1u];
+        acc += dot_clifford3_word64(w_lo, w_hi, w << 2u);
+    }
+
+    float wave_sum = subgroupAdd(acc);
+    if (subgroupElect()) {
+        s_reduction[gl_SubgroupID] = wave_sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint num_subgroups = gl_NumSubgroups;
+        float total_dot = 0.0;
+        for (uint s = 0u; s < num_subgroups; s++) {
+            total_dot += s_reduction[s];
+        }
+
+        uint target_idx = pc.out_offset + row_idx;
+        if (pc.accumulate != 0u) {
+            y_out[target_idx] += total_dot * pc.routing_weight;
+        } else {
+            y_out[target_idx] = total_dot * pc.routing_weight;
+        }
+    }
+}
