@@ -55,9 +55,9 @@ for crate in "${PUBLISH_ORDER[@]}"; do
     fi
 
     if [ "$MODE" == "check" ]; then
-        cargo check -p "$crate"
+        cargo check --locked -p "$crate"
         if [ "$crate" == "versorc-core" ] || [ "$crate" == "versorc-libdis" ] || [ "$crate" == "versorc-tiering" ] || [ "$crate" == "versorc-sys" ]; then
-            cargo package -p "$crate" $ALLOW_DIRTY
+            cargo package --locked -p "$crate" $ALLOW_DIRTY
         fi
         echo "[+] Crate $crate successfully verified and checked."
     elif [ "$MODE" == "dry-run" ]; then
