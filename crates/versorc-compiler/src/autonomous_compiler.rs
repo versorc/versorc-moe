@@ -17,11 +17,16 @@ use versorc_core::gguf::{
     GgufMmapTensorReader,
 };
 use versorc_core::vrc::{
-    VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousWriter, VrcBpeMergeEntry,
-    VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload, VrcTokenizerHeader,
-    VRC_EXPERT_FORMAT_ASYM64, VRC_EXPERT_FORMAT_CLIFFORD3, VRC_FLAG_AUTONOMOUS_MOE,
-    VRC_FLAG_AUTONOMOUS_QK_NORM, VRC_FLAG_AUTONOMOUS_ROPE_NEOX, VRC_FLAG_AUTONOMOUS_SHARED_EXP,
-    VRC_MAGIC_V6, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_CLIFFORD3, VRC_TENSOR_FORMAT_FP16,
+    clifford3_matrix_bytes, VrcAutonomousDenseLayerPayload, VrcAutonomousHeader,
+    VrcAutonomousWriter, VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload,
+    VrcMoeLayerPayload, VrcTokenizerHeader, VRC_AUTONOMOUS_ARCH_DEEPSEEK,
+    VRC_AUTONOMOUS_ARCH_GRANITEMOE, VRC_AUTONOMOUS_ARCH_OLMOE, VRC_AUTONOMOUS_ARCH_QWEN3NEXT,
+    VRC_CLIFFORD3_DEFAULT_SEED, VRC_EXPERT_FORMAT_ASYM64, VRC_EXPERT_FORMAT_CLIFFORD3,
+    VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT, VRC_FLAG_AUTONOMOUS_ARCH_SHIFT,
+    VRC_FLAG_AUTONOMOUS_CLIFFORD3, VRC_FLAG_AUTONOMOUS_MOE, VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT,
+    VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB, VRC_FLAG_AUTONOMOUS_QK_NORM,
+    VRC_FLAG_AUTONOMOUS_ROPE_NEOX, VRC_FLAG_AUTONOMOUS_SHARED_EXP, VRC_MAGIC_V6,
+    VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_CLIFFORD3, VRC_TENSOR_FORMAT_FP16,
     VRC_VERSION_6,
 };
 use versorc_math::quantization::Clifford3BitCacheLine64;
@@ -34,28 +39,50 @@ pub enum VrcCodecMode {
 }
 
 fn quantize_clifford3_matrix(
-    weights: &mut [f32],
+    weights: &[f32],
     rows: usize,
     cols: usize,
     seed: u64,
-) -> Vec<u8> {
-    assert_eq!(weights.len(), rows * cols);
-    assert_eq!(cols % 128, 0, "Matrix columns must be a multiple of 128");
-
-    let versor = DyadicWalshVersor::new(cols, seed);
-
-    for row in weights.chunks_exact_mut(cols) {
-        versor.apply_in_place(row);
+) -> Result<Vec<u8>, String> {
+    if weights.len() != rows * cols {
+        return Err(format!(
+            "Clifford3 matrix length {} != rows ({}) * cols ({})",
+            weights.len(),
+            rows,
+            cols
+        ));
+    }
+    if cols == 0 || !cols.is_multiple_of(64) {
+        return Err(format!(
+            "Clifford3 requires non-zero column dimension divisible by 64 (got cols={})",
+            cols
+        ));
     }
 
-    let n_lines = (rows * cols) / 128;
-    let mut lines = Vec::with_capacity(n_lines);
-    for chunk in weights.chunks_exact(128) {
-        let block: &[f32; 128] = chunk.try_into().unwrap();
-        lines.push(Clifford3BitCacheLine64::pack_128(block));
+    let padded_cols = cols.div_ceil(128) * 128;
+    let lines_per_row = padded_cols / 128;
+    let versor = DyadicWalshVersor::new(padded_cols, seed);
+    let mut row_buf = vec![0.0f32; padded_cols];
+    let mut lines = Vec::with_capacity(rows * lines_per_row);
+
+    for src_row in weights.chunks_exact(cols) {
+        row_buf[..cols].copy_from_slice(src_row);
+        if padded_cols > cols {
+            row_buf[cols..].fill(0.0);
+        }
+        versor.apply_in_place(&mut row_buf);
+        for chunk in row_buf.chunks_exact(128) {
+            let block: &[f32; 128] = chunk
+                .try_into()
+                .map_err(|_| "Clifford3 chunk width mismatch".to_string())?;
+            lines.push(Clifford3BitCacheLine64::pack_128(block));
+        }
     }
 
-    Clifford3BitCacheLine64::slice_as_bytes(&lines).to_vec()
+    let expected_bytes = clifford3_matrix_bytes(rows, cols);
+    let packed = Clifford3BitCacheLine64::slice_as_bytes(&lines);
+    debug_assert_eq!(packed.len(), expected_bytes);
+    Ok(packed.to_vec())
 }
 
 pub struct VrcAutonomousCompiler;
@@ -281,6 +308,7 @@ impl VrcAutonomousCompiler {
             token_embd_payload.clone()
         };
 
+        let versor_seed = VRC_CLIFFORD3_DEFAULT_SEED;
         let global_tensors = VrcGlobalTensorsHeader {
             token_embd_offset: 0,
             token_embd_bytes: token_embd_payload.len() as u64,
@@ -290,11 +318,16 @@ impl VrcAutonomousCompiler {
             output_weight_bytes: output_weight_payload.len() as u64,
             embd_format: VRC_TENSOR_FORMAT_FP16,
             output_format: VRC_TENSOR_FORMAT_FP16,
-            _reserved: [0; 8],
+            versor_seed: if codec_mode == VrcCodecMode::Clifford3 { versor_seed } else { 0 },
+        };
+
+        let codec_label = match codec_mode {
+            VrcCodecMode::Asym64 => "VrcAsym64",
+            VrcCodecMode::Clifford3 => "Clifford3",
         };
 
         // 4. Extract and Quantize Dense Layer Tensors (Parallelized over layers)
-        println!("  * Crystallizing {} Dense Attention Layers into VrcAsym64...", total_layers);
+        println!("  * Crystallizing {} Dense Attention Layers into {}...", total_layers, codec_label);
         let dense_layers: Result<Vec<VrcAutonomousDenseLayerPayload>, String> = (0..total_layers)
             .into_par_iter()
             .map(|l| {
@@ -343,10 +376,10 @@ impl VrcAutonomousCompiler {
                         VRC_TENSOR_FORMAT_ASYM64,
                     ),
                     VrcCodecMode::Clifford3 => (
-                        quantize_clifford3_matrix(&mut q_f32, (n_heads * head_dim) as usize, d_model as usize, 0x5645_5253_4F52_4331),
-                        quantize_clifford3_matrix(&mut k_f32, (n_kv_heads * head_dim) as usize, d_model as usize, 0x5645_5253_4F52_4331),
-                        quantize_clifford3_matrix(&mut v_f32, (n_kv_heads * head_dim) as usize, d_model as usize, 0x5645_5253_4F52_4331),
-                        quantize_clifford3_matrix(&mut out_f32, d_model as usize, (n_heads * head_dim) as usize, 0x5645_5253_4F52_4331),
+                        quantize_clifford3_matrix(&q_f32, (n_heads * head_dim) as usize, d_model as usize, versor_seed)?,
+                        quantize_clifford3_matrix(&k_f32, (n_kv_heads * head_dim) as usize, d_model as usize, versor_seed)?,
+                        quantize_clifford3_matrix(&v_f32, (n_kv_heads * head_dim) as usize, d_model as usize, versor_seed)?,
+                        quantize_clifford3_matrix(&out_f32, d_model as usize, (n_heads * head_dim) as usize, versor_seed)?,
                         VRC_TENSOR_FORMAT_CLIFFORD3,
                     ),
                 };
@@ -402,7 +435,7 @@ impl VrcAutonomousCompiler {
 
         // 5. Extract and Quantize MoE Strata (if present)
         let moe_layers: Option<Vec<VrcMoeLayerPayload>> = if n_experts > 0 {
-            println!("  * Crystallizing {} MoE Strata Layers into 4096B Page-Aligned VrcAsym64...", total_layers);
+            println!("  * Crystallizing {} MoE Strata Layers into 4096B Page-Aligned {}...", total_layers, codec_label);
             let layers: Result<Vec<VrcMoeLayerPayload>, String> = (0..total_layers)
                 .into_par_iter()
                 .map(|l| {
@@ -477,9 +510,9 @@ impl VrcAutonomousCompiler {
                                 quantize_asym64_refined(&d_f32, 2)?,
                             ),
                             VrcCodecMode::Clifford3 => (
-                                quantize_clifford3_matrix(&mut g_f32, g_info.dims[1] as usize, g_info.dims[0] as usize, 0x5645_5253_4F52_4331),
-                                quantize_clifford3_matrix(&mut u_f32, u_info.dims[1] as usize, u_info.dims[0] as usize, 0x5645_5253_4F52_4331),
-                                quantize_clifford3_matrix(&mut d_f32, d_info.dims[1] as usize, d_info.dims[0] as usize, 0x5645_5253_4F52_4331),
+                                quantize_clifford3_matrix(&g_f32, g_info.dims[1] as usize, g_info.dims[0] as usize, versor_seed)?,
+                                quantize_clifford3_matrix(&u_f32, u_info.dims[1] as usize, u_info.dims[0] as usize, versor_seed)?,
+                                quantize_clifford3_matrix(&d_f32, d_info.dims[1] as usize, d_info.dims[0] as usize, versor_seed)?,
                             ),
                         };
 
@@ -547,9 +580,9 @@ impl VrcAutonomousCompiler {
                                     VRC_EXPERT_FORMAT_ASYM64,
                                 ),
                                 VrcCodecMode::Clifford3 => (
-                                    quantize_clifford3_matrix(&mut g_buf, moe_expert_dim as usize, d_model as usize, 0x5645_5253_4F52_4331),
-                                    quantize_clifford3_matrix(&mut u_buf, moe_expert_dim as usize, d_model as usize, 0x5645_5253_4F52_4331),
-                                    quantize_clifford3_matrix(&mut d_buf, d_model as usize, moe_expert_dim as usize, 0x5645_5253_4F52_4331),
+                                    quantize_clifford3_matrix(&g_buf, moe_expert_dim as usize, d_model as usize, versor_seed)?,
+                                    quantize_clifford3_matrix(&u_buf, moe_expert_dim as usize, d_model as usize, versor_seed)?,
+                                    quantize_clifford3_matrix(&d_buf, d_model as usize, moe_expert_dim as usize, versor_seed)?,
                                     VRC_EXPERT_FORMAT_CLIFFORD3,
                                 ),
                             };
@@ -596,6 +629,20 @@ impl VrcAutonomousCompiler {
         let is_neox = arch == "olmoe" || arch == "olmo" || arch == "qwen" || arch == "qwen2" || arch == "stablelm";
         if is_neox {
             flags |= VRC_FLAG_AUTONOMOUS_ROPE_NEOX;
+        }
+        let arch_code = match arch {
+            "olmoe" | "olmo" => VRC_AUTONOMOUS_ARCH_OLMOE,
+            "granitemoe" | "granite" => VRC_AUTONOMOUS_ARCH_GRANITEMOE,
+            "qwen3next" | "qwen3moe" | "qwen" | "qwen2" => VRC_AUTONOMOUS_ARCH_QWEN3NEXT,
+            _ => VRC_AUTONOMOUS_ARCH_DEEPSEEK,
+        };
+        flags |= VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT | (arch_code << VRC_FLAG_AUTONOMOUS_ARCH_SHIFT);
+        flags |= VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT;
+        if norm_topk_prob {
+            flags |= VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB;
+        }
+        if codec_mode == VrcCodecMode::Clifford3 {
+            flags |= VRC_FLAG_AUTONOMOUS_CLIFFORD3;
         }
 
         let header = VrcAutonomousHeader {

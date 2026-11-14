@@ -23,6 +23,27 @@ pub const VRC_FLAG_AUTONOMOUS_MOE: u32 = 1 << 0;
 pub const VRC_FLAG_AUTONOMOUS_QK_NORM: u32 = 1 << 1;
 pub const VRC_FLAG_AUTONOMOUS_SHARED_EXP: u32 = 1 << 2;
 pub const VRC_FLAG_AUTONOMOUS_ROPE_NEOX: u32 = 1 << 3;
+pub const VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT: u32 = 1 << 4;
+pub const VRC_FLAG_AUTONOMOUS_ARCH_SHIFT: u32 = 5;
+pub const VRC_FLAG_AUTONOMOUS_ARCH_MASK: u32 = 0b11 << VRC_FLAG_AUTONOMOUS_ARCH_SHIFT;
+pub const VRC_AUTONOMOUS_ARCH_DEEPSEEK: u32 = 0;
+pub const VRC_AUTONOMOUS_ARCH_OLMOE: u32 = 1;
+pub const VRC_AUTONOMOUS_ARCH_GRANITEMOE: u32 = 2;
+pub const VRC_AUTONOMOUS_ARCH_QWEN3NEXT: u32 = 3;
+pub const VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT: u32 = 1 << 7;
+pub const VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB: u32 = 1 << 8;
+pub const VRC_FLAG_AUTONOMOUS_CLIFFORD3: u32 = 1 << 9;
+
+/// Canonical default Dyadic Walsh-Hadamard Versor seed for `Clifford3` containers.
+pub const VRC_CLIFFORD3_DEFAULT_SEED: u64 = 0x5645_5253_4F52_4331;
+
+/// Computes the byte length of a `Clifford3` packed weight matrix `(rows x cols)`,
+/// zero-padding columns from Modulo-64 to a 128-column `Clifford3BitCacheLine64` boundary.
+#[inline]
+pub const fn clifford3_matrix_bytes(rows: usize, cols: usize) -> usize {
+    let padded_cols = cols.div_ceil(128) * 128;
+    rows * (padded_cols / 128) * 64
+}
 
 /// Format tags for tensors in .vrc v6
 pub const VRC_TENSOR_FORMAT_FP32: u32 = 0;
@@ -89,6 +110,34 @@ impl VrcAutonomousHeader {
     pub fn get_logit_scale(&self) -> f32 {
         if self.logit_scale > 0.0 { self.logit_scale } else { 1.0 }
     }
+
+    /// Returns the explicitly encoded architecture string when present in `flags`.
+    /// Older v6 containers without `VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT` return `None`.
+    pub fn explicit_arch_name(&self) -> Option<&'static str> {
+        if (self.flags & VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT) == 0 {
+            return None;
+        }
+        let code = (self.flags & VRC_FLAG_AUTONOMOUS_ARCH_MASK) >> VRC_FLAG_AUTONOMOUS_ARCH_SHIFT;
+        Some(match code {
+            VRC_AUTONOMOUS_ARCH_OLMOE => "olmoe",
+            VRC_AUTONOMOUS_ARCH_GRANITEMOE => "granitemoe",
+            VRC_AUTONOMOUS_ARCH_QWEN3NEXT => "qwen",
+            _ => "deepseek",
+        })
+    }
+
+    /// Returns the explicit `norm_topk_prob` boolean when persisted in `flags`.
+    pub fn explicit_norm_topk_prob(&self) -> Option<bool> {
+        if (self.flags & VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT) == 0 {
+            return None;
+        }
+        Some((self.flags & VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB) != 0)
+    }
+
+    #[inline(always)]
+    pub fn is_clifford3(&self) -> bool {
+        (self.flags & VRC_FLAG_AUTONOMOUS_CLIFFORD3) != 0
+    }
 }
 
 /// SECTION 1: DOP Tokenizer Header — Exactly 64 bytes (1 cache line)
@@ -139,9 +188,20 @@ pub struct VrcGlobalTensorsHeader {
     pub output_weight_bytes: u64,     // 40..48: Length in bytes
     pub embd_format: u32,             // 48..52: Embedding format (1 = FP16, 8 = INT8, etc.)
     pub output_format: u32,           // 52..56: Output format (1 = FP16, 5 = VrcAsym64, 8 = INT8)
-    pub _reserved: [u8; 8],           // 56..64: Padding to 64B
+    pub versor_seed: u64,             // 56..64: Clifford3 FWHT versor seed (0 => VRC_CLIFFORD3_DEFAULT_SEED)
 }
 const _: () = assert!(std::mem::size_of::<VrcGlobalTensorsHeader>() == 64);
+
+impl VrcGlobalTensorsHeader {
+    #[inline(always)]
+    pub fn resolved_versor_seed(&self) -> u64 {
+        if self.versor_seed != 0 {
+            self.versor_seed
+        } else {
+            VRC_CLIFFORD3_DEFAULT_SEED
+        }
+    }
+}
 
 /// SECTION 3: Per-Layer Dense Descriptor — Exactly 64 bytes (0 hidden padding bytes)
 #[repr(C, align(64))]
@@ -421,11 +481,12 @@ impl VrcAutonomousModel {
     pub fn layer_attn_q(&self, l: usize) -> Option<&[u8]> {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_q_offset as usize;
-        let weights = (self.header.n_heads * self.header.head_dim * self.header.d_model) as usize;
+        let rows = (self.header.n_heads * self.header.head_dim) as usize;
+        let cols = self.header.d_model as usize;
         let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            (weights / 128) * 64
+            clifford3_matrix_bytes(rows, cols)
         } else {
-            (weights / 64) * 36
+            ((rows * cols) / 64) * 36
         };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
@@ -437,11 +498,12 @@ impl VrcAutonomousModel {
     pub fn layer_attn_k(&self, l: usize) -> Option<&[u8]> {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_k_offset as usize;
-        let weights = (self.header.n_kv_heads * self.header.head_dim * self.header.d_model) as usize;
+        let rows = (self.header.n_kv_heads * self.header.head_dim) as usize;
+        let cols = self.header.d_model as usize;
         let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            (weights / 128) * 64
+            clifford3_matrix_bytes(rows, cols)
         } else {
-            (weights / 64) * 36
+            ((rows * cols) / 64) * 36
         };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
@@ -453,11 +515,12 @@ impl VrcAutonomousModel {
     pub fn layer_attn_v(&self, l: usize) -> Option<&[u8]> {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_v_offset as usize;
-        let weights = (self.header.n_kv_heads * self.header.head_dim * self.header.d_model) as usize;
+        let rows = (self.header.n_kv_heads * self.header.head_dim) as usize;
+        let cols = self.header.d_model as usize;
         let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            (weights / 128) * 64
+            clifford3_matrix_bytes(rows, cols)
         } else {
-            (weights / 64) * 36
+            ((rows * cols) / 64) * 36
         };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
@@ -469,11 +532,12 @@ impl VrcAutonomousModel {
     pub fn layer_attn_out(&self, l: usize) -> Option<&[u8]> {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_out_offset as usize;
-        let weights = (self.header.d_model * self.header.n_heads * self.header.head_dim) as usize;
+        let rows = self.header.d_model as usize;
+        let cols = (self.header.n_heads * self.header.head_dim) as usize;
         let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            (weights / 128) * 64
+            clifford3_matrix_bytes(rows, cols)
         } else {
-            (weights / 64) * 36
+            ((rows * cols) / 64) * 36
         };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }

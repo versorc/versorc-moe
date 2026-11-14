@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
-moe = ["versorc-runtime/moe"]
+moe = ["versorc-runtime/moe", "versorc-cli/moe"]
 
 [dependencies]
 pyo3 = { version = "0.26", features = ["extension-module"] }

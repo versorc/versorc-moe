@@ -15,12 +15,41 @@ fn main() {
     use versorc_runtime::moe_distributed::MoeWorkerServer;
 
     let args: Vec<String> = env::args().collect();
-    let model_path = args
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: versorc-moe-worker --model <path.gguf> [options]");
+        println!("Options:");
+        println!("  --model, -m <path.gguf>   Path to MoE GGUF model (or set VERSORC_MODEL_PATH / auto-discover)");
+        println!("  --bind,  -b <addr:port>   Listen socket address (default: 0.0.0.0:8089)");
+        println!("  --help,  -h               Show this help message");
+        return;
+    }
+
+    let explicit_model = args
         .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|i| args.get(i + 1))
-        .map(|s| s.as_str())
-        .unwrap_or("models/deepseek-moe-16b-base-q4_k_m.gguf");
+        .cloned()
+        .or_else(|| env::var("VERSORC_MODEL_PATH").ok().filter(|s| !s.trim().is_empty()));
+
+    let model_path = match explicit_model {
+        Some(p) => p,
+        None => {
+            use versorc_cli::resolver::{ModelFormat, ModelResolver};
+            ModelResolver::scan_all_models()
+                .into_iter()
+                .filter(|m| m.format == ModelFormat::Gguf)
+                .find_map(|m| {
+                    let p_str = m.path.to_string_lossy().into_owned();
+                    let r = GgufMmapTensorReader::open(&p_str).ok()?;
+                    MoeShape::from_reader(&r).map(|_| p_str)
+                })
+                .unwrap_or_else(|| {
+                    eprintln!("[Worker] Error: no --model provided and no MoE GGUF found automatically.");
+                    eprintln!("Usage: versorc-moe-worker --model <path.gguf> [--bind <addr:port>]");
+                    std::process::exit(1);
+                })
+        }
+    };
 
     let bind_str = args
         .iter()
@@ -28,15 +57,6 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .map(|s| s.as_str())
         .unwrap_or("0.0.0.0:8089");
-
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: versorc-moe-worker [options]");
-        println!("Options:");
-        println!("  --model, -m <path.gguf>   Path to GGUF model (default: models/deepseek-moe-16b-base-q4_k_m.gguf)");
-        println!("  --bind,  -b <addr:port>   Listen socket address (default: 0.0.0.0:8089)");
-        println!("  --help,  -h               Show this help message");
-        return;
-    }
 
     let bind_addr: SocketAddr = match bind_str.parse() {
         Ok(a) => a,
@@ -46,7 +66,7 @@ fn main() {
         }
     };
 
-    if !Path::new(model_path).exists() {
+    if !Path::new(&model_path).exists() {
         eprintln!("[Worker] Error: Model file not found at '{}'", model_path);
         std::process::exit(1);
     }
@@ -58,7 +78,7 @@ fn main() {
     println!("  * Model:          {}", model_path);
     println!("  * Bind Address:   {}", bind_addr);
 
-    let reader = match GgufMmapTensorReader::open(model_path) {
+    let reader = match GgufMmapTensorReader::open(&model_path) {
         Ok(r) => Arc::new(r),
         Err(e) => {
             eprintln!("[Worker] Failed to mmap model: {}", e);

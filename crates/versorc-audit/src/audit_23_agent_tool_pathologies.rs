@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use versorc_cli::agent::{sanitize_terminal_command, NativeToolRegistry};
 use versorc_cli::serve::{
-    extract_tool_call_validated, FunctionDef, ToolDef,
+    extract_tool_call_validated, extract_tool_call_validated_with_options, FunctionDef, ToolDef,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,10 +125,14 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     let call_1d = extract_tool_call_validated(junk, Some(&hermes_tools));
     let case_1d_ok = call_1d.is_none();
 
-    // Case 1E: Markdown Python code block with filename from live user turn 2
+    // Case 1E: Markdown Python code block must NOT silently mutate by default,
+    // and only recovers to write_file when implicit mutations are explicitly enabled.
     let md_python = "Sí, puedo escribir el código en un archivo Python y guardarlo en el sistema. Aquí te muestro cómo podrías crear un archivo llamado count_cards_in_live_Poker.py con el siguiente contenido:\n```python\nimport os\nprint('poker')\n```";
-    let call_1e = extract_tool_call_validated(md_python, Some(&hermes_tools))
-        .ok_or_else(|| "Gate 1E Failed: markdown python code block not recovered as write_file".to_string())?;
+    if extract_tool_call_validated(md_python, Some(&hermes_tools)).is_some() {
+        return Err("Gate 1E Failed: safe default allowed implicit markdown->write_file mutation".to_string());
+    }
+    let call_1e = extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
+        .ok_or_else(|| "Gate 1E Failed: opt-in markdown python code block not recovered as write_file".to_string())?;
     let case_1e_ok = call_1e["function"]["name"] == "write_file"
         && call_1e["function"]["arguments"].as_str().map(|s| s.contains("count_cards_in_live_Poker.py")).unwrap_or(false);
 

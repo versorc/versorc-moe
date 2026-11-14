@@ -12,7 +12,7 @@ keywords = ["ffi", "c-abi", "bindings", "api"]
 categories = ["development-tools::ffi"]
 
 [lib]
-crate-type = ["rlib"]
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.

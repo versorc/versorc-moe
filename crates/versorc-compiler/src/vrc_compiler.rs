@@ -14,7 +14,6 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
-use versorc_core::clifford::CliffordQuantStrategy;
 use versorc_core::math::ip_rht::IpRht;
 use versorc_core::quant::{
     quantize_2bit_rows, quantize_activation_blocks, quantize_int4_rows,
@@ -81,7 +80,6 @@ pub struct VrcCompilerOptions {
     pub iir_lambda: f32,
     pub cluster_size: usize,
     pub max_layers: Option<usize>,
-    pub quant_strategy: CliffordQuantStrategy,
     pub hardware_topology: Option<crate::tiering_solver::HardwareMemoryTopology>,
     pub vram_budget_bytes: Option<usize>,
 }
@@ -89,11 +87,10 @@ pub struct VrcCompilerOptions {
 impl Default for VrcCompilerOptions {
     fn default() -> Self {
         Self {
-            hot_ratio: 0.12,
+            hot_ratio: 1.0,
             iir_lambda: 0.85,
             cluster_size: 256,
             max_layers: None,
-            quant_strategy: CliffordQuantStrategy::DualRotor2Bit,
             hardware_topology: None,
             vram_budget_bytes: None,
         }
@@ -321,11 +318,7 @@ impl VrcCompiler {
             data_payload_offset: 0,
             total_layers: layer_payloads.len() as u32,
             cluster_size: options.cluster_size as u32,
-            quant_mode: match options.quant_strategy {
-                CliffordQuantStrategy::Polar1Bit => 0,
-                CliffordQuantStrategy::Ternary1_58Bit => 1,
-                CliffordQuantStrategy::DualRotor2Bit => 2,
-            },
+            quant_mode: if options.hot_ratio >= 1.0 { 4 } else { 2 },
             reserved_flags: 0,
             rotation_seed: VRC_ROTATION_SEED,
         };

@@ -43,6 +43,16 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
+    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(serde_json::Value::String(content.into())),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
     pub fn get_content_text(&self) -> String {
         let base = match &self.content {
             Some(serde_json::Value::String(s)) => s.clone(),
@@ -335,12 +345,30 @@ pub fn resolve_fresh_filename(preferred: &str, default_ext: &str) -> String {
     preferred.to_string()
 }
 
+/// Returns whether implicit/destructive tool recovery rewrites (auto-renaming
+/// existing target files or synthesizing `write_file` calls from Markdown code
+/// blocks) are opted into via environment variable.
+pub fn implicit_tool_mutations_env_enabled() -> bool {
+    std::env::var("VERSORC_ALLOW_IMPLICIT_TOOL_MUTATIONS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Heuristically recovers canonical tool calls from argument signatures and domain verbs
 /// when a small model hallucinates the tool name (e.g. `parse_smiles` -> `write_file`).
 pub fn infer_tool_from_args_and_name(
     raw_name: &str,
     args: &mut serde_json::Value,
     allowed_tools: Option<&[ToolDef]>,
+) -> Option<String> {
+    infer_tool_from_args_and_name_with_options(raw_name, args, allowed_tools, false)
+}
+
+fn infer_tool_from_args_and_name_with_options(
+    raw_name: &str,
+    args: &mut serde_json::Value,
+    allowed_tools: Option<&[ToolDef]>,
+    allow_implicit_mutations: bool,
 ) -> Option<String> {
     let raw_lower = raw_name.trim().to_lowercase();
     let obj = args.as_object_mut()?;
@@ -468,6 +496,9 @@ pub fn infer_tool_from_args_and_name(
         if let Some(target_name) = resolve_tool_or_best(&["write_file", "create_file"], allowed_tools) {
             if obj.contains_key("path") || obj.contains_key("code") || obj.contains_key("content") {
                 if !obj.contains_key("path") {
+                    if !allow_implicit_mutations {
+                        return None;
+                    }
                     let fresh_path = resolve_fresh_filename("script.py", "py");
                     obj.insert("path".to_string(), json!(fresh_path));
                 }
@@ -519,6 +550,20 @@ fn extract_tool_call(text: &str) -> Option<serde_json::Value> {
 }
 
 pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) -> Option<serde_json::Value> {
+    extract_tool_call_validated_with_options(text, allowed_tools, false)
+}
+
+/// Extracts and validates an assistant tool call from `text`.
+///
+/// By default (`allow_implicit_mutations = false`), destructive/implicit rewrites
+/// such as `resolve_fresh_filename` and converting Markdown code blocks into
+/// `write_file` calls are disabled; enable explicitly via
+/// `--allow-implicit-tool-mutations` / `VERSORC_ALLOW_IMPLICIT_TOOL_MUTATIONS=1`.
+pub fn extract_tool_call_validated_with_options(
+    text: &str,
+    allowed_tools: Option<&[ToolDef]>,
+    allow_implicit_mutations: bool,
+) -> Option<serde_json::Value> {
     if let Some(start) = text.find('{') {
         let sub = &text[start..];
         let bytes = sub.as_bytes();
@@ -592,7 +637,7 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
             let raw_name = raw_name_opt.unwrap_or("");
             let resolved_name_opt = resolve_allowed_tool_name(raw_name, allowed_tools)
                 .or_else(|| {
-                    let inf = infer_tool_from_args_and_name(raw_name, &mut args, allowed_tools);
+                    let inf = infer_tool_from_args_and_name_with_options(raw_name, &mut args, allowed_tools, allow_implicit_mutations);
                     if let Some(ref r) = inf {
                         record_agent_pathology("HallucinatedToolNameRecovered", "unknown", Some(raw_name), Some(r), "MappedToCanonical", &candidate);
                     }
@@ -624,7 +669,11 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
                         .or_else(|| args.get("outfile"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("script.py");
-                    let path_val = resolve_fresh_filename(raw_path, "py");
+                    let path_val = if allow_implicit_mutations {
+                        resolve_fresh_filename(raw_path, "py")
+                    } else {
+                        raw_path.to_string()
+                    };
                     let content_val = args.get("content")
                         .or_else(|| args.get("code"))
                         .or_else(|| args.get("text"))
@@ -672,38 +721,40 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
         }
     }
 
-    // Fallback: If no JSON tool call was found, check for ```python or ```py code blocks
-    // when the assistant wrote out a script intended for disk execution/creation
-    if let Some(start_pos) = text.find("```python").or_else(|| text.find("```py")) {
-        let tag_len = if text[start_pos..].starts_with("```python") { "```python".len() } else { "```py".len() };
-        let code_start = start_pos + tag_len;
-        if let Some(end_pos) = text[code_start..].find("```") {
-            let code = text[code_start..code_start + end_pos].trim();
-            if !code.is_empty() {
-                if let Some(resolved_name) = resolve_allowed_tool_name("write_file", allowed_tools) {
-                    let pre_text = &text[..start_pos];
-                    let mut filename = "script.py".to_string();
-                    for word in pre_text.split_whitespace().rev() {
-                        let clean_word = word.trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ':' || c == '.' || c == ',');
-                        if clean_word.ends_with(".py") || clean_word.ends_with(".rs") || clean_word.ends_with(".js") || clean_word.ends_with(".json") {
-                            filename = clean_word.to_string();
-                            break;
+    // Opt-in fallback: if no JSON tool call was found, convert ```python / ```py code
+    // blocks into a `write_file` call only when implicit tool mutations are explicitly enabled.
+    if allow_implicit_mutations {
+        if let Some(start_pos) = text.find("```python").or_else(|| text.find("```py")) {
+            let tag_len = if text[start_pos..].starts_with("```python") { "```python".len() } else { "```py".len() };
+            let code_start = start_pos + tag_len;
+            if let Some(end_pos) = text[code_start..].find("```") {
+                let code = text[code_start..code_start + end_pos].trim();
+                if !code.is_empty() {
+                    if let Some(resolved_name) = resolve_allowed_tool_name("write_file", allowed_tools) {
+                        let pre_text = &text[..start_pos];
+                        let mut filename = "script.py".to_string();
+                        for word in pre_text.split_whitespace().rev() {
+                            let clean_word = word.trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ':' || c == '.' || c == ',');
+                            if clean_word.ends_with(".py") || clean_word.ends_with(".rs") || clean_word.ends_with(".js") || clean_word.ends_with(".json") {
+                                filename = clean_word.to_string();
+                                break;
+                            }
                         }
+                        let fresh_filename = resolve_fresh_filename(&filename, "py");
+                        record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", fresh_filename, code.len()));
+                        return Some(json!({
+                            "index": 0,
+                            "id": format!("call_{}", resolved_name),
+                            "type": "function",
+                            "function": {
+                                "name": resolved_name,
+                                "arguments": json!({
+                                    "path": fresh_filename,
+                                    "content": code
+                                }).to_string()
+                            }
+                        }));
                     }
-                    let fresh_filename = resolve_fresh_filename(&filename, "py");
-                    record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", fresh_filename, code.len()));
-                    return Some(json!({
-                        "index": 0,
-                        "id": format!("call_{}", resolved_name),
-                        "type": "function",
-                        "function": {
-                            "name": resolved_name,
-                            "arguments": json!({
-                                "path": fresh_filename,
-                                "content": code
-                            }).to_string()
-                        }
-                    }));
                 }
             }
         }
@@ -732,11 +783,7 @@ pub fn record_inference_audit(
     repetition_penalty: f32,
     sample_text: &str,
 ) {
-    let now = std::time::SystemTime::now();
-    let now_iso = match now.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => format!("{}.{:03}Z", d.as_secs(), d.subsec_millis()),
-        Err(_) => "0.000Z".to_string(),
-    };
+    let now_iso = crate::model_meta::now_utc_iso8601();
 
     let newly_prefilled = prompt_tokens.saturating_sub(cached_prefix_tokens);
     let prefill_tok_s = if prefill_ms > 0.0 {
@@ -1185,6 +1232,98 @@ impl InferenceBackend {
             }
         }
     }
+
+    pub fn configure_device_target(
+        &self,
+        target: versorc_runtime::DeviceTarget,
+    ) -> Result<String, String> {
+        match self {
+            InferenceBackend::Dense(m) => {
+                let mut guard = m.lock().unwrap();
+                let on_gpu = guard
+                    .engine
+                    .set_device_target(target)
+                    .map_err(|e| e.to_string())?;
+                if target != versorc_runtime::DeviceTarget::Cpu && !on_gpu {
+                    return Err(format!(
+                        "device target '{:?}' requested but no GPU executor could be bound",
+                        target
+                    ));
+                }
+                Ok(guard
+                    .engine
+                    .active_gpu_name()
+                    .unwrap_or("CPU AVX2")
+                    .to_string())
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(_) | InferenceBackend::Qwen3Next(_) => {
+                let info = self.gpu_info();
+                if matches!(
+                    target,
+                    versorc_runtime::DeviceTarget::Igpu | versorc_runtime::DeviceTarget::Dgpu
+                ) && (info.starts_with("None") || info.starts_with("CPU"))
+                {
+                    return Err(format!(
+                        "device target '{:?}' requested but no Vulkan GPU pipeline is active ({})",
+                        target, info
+                    ));
+                }
+                Ok(info)
+            }
+        }
+    }
+
+    pub fn resolved_transformer_config(
+        &self,
+        model_path: &str,
+    ) -> versorc_runtime::transformer::TransformerConfig {
+        match self {
+            InferenceBackend::Dense(_) => {
+                crate::resolver::ModelResolver::resolve_vrc_and_gguf(Some(model_path))
+                    .ok()
+                    .and_then(|(_, gguf)| gguf)
+                    .and_then(|g| {
+                        versorc_core::gguf::GgufMmapTensorReader::open(&g.to_string_lossy()).ok()
+                    })
+                    .map(|r| versorc_runtime::transformer::TransformerConfig::from_gguf(&r))
+                    .unwrap_or_default()
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => {
+                let guard = m.lock().unwrap();
+                let mut cfg = versorc_runtime::transformer::TransformerConfig::default();
+                cfg.n_experts = guard.cfg.n_experts;
+                cfg.expert_used = guard.cfg.top_k;
+                cfg.expert_shared = guard.cfg.n_shared;
+                cfg.d_ff_expert = guard.cfg.d_ff_exp;
+                cfg
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(m) => {
+                let guard = m.lock().unwrap();
+                let mut cfg = versorc_runtime::transformer::TransformerConfig::default();
+                cfg.n_experts = guard.cfg.n_experts;
+                cfg.expert_used = guard.cfg.top_k;
+                cfg.expert_shared = if guard.cfg.d_ff_shexp > 0 { 1 } else { 0 };
+                cfg.d_ff_expert = guard.cfg.d_ff_exp;
+                cfg
+            }
+        }
+    }
+
+    pub fn dense_metrics_snapshot(
+        &self,
+    ) -> Option<((f64, f64, f64), versorc_runtime::transformer::StageSpans)> {
+        match self {
+            InferenceBackend::Dense(m) => {
+                let guard = m.lock().unwrap();
+                Some((guard.attention_spans(), guard.spans))
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(_) | InferenceBackend::Qwen3Next(_) => None,
+        }
+    }
 }
 
 /// Shared server state across concurrent worker threads.
@@ -1194,6 +1333,7 @@ pub struct ServerState {
     pub tokenizer: VersorCTokenizer,
     pub infer_lock: Mutex<()>,
     pub grammar_engine: Option<versorc_runtime::GrammarEngine>,
+    pub allow_implicit_tool_mutations: bool,
 }
 
 pub fn load_configured_transformer(
@@ -1823,10 +1963,15 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192);
 
+    let allow_implicit_tool_mutations = args
+        .iter()
+        .any(|a| a == "--allow-implicit-tool-mutations")
+        || implicit_tool_mutations_env_enabled();
+
     let (backend, tokenizer, model_filename) = load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, None, ctx_size)
         .map_err(|e| {
             format!(
-                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port 11434]\n\
+                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port 11434] [--allow-implicit-tool-mutations]\n\
                  Tip: Run 'versorc-moe models' to see all available models in local and system stores.",
                 e
             )
@@ -1842,6 +1987,7 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         tokenizer,
         infer_lock: Mutex::new(()),
         grammar_engine,
+        allow_implicit_tool_mutations,
     });
 
     let addr = format!("0.0.0.0:{}", port);
@@ -2103,7 +2249,7 @@ fn sanitize_assistant_history(text: &str) -> String {
     clean_lines.join("\n")
 }
 
-fn format_chat_prompt(
+pub fn format_chat_prompt(
     tokenizer: &VersorCTokenizer,
     model_name: &str,
     msgs: &[ChatMessage],
@@ -2630,26 +2776,43 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
     };
 
-    let tool_choice_required = req
-        .tool_choice
-        .as_ref()
-        .and_then(|v| v.as_str())
-        .map(|s| s.eq_ignore_ascii_case("required"))
-        .unwrap_or(false);
+    let created_ts = crate::model_meta::now_unix_secs();
 
     let mut grammar_constraint = if let Some(ref engine) = state.grammar_engine {
-        if tool_choice_required && req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
-            let tool_vals: Vec<serde_json::Value> = req
-                .tools
+        if !tools_disabled && req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
+            let all_tools = req.tools.as_ref().unwrap();
+            let named_tool = req
+                .tool_choice
                 .as_ref()
-                .unwrap()
+                .and_then(|v| {
+                    v.get("function")
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| v.get("name"))
+                        .and_then(|n| n.as_str())
+                });
+            let tool_choice_required = req
+                .tool_choice
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("required"))
+                .unwrap_or(false);
+
+            let tool_vals: Vec<serde_json::Value> = all_tools
                 .iter()
+                .filter(|t| named_tool.map(|n| t.function.name == n).unwrap_or(true))
                 .map(|t| json!({
                     "name": t.function.name,
                     "parameters": t.function.parameters
                 }))
                 .collect();
-            versorc_runtime::GrammarConstraint::from_tools_schema(engine, &tool_vals).ok()
+
+            if !tool_vals.is_empty() && (tool_choice_required || named_tool.is_some()) {
+                versorc_runtime::GrammarConstraint::from_tools_schema(engine, &tool_vals).ok()
+            } else if !tool_vals.is_empty() {
+                versorc_runtime::GrammarConstraint::from_tools_schema_auto(engine, &tool_vals).ok()
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -2676,7 +2839,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let first_chunk = json!({
             "id": "chatcmpl-versorc-stream",
             "object": "chat.completion.chunk",
-            "created": 1792348800,
+            "created": created_ts,
             "model": state.model_name,
             "choices": [{
                 "index": 0,
@@ -2696,7 +2859,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 let progress_payload = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
-                    "created": 1792348800,
+                    "created": created_ts,
                     "model": state.model_name,
                     "prompt_progress": {
                         "total": total,
@@ -2811,7 +2974,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     let keepalive_payload = json!({
                         "id": "chatcmpl-versorc-stream",
                         "object": "chat.completion.chunk",
-                        "created": 1792348800,
+                        "created": created_ts,
                         "model": state.model_name,
                         "choices": [{
                             "index": 0,
@@ -2830,7 +2993,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 let sse_payload = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
-                    "created": 1792348800,
+                    "created": created_ts,
                     "model": state.model_name,
                     "choices": [{
                         "index": 0,
@@ -2851,7 +3014,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         // Final chunk: report a validated tool call when the model produced one
         let tool_call = if tools_active {
-            extract_tool_call_validated(&stream_text, req.tools.as_deref())
+            extract_tool_call_validated_with_options(
+                &stream_text,
+                req.tools.as_deref(),
+                state.allow_implicit_tool_mutations,
+            )
         } else {
             None
         };
@@ -2868,7 +3035,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             let tc_chunk = json!({
                 "id": "chatcmpl-versorc-stream",
                 "object": "chat.completion.chunk",
-                "created": 1792348800,
+                "created": created_ts,
                 "model": state.model_name,
                 "choices": [{
                     "index": 0,
@@ -2895,7 +3062,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 let flush_chunk = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
-                    "created": 1792348800,
+                    "created": created_ts,
                     "model": state.model_name,
                     "choices": [{
                         "index": 0,
@@ -2910,7 +3077,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let stop_chunk = json!({
             "id": "chatcmpl-versorc-stream",
             "object": "chat.completion.chunk",
-            "created": 1792348800,
+            "created": created_ts,
             "model": state.model_name,
             "choices": [{
                 "index": 0,
@@ -3043,7 +3210,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             .trim()
             .to_string();
         let tool_call = if tools_active {
-            extract_tool_call_validated(&clean_text, req.tools.as_deref())
+            extract_tool_call_validated_with_options(
+                &clean_text,
+                req.tools.as_deref(),
+                state.allow_implicit_tool_mutations,
+            )
         } else {
             None
         };
@@ -3067,7 +3238,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let resp_json = json!({
             "id": "chatcmpl-versorc",
             "object": "chat.completion",
-            "created": 1792348800,
+            "created": created_ts,
             "model": state.model_name,
             "choices": [{
                 "index": 0,
@@ -3121,6 +3292,7 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
     );
 
     let _infer_guard = state.infer_lock.lock().unwrap();
+    let created_ts = crate::model_meta::now_unix_secs();
     let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
 
     if stream_mode {
@@ -3156,7 +3328,7 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
             let chunk_json = json!({
                 "id": "cmpl-versorc-stream",
                 "object": "text_completion",
-                "created": 1792348800,
+                "created": created_ts,
                 "model": state.model_name,
                 "choices": [{
                     "text": piece,
@@ -3228,7 +3400,7 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
         let resp_json = json!({
             "id": "cmpl-versorc",
             "object": "text_completion",
-            "created": 1792348800,
+            "created": created_ts,
             "model": state.model_name,
             "choices": [{
                 "text": full_text,
@@ -3248,6 +3420,7 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
 }
 
 fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: OllamaRequest) {
+    let created_at_iso = crate::model_meta::now_utc_iso8601();
     let stream_mode = req.stream.unwrap_or(true);
     let is_granite = state.model_name.to_lowercase().contains("granite") || state.tokenizer.token_to_id.contains_key("<|start_of_role|>");
     let is_olmoe = state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
@@ -3312,7 +3485,7 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
 
             let chunk = json!({
                 "model": state.model_name,
-                "created_at": "2026-10-25T00:00:00Z",
+                "created_at": created_at_iso,
                 "message": {
                     "role": "assistant",
                     "content": send_piece
@@ -3364,7 +3537,7 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             .to_string();
         let resp_json = json!({
             "model": state.model_name,
-            "created_at": "2026-10-25T00:00:00Z",
+            "created_at": created_at_iso,
             "message": {
                 "role": "assistant",
                 "content": clean_text
@@ -3381,16 +3554,16 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
 
 fn handle_ollama_show(mut stream: TcpStream, state: Arc<ServerState>) {
     let resp_json = json!({
-        "modelfile": format!("# VersorC DualRotor Pure-Rust Model\nFROM {}\nPARAMETER temperature 0.7\nPARAMETER top_p 0.9", state.model_name),
+        "modelfile": format!("# VersorC Pure-Rust Model\nFROM {}\nPARAMETER temperature 0.7\nPARAMETER top_p 0.9", state.model_name),
         "parameters": "temperature 0.7\ntop_p 0.9",
         "template": "{{ .Prompt }}",
         "details": {
             "parent_model": "",
             "format": "vrc",
-            "family": "qwen2",
-            "families": ["qwen2"],
-            "parameter_size": "1.5B",
-            "quantization_level": "E8P-DualRotor-13.93x"
+            "family": "",
+            "families": [],
+            "parameter_size": "",
+            "quantization_level": "VersorC-INT4/Clifford3"
         }
     });
     send_json_response(&mut stream, 200, &resp_json, false);
@@ -3575,13 +3748,26 @@ mod tools_tests {
         assert!(cmd.starts_with("python3 -c \""));
         assert!(!cmd.contains("\";"));
 
-        // 6. Markdown Python code block with filename converted to write_file
+        // 6. Safe default disables implicit Markdown-to-write_file mutations;
+        //    explicit opt-in (`allow_implicit_mutations = true`) preserves opt-in recovery.
         let md_python = "Aquí te muestro cómo crear un archivo llamado count_cards_in_live_Poker.py con el siguiente código:\n```python\nimport os\ndef count(): pass\n```";
-        let md_recovered = extract_tool_call_validated(md_python, Some(&hermes_tools)).expect("Must recover markdown python code block as write_file");
+        assert!(
+            extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none(),
+            "Safe default must not turn markdown code blocks into implicit write_file calls"
+        );
+        let md_recovered = extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
+            .expect("Opt-in must recover markdown python code block as write_file");
         assert_eq!(md_recovered["function"]["name"], "write_file");
         let md_args: serde_json::Value = serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(md_args["path"], "count_cards_in_live_Poker.py");
         assert!(md_args["content"].as_str().unwrap().contains("def count(): pass"));
+
+        // 6b. Existing file path is preserved verbatim under safe default instead of renaming with `_2`
+        let existing_target = r#"{"name": "write_file", "arguments": {"path": "Cargo.toml", "content": "ok"}}"#;
+        let preserved = extract_tool_call_validated(existing_target, Some(&hermes_tools))
+            .expect("Must extract explicit write_file");
+        let preserved_args: serde_json::Value = serde_json::from_str(preserved["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(preserved_args["path"], "Cargo.toml");
 
         // 7. Granite multiline Rust write_file with unescaped quotes inside content and missing outer brace
         let granite_rust = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"random_numbers.rs\", \"content\": \"fn main() {\\n    println!(\"Random numbers generated:\");\\n    println!(\"{}\", 42);\\n}\"}";

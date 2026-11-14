@@ -115,7 +115,7 @@ fn create_synthetic_qwen3next_vrc(path: &Path) {
         output_weight_bytes: (vocab_size * d_model * 2) as u64,
         embd_format: VRC_TENSOR_FORMAT_FP16,
         output_format: VRC_TENSOR_FORMAT_FP16,
-        _reserved: [0u8; 8],
+        versor_seed: 0,
     };
 
     let mut token_embd = Vec::with_capacity((vocab_size * d_model * 2) as usize);

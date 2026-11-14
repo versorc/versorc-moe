@@ -105,8 +105,21 @@ fn parse_quantization(name: &str) -> Option<String> {
     None
 }
 
+/// Current wall-clock seconds since the Unix epoch.
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Current UTC timestamp formatted as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn now_utc_iso8601() -> String {
+    utc_iso8601(now_unix_secs())
+}
+
 /// Howard Hinnant's civil-from-days; avoids pulling a date crate into the CLI.
-fn utc_iso8601(unix_secs: i64) -> String {
+pub fn utc_iso8601(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return String::new();
     }

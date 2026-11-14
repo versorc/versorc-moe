@@ -68,13 +68,8 @@ impl GrammarConstraint {
         })
     }
 
-    /// Creates a constraint for a set of tool definitions.
-    /// Builds a schema where the model must emit:
-    /// `{"name": "<tool_name>", "arguments": <tool_arguments>}`
-    pub fn from_tools_schema(
-        engine: &GrammarEngine,
-        tools: &[serde_json::Value],
-    ) -> Result<Self, String> {
+    /// Builds the combined OpenAI tool-call JSON Schema for a list of tool definitions.
+    fn build_tools_schema(tools: &[serde_json::Value]) -> Result<serde_json::Value, String> {
         if tools.is_empty() {
             return Err("Cannot create tool constraint from empty tools list".to_string());
         }
@@ -103,15 +98,45 @@ impl GrammarConstraint {
             variants.push(variant);
         }
 
-        let schema = if variants.len() == 1 {
+        Ok(if variants.len() == 1 {
             variants.remove(0)
         } else {
             serde_json::json!({
                 "anyOf": variants
             })
-        };
+        })
+    }
 
+    /// Creates a constraint for a set of tool definitions (`tool_choice: "required"`).
+    /// Builds a schema where the model must emit:
+    /// `{"name": "<tool_name>", "arguments": <tool_arguments>}`
+    pub fn from_tools_schema(
+        engine: &GrammarEngine,
+        tools: &[serde_json::Value],
+    ) -> Result<Self, String> {
+        let schema = Self::build_tools_schema(tools)?;
         Self::from_json_schema(engine, schema)
+    }
+
+    /// Creates an optional tool-call constraint (`tool_choice: "auto"`):
+    /// any response starting with `{` must conform to the OpenAI tools JSON schema,
+    /// while conversational prose and code snippets starting with non-`{` remain unconstrained.
+    pub fn from_tools_schema_auto(
+        engine: &GrammarEngine,
+        tools: &[serde_json::Value],
+    ) -> Result<Self, String> {
+        let schema = Self::build_tools_schema(tools)?;
+        let schema_str = serde_json::to_string(&schema)
+            .map_err(|e| format!("Failed to serialize auto tool schema: {}", e))?;
+        let lark = format!(
+            "start: direct_tool | prose_response\n\
+             direct_tool: /\\s*/ tool_json /\\s*/\n\
+             prose_response: PROSE\n\
+             tool_json: %json {}\n\
+             PROSE: /\\s*[^\\{{\\s](\\n|.)*/\n",
+            schema_str
+        );
+        Self::from_lark(engine, lark)
     }
 
     /// Creates a constraint from a Lark grammar specification string.

@@ -224,6 +224,13 @@ pub struct DeepSeekModel {
     pub buf_y_shared: Vec<f32>,
     pub buf_y_moe: Vec<f32>,
     pub buf_trace_ids: Vec<u32>,
+    pub is_clifford3: bool,
+    pub versor_seed: u64,
+    pub versor_d: Option<versorc_math::versor::DyadicWalshVersor>,
+    pub versor_attn_ctx: Option<versorc_math::versor::DyadicWalshVersor>,
+    pub versor_ff_exp: Option<versorc_math::versor::DyadicWalshVersor>,
+    pub versor_ff_dense: Option<versorc_math::versor::DyadicWalshVersor>,
+    pub versor_ff_shexp: Option<versorc_math::versor::DyadicWalshVersor>,
 }
 
 
@@ -306,6 +313,105 @@ fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
 
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
+}
+
+fn build_versor_if_clifford3(
+    enabled: bool,
+    cols: usize,
+    seed: u64,
+) -> Option<versorc_math::versor::DyadicWalshVersor> {
+    if !enabled || cols == 0 || !cols.is_multiple_of(64) {
+        return None;
+    }
+    let padded = cols.div_ceil(128) * 128;
+    Some(versorc_math::versor::DyadicWalshVersor::new(padded, seed))
+}
+
+fn clifford3_rotate_input(
+    src: &[f32],
+    versor: Option<&versorc_math::versor::DyadicWalshVersor>,
+    seed: u64,
+) -> Vec<f32> {
+    let cols = src.len();
+    let padded = cols.div_ceil(128) * 128;
+    let mut rot = vec![0.0f32; padded];
+    rot[..cols].copy_from_slice(src);
+    if let Some(v) = versor {
+        if v.dimension() == padded {
+            v.apply_in_place(&mut rot);
+            return rot;
+        }
+    }
+    versorc_math::versor::DyadicWalshVersor::new(padded, seed).apply_in_place(&mut rot);
+    rot
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_packed_swiglu_vrc(
+    shexp: &[u8],
+    n_ff: usize,
+    d: usize,
+    h: &[f32],
+    is_clifford3: bool,
+    versor_seed: u64,
+    versor_d: Option<&versorc_math::versor::DyadicWalshVersor>,
+    versor_ff: Option<&versorc_math::versor::DyadicWalshVersor>,
+    out: &mut [f32],
+) -> bool {
+    if shexp.is_empty() || n_ff == 0 || d == 0 {
+        return false;
+    }
+    if is_clifford3 {
+        let g_len = versorc_core::vrc::clifford3_matrix_bytes(n_ff, d);
+        let u_len = g_len;
+        let d_len = versorc_core::vrc::clifford3_matrix_bytes(d, n_ff);
+        if g_len == 0 || d_len == 0 || shexp.len() < g_len + u_len + d_len {
+            return false;
+        }
+        let g_bytes = &shexp[0..g_len];
+        let u_bytes = &shexp[g_len..g_len + u_len];
+        let d_bytes = &shexp[g_len + u_len..g_len + u_len + d_len];
+        let d_padded = d.div_ceil(128) * 128;
+        let ff_padded = n_ff.div_ceil(128) * 128;
+        let h_rot = clifford3_rotate_input(h, versor_d, versor_seed);
+        let mut gate = vec![0.0f32; n_ff];
+        let mut up = vec![0.0f32; n_ff];
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d_padded, &h_rot, &mut gate);
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d_padded, &h_rot, &mut up);
+        let mut act = vec![0.0f32; n_ff];
+        for i in 0..n_ff {
+            act[i] = silu(gate[i]) * up[i];
+        }
+        let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+        out.fill(0.0);
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, ff_padded, &act_rot, out);
+        return true;
+    }
+
+    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+    let g_len = n_ff * g_stride;
+    let u_len = g_len;
+    let d_stride = (n_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+    let d_len = d * d_stride;
+    if shexp.len() < g_len + u_len + d_len {
+        return false;
+    }
+    let g_bytes = &shexp[0..g_len];
+    let u_bytes = &shexp[g_len..g_len + u_len];
+    let d_bytes = &shexp[g_len + u_len..g_len + u_len + d_len];
+    let h_sums = versorc_core::gguf::block_sums(h);
+    let mut gate = vec![0.0f32; n_ff];
+    let mut up = vec![0.0f32; n_ff];
+    versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
+    versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
+    let mut act = vec![0.0f32; n_ff];
+    for i in 0..n_ff {
+        act[i] = silu(gate[i]) * up[i];
+    }
+    out.fill(0.0);
+    let act_sums = versorc_core::gguf::block_sums(&act);
+    versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, out);
+    true
 }
 
 #[inline]
@@ -495,14 +601,18 @@ impl DeepSeekModel {
             n_dense_layers: 0,
             vocab: h.vocab_size as usize,
             routed_scale: first_moe_hdr.map(|mh| mh.routing_scale).unwrap_or(1.0),
-            arch: if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
+            arch: if let Some(explicit_arch) = h.explicit_arch_name() {
+                explicit_arch.to_string()
+            } else if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
                 "olmoe".to_string()
             } else if h.n_shared_experts == 0 {
                 "granitemoe".to_string()
             } else {
                 "deepseek".to_string()
             },
-            norm_topk_prob: if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
+            norm_topk_prob: if let Some(explicit_norm) = h.explicit_norm_topk_prob() {
+                explicit_norm
+            } else if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
                 false
             } else {
                 first_moe_hdr.map(|mh| mh.norm_topk_prob != 0).unwrap_or(true)
@@ -914,6 +1024,17 @@ impl DeepSeekModel {
         let (k_cache, v_cache) = (kc, vc);
 
         let buf_trace_ids = vec![0u32; cfg.n_layers * cfg.top_k];
+        let versor_seed = vrc.global_tensors.resolved_versor_seed();
+        let is_clifford3 = h.is_clifford3() || is_clifford3_container;
+        let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
+        let versor_attn_ctx = build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
+        let versor_ff_exp = build_versor_if_clifford3(is_clifford3, cfg.d_ff_exp, versor_seed);
+        let versor_ff_dense = build_versor_if_clifford3(is_clifford3, cfg.d_ff_dense, versor_seed);
+        let versor_ff_shexp = build_versor_if_clifford3(
+            is_clifford3,
+            cfg.d_ff_exp * cfg.n_shared.max(1),
+            versor_seed,
+        );
 
         Ok(Self {
             logits: vec![0.0f32; cfg.vocab],
@@ -960,6 +1081,13 @@ impl DeepSeekModel {
             buf_y_shared,
             buf_y_moe,
             buf_trace_ids,
+            is_clifford3,
+            versor_seed,
+            versor_d,
+            versor_attn_ctx,
+            versor_ff_exp,
+            versor_ff_dense,
+            versor_ff_shexp,
         })
     }
 
@@ -1315,6 +1443,22 @@ impl DeepSeekModel {
         let all_experts_resident = all_experts_in_vram
             || vrc_model.as_ref().map_or(false, |v| v.raw_mmap_len() <= dram_cap);
 
+        let is_clifford3 = vrc_model.as_ref().map_or(false, |v| {
+            cfg.n_layers > cfg.n_dense_layers
+                && v.moe_expert_entry(cfg.n_dense_layers, 0)
+                    .map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+        });
+        let versor_seed = versorc_core::vrc::VRC_CLIFFORD3_DEFAULT_SEED;
+        let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
+        let versor_attn_ctx = build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
+        let versor_ff_exp = build_versor_if_clifford3(is_clifford3, cfg.d_ff_exp, versor_seed);
+        let versor_ff_dense = build_versor_if_clifford3(is_clifford3, cfg.d_ff_dense, versor_seed);
+        let versor_ff_shexp = build_versor_if_clifford3(
+            is_clifford3,
+            cfg.d_ff_exp * cfg.n_shared.max(1),
+            versor_seed,
+        );
+
         Ok(Self {
             logits: vec![0.0f32; cfg.vocab],
             reader,
@@ -1360,6 +1504,13 @@ impl DeepSeekModel {
             buf_y_shared,
             buf_y_moe,
             buf_trace_ids,
+            is_clifford3,
+            versor_seed,
+            versor_d,
+            versor_attn_ctx,
+            versor_ff_exp,
+            versor_ff_dense,
+            versor_ff_shexp,
         })
     }
 
@@ -1614,31 +1765,24 @@ impl DeepSeekModel {
             None
         };
         if let Some(shexp) = shexp_opt {
-                if !shexp.is_empty() {
-                    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
-                    let g_len = n_ff * g_stride;
-                    let u_len = g_len;
-                    let d_stride = (n_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
-                    let d_len = d * d_stride;
-                    if shexp.len() >= g_len + u_len + d_len {
-                        let g_bytes = &shexp[0..g_len];
-                        let u_bytes = &shexp[g_len..g_len + u_len];
-                        let d_bytes = &shexp[g_len + u_len..g_len + u_len + d_len];
-                        let h_sums = versorc_core::gguf::block_sums(h);
-                        let mut gate = vec![0.0f32; n_ff];
-                        let mut up = vec![0.0f32; n_ff];
-                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
-                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
-                        let mut act = vec![0.0f32; n_ff];
-                        for i in 0..n_ff {
-                            act[i] = silu(gate[i]) * up[i];
-                        }
-                        out.fill(0.0);
-                        let act_sums = versorc_core::gguf::block_sums(&act);
-                        versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, out);
-                        return Ok(());
-                    }
-                }
+            let layer_clifford3 = self.is_clifford3
+                || self.vrc_autonomous
+                    .as_ref()
+                    .and_then(|v| v.layer_descriptor(l))
+                    .map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+            if eval_packed_swiglu_vrc(
+                shexp,
+                n_ff,
+                d,
+                h,
+                layer_clifford3,
+                self.versor_seed,
+                self.versor_d.as_ref(),
+                self.versor_ff_dense.as_ref(),
+                out,
+            ) {
+                return Ok(());
+            }
         }
 
         let mut gate = vec![0.0f32; n_ff];
@@ -1664,32 +1808,25 @@ impl DeepSeekModel {
             None
         };
         if let Some(shexp) = shexp_opt {
-                if !shexp.is_empty() {
-                    let n_ff = self.cfg.d_ff_exp * self.cfg.n_shared.max(1);
-                    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
-                    let g_len = n_ff * g_stride;
-                    let u_len = g_len;
-                    let d_stride = (n_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
-                    let d_len = d * d_stride;
-                    if shexp.len() >= g_len + u_len + d_len {
-                        let g_bytes = &shexp[0..g_len];
-                        let u_bytes = &shexp[g_len..g_len + u_len];
-                        let d_bytes = &shexp[g_len + u_len..g_len + u_len + d_len];
-                        let h_sums = versorc_core::gguf::block_sums(h);
-                        let mut gate = vec![0.0f32; n_ff];
-                        let mut up = vec![0.0f32; n_ff];
-                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
-                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
-                        let mut act = vec![0.0f32; n_ff];
-                        for i in 0..n_ff {
-                            act[i] = silu(gate[i]) * up[i];
-                        }
-                        out.fill(0.0);
-                        let act_sums = versorc_core::gguf::block_sums(&act);
-                        versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, out);
-                        return Ok(());
-                    }
-                }
+            let n_ff = self.cfg.d_ff_exp * self.cfg.n_shared.max(1);
+            let layer_clifford3 = self.is_clifford3
+                || self.vrc_autonomous
+                    .as_ref()
+                    .and_then(|v| v.layer_descriptor(l))
+                    .map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+            if eval_packed_swiglu_vrc(
+                shexp,
+                n_ff,
+                d,
+                h,
+                layer_clifford3,
+                self.versor_seed,
+                self.versor_d.as_ref(),
+                self.versor_ff_shexp.as_ref(),
+                out,
+            ) {
+                return Ok(());
+            }
         }
 
         let (g_info, _) = self.tensor(&format!("blk.{}.ffn_gate_shexp.weight", l))?;
@@ -1706,6 +1843,7 @@ impl DeepSeekModel {
         self.matvec(&format!("blk.{}.ffn_down_shexp.weight", l), &act, out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_dram_experts_parallel(
         l: usize,
         h: &[f32],
@@ -1716,6 +1854,9 @@ impl DeepSeekModel {
         vrc_model: &Option<Arc<versorc_core::vrc::VrcMmapModel>>,
         n_ff: usize,
         d: usize,
+        versor_seed: u64,
+        versor_d: Option<&versorc_math::versor::DyadicWalshVersor>,
+        versor_ff: Option<&versorc_math::versor::DyadicWalshVersor>,
     ) -> Vec<f32> {
         use rayon::prelude::*;
         let t_dram_batch = std::time::Instant::now();
@@ -1730,12 +1871,13 @@ impl DeepSeekModel {
             }
         });
 
-        let mut h_rot = vec![0.0f32; d];
-        if is_clifford3 {
-            h_rot.copy_from_slice(h);
-            let versor_d = versorc_math::versor::DyadicWalshVersor::new(d, 0x5645_5253_4F52_4331);
-            versor_d.apply_in_place(&mut h_rot);
-        }
+        let h_rot = if is_clifford3 {
+            clifford3_rotate_input(h, versor_d, versor_seed)
+        } else {
+            Vec::new()
+        };
+        let d_padded = d.div_ceil(128) * 128;
+        let ff_padded = n_ff.div_ceil(128) * 128;
 
         let dram_accum: Vec<f32> = dram_selected
             .par_iter()
@@ -1768,14 +1910,13 @@ impl DeepSeekModel {
                         let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
 
                         if format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3 {
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d, &h_rot, &mut gate);
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d, &h_rot, &mut up);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d_padded, &h_rot, &mut gate);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d_padded, &h_rot, &mut up);
                             for i in 0..n_ff {
                                 act[i] = silu(gate[i]) * up[i];
                             }
-                            let versor_ff = versorc_math::versor::DyadicWalshVersor::new(n_ff, 0x5645_5253_4F52_4331);
-                            versor_ff.apply_in_place(&mut act);
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, n_ff, &act, &mut local_out);
+                            let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, ff_padded, &act_rot, &mut local_out);
                         } else {
                             versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, h_sums, &mut gate);
                             versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, h_sums, &mut up);
@@ -2012,6 +2153,9 @@ impl DeepSeekModel {
                             &self.vrc_model,
                             n_ff,
                             d,
+                            self.versor_seed,
+                            self.versor_d.as_ref(),
+                            self.versor_ff_exp.as_ref(),
                         )
                     },
                 );
@@ -2042,6 +2186,9 @@ impl DeepSeekModel {
                     &self.vrc_model,
                     n_ff,
                     d,
+                    self.versor_seed,
+                    self.versor_d.as_ref(),
+                    self.versor_ff_exp.as_ref(),
                 );
             }
 
@@ -2267,14 +2414,14 @@ impl DeepSeekModel {
                 let k_bytes = vrc.layer_attn_k(l).ok_or("Missing layer attn_k in vrc")?;
                 let v_bytes = vrc.layer_attn_v(l).ok_or("Missing layer attn_v in vrc")?;
 
-                let is_attn_clifford3 = vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                let is_attn_clifford3 = self.is_clifford3
+                    || vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
                 if is_attn_clifford3 {
-                    let mut normed_rot = normed.clone();
-                    let versor_d = versorc_math::versor::DyadicWalshVersor::new(d, 0x5645_5253_4F52_4331);
-                    versor_d.apply_in_place(&mut normed_rot);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(q_bytes, nh * hd, d, &normed_rot, &mut q);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(k_bytes, nkv * hd, d, &normed_rot, &mut k);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(v_bytes, nkv * hd, d, &normed_rot, &mut v);
+                    let normed_rot = clifford3_rotate_input(&normed, self.versor_d.as_ref(), self.versor_seed);
+                    let d_padded = d.div_ceil(128) * 128;
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(q_bytes, nh * hd, d_padded, &normed_rot, &mut q);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(k_bytes, nkv * hd, d_padded, &normed_rot, &mut k);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(v_bytes, nkv * hd, d_padded, &normed_rot, &mut v);
                 } else {
                     let normed_sums = versorc_core::gguf::block_sums(&normed);
                     versorc_core::gguf::matvec_asym64(q_bytes, nh * hd, d, &normed, &normed_sums, &mut q);
@@ -2381,12 +2528,12 @@ impl DeepSeekModel {
 
             if let Some(ref vrc) = self.vrc_autonomous {
                 let out_bytes = vrc.layer_attn_out(l).ok_or("Missing layer attn_out in vrc")?;
-                let is_out_clifford3 = vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                let is_out_clifford3 = self.is_clifford3
+                    || vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
                 if is_out_clifford3 {
-                    let mut ctx_rot = ctx.clone();
-                    let versor_ctx = versorc_math::versor::DyadicWalshVersor::new(nh * hd, 0x5645_5253_4F52_4331);
-                    versor_ctx.apply_in_place(&mut ctx_rot);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(out_bytes, d, nh * hd, &ctx_rot, &mut proj);
+                    let ctx_rot = clifford3_rotate_input(&ctx, self.versor_attn_ctx.as_ref(), self.versor_seed);
+                    let ctx_padded = (nh * hd).div_ceil(128) * 128;
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(out_bytes, d, ctx_padded, &ctx_rot, &mut proj);
                 } else {
                     let ctx_sums = versorc_core::gguf::block_sums(&ctx);
                     versorc_core::gguf::matvec_asym64(out_bytes, d, nh * hd, &ctx, &ctx_sums, &mut proj);

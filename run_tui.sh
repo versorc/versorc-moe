@@ -12,7 +12,7 @@ BIN="$SCRIPT_DIR/target/release/versorc-moe"
 [ ! -f "$BIN" ] && BIN="$SCRIPT_DIR/target/release/versorc"
 
 if [ $# -eq 0 ]; then
-    exec "$BIN" tui -m "Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf"
+    exec "$BIN" tui
 else
     exec "$BIN" tui "$@"
 fi

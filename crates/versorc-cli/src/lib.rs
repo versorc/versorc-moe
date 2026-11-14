@@ -76,7 +76,9 @@ pub fn print_usage() {
     println!("             --model, -m <path.vrc>      Path to .vrc model container");
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
-    println!("             --port, -p <port>           Listening TCP port (default: 11434)\n");
+    println!("             --port, -p <port>           Listening TCP port (default: 11434)");
+    println!("             --allow-implicit-tool-mutations\n\
+                                                         Enable opt-in path deduplication & markdown-to-write_file recovery\n");
     println!("  session    Launches automated side-by-side contiguous split terminal workspace with hooks");
     println!("             --model, -m <path.vrc>      Model tag (default: qwen2.5-coder-1.5b)");
     println!("             --port, -p <port>           Server port (default: 11434)\n");
@@ -130,14 +132,19 @@ fn handle_compile(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    // 0.12 is the measured ceiling that keeps the container inside the
-    // sub-Q4_K bitrate budget once the hot stratum is INT4-coded.
+    let has_hot_ratio = args.iter().any(|a| a == "--hot-ratio");
+    // 1.0 = full-FFN INT4 (no 2-bit cold stratum), avoiding the slower 2-bit cold residual path.
     let hot_ratio: f32 = args
         .iter()
         .position(|a| a == "--hot-ratio")
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0.12);
+        .unwrap_or(1.0);
+
+    if has_hot_ratio && !(0.0..=1.0).contains(&hot_ratio) {
+        eprintln!("\x1b[31m[ERROR] --hot-ratio {} must be within [0.0, 1.0]\x1b[0m", hot_ratio);
+        std::process::exit(1);
+    }
 
     let profile_name = args.iter()
         .position(|a| a == "--profile")
@@ -170,6 +177,16 @@ fn handle_compile(args: &[String]) {
     let autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
     let is_clifford3 = args.iter().any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
         || args.iter().position(|a| a == "--codec").and_then(|idx| args.get(idx + 1)).map_or(false, |s| s == "clifford3" || s == "3bit");
+
+    if is_clifford3 && !autonomous {
+        eprintln!("\x1b[31m[ERROR] --clifford3 / --3bit / --codec clifford3 requires --autonomous (--v6)\x1b[0m");
+        std::process::exit(1);
+    }
+
+    if autonomous && (has_hot_ratio || profile_name.is_some() || vram_budget_str.is_some() || max_layers.is_some()) {
+        eprintln!("\x1b[31m[ERROR] Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)\x1b[0m");
+        std::process::exit(1);
+    }
 
     if autonomous {
         let codec = if is_clifford3 {

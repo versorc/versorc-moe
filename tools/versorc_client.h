@@ -16,6 +16,7 @@
 #include <string.h>
 
 #define VERSORC_SHM_NAME "/versorc_ipc_v1"
+#define VERSORC_SHM_FALLBACK "/neuro_ipc_v1"
 #define VERSORC_SHM_RING_CAPACITY 128
 #define VERSORC_SHM_SLOT_DATA_SIZE 16384
 

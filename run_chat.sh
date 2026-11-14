@@ -7,8 +7,19 @@ export GOMP_SPINCOUNT=0
 export OMP_NUM_THREADS=4
 export GGML_CPU_MAX_THREADS=4
 
-MODEL="${1:-${VERSORC_MODEL_PATH:-"$SCRIPT_DIR/models/deepseek-moe-16b-base-q4_k_m.gguf"}}"
 BIN="$SCRIPT_DIR/target/release/versorc-moe"
 [ ! -f "$BIN" ] && BIN="$SCRIPT_DIR/target/release/versorc-ai"
 [ ! -f "$BIN" ] && BIN="$SCRIPT_DIR/target/release/versorc"
-exec "$BIN" chat -m "$MODEL"
+if [ $# -eq 0 ]; then
+    if [ -n "${VERSORC_MODEL_PATH:-}" ]; then
+        exec "$BIN" chat -m "$VERSORC_MODEL_PATH"
+    else
+        exec "$BIN" chat
+    fi
+elif [[ "$1" == -* ]]; then
+    exec "$BIN" chat "$@"
+else
+    MODEL="$1"
+    shift
+    exec "$BIN" chat -m "$MODEL" "$@"
+fi

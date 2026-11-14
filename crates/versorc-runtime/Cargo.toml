@@ -16,7 +16,7 @@ categories = ["science", "hardware-support", "algorithms"]
 moe = []
 # Legacy research artifact: ridge/ARX dynamic sparsity gate. Off = the archived path
 # refuses to be enabled at runtime instead of silently doing nothing.
-default = ["experimental_sparsity"]
+default = []
 experimental_sparsity = []
 experimental_collapse = []
 

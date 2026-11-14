@@ -59,6 +59,7 @@ impl TestServerHarness {
             tokenizer,
             infer_lock: std::sync::Mutex::new(()),
             grammar_engine: None,
+            allow_implicit_tool_mutations: false,
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral TCP port");

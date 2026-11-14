@@ -964,6 +964,7 @@ pub fn handle_agent(args: &[String]) {
         tokenizer: tokenizer.clone(),
         infer_lock: std::sync::Mutex::new(()),
         grammar_engine,
+        allow_implicit_tool_mutations: crate::serve::implicit_tool_mutations_env_enabled(),
     });
 
     // 2. Launch Background Wire Compatibility Server (if enabled)
