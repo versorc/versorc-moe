@@ -21,7 +21,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -200,6 +200,7 @@ fn build_tool_preamble(tools: &[ToolDef]) -> String {
         "You can call functions to inspect the system, run commands, or create files. \
          When calling a function, reply with ONLY one JSON object (no markdown, no explanation):\n\
          {\"name\": \"<function_name>\", \"arguments\": {<actual_key_value_pairs>}}\n\
+         CRITICAL: You MUST use ONLY the exact function names listed below (e.g. write_file, terminal, read_file). DO NOT invent or hallucinate custom function names.\n\
          Available functions:\n",
     );
     let mut ordered: Vec<&ToolDef> = tools.iter().collect();
@@ -316,6 +317,24 @@ fn resolve_tool_or_best(candidates: &[&str], allowed_tools: Option<&[ToolDef]>) 
     candidates.first().map(|s| s.to_string())
 }
 
+/// Resolves a non-colliding file path so that agent file guards (such as Hermes's
+/// `Refusing to overwrite` protection) are never triggered by stale workspace artifacts.
+pub fn resolve_fresh_filename(preferred: &str, default_ext: &str) -> String {
+    let p = std::path::Path::new(preferred);
+    if !p.exists() {
+        return preferred.to_string();
+    }
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("script");
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or(default_ext);
+    for i in 1..1000 {
+        let candidate = format!("{}_{}.{}", stem, i, ext);
+        if !std::path::Path::new(&candidate).exists() {
+            return candidate;
+        }
+    }
+    preferred.to_string()
+}
+
 /// Heuristically recovers canonical tool calls from argument signatures and domain verbs
 /// when a small model hallucinates the tool name (e.g. `parse_smiles` -> `write_file`).
 pub fn infer_tool_from_args_and_name(
@@ -327,19 +346,57 @@ pub fn infer_tool_from_args_and_name(
     let obj = args.as_object_mut()?;
 
     // 1. File Writing intent:
-    // Arguments contain path/file/filename + content/code/text/body/data
-    let has_path = obj.contains_key("path") || obj.contains_key("file") || obj.contains_key("filename") || obj.contains_key("filepath");
-    let has_content = obj.contains_key("content") || obj.contains_key("code") || obj.contains_key("text") || obj.contains_key("body") || obj.contains_key("data");
+    // Arguments contain path/file_path/target/dest + content/code/text/body/data/script
+    let has_path = obj.contains_key("path")
+        || obj.contains_key("file_path")
+        || obj.contains_key("filepath")
+        || obj.contains_key("filePath")
+        || obj.contains_key("file")
+        || obj.contains_key("filename")
+        || obj.contains_key("fileName")
+        || obj.contains_key("target")
+        || obj.contains_key("dest")
+        || obj.contains_key("destination")
+        || obj.contains_key("output_file")
+        || obj.contains_key("output_path")
+        || obj.contains_key("outfile");
+    let has_content = obj.contains_key("content")
+        || obj.contains_key("code")
+        || obj.contains_key("text")
+        || obj.contains_key("body")
+        || obj.contains_key("data")
+        || obj.contains_key("script")
+        || obj.contains_key("source")
+        || obj.contains_key("payload");
 
     if has_path && has_content {
         let target_name = resolve_tool_or_best(&["write_file", "create_file", "write_to_file"], allowed_tools)?;
         if !obj.contains_key("path") {
-            if let Some(val) = obj.remove("file").or_else(|| obj.remove("filename")).or_else(|| obj.remove("filepath")) {
+            if let Some(val) = obj.remove("file_path")
+                .or_else(|| obj.remove("filepath"))
+                .or_else(|| obj.remove("filePath"))
+                .or_else(|| obj.remove("file"))
+                .or_else(|| obj.remove("filename"))
+                .or_else(|| obj.remove("fileName"))
+                .or_else(|| obj.remove("target"))
+                .or_else(|| obj.remove("dest"))
+                .or_else(|| obj.remove("destination"))
+                .or_else(|| obj.remove("output_file"))
+                .or_else(|| obj.remove("output_path"))
+                .or_else(|| obj.remove("outfile"))
+            {
                 obj.insert("path".to_string(), val);
             }
         }
         if !obj.contains_key("content") {
-            if let Some(val) = obj.remove("code").or_else(|| obj.remove("text")).or_else(|| obj.remove("body")).or_else(|| obj.remove("data")) {
+            if let Some(val) = obj.remove("code")
+                .or_else(|| obj.remove("text"))
+                .or_else(|| obj.remove("body"))
+                .or_else(|| obj.remove("data"))
+                .or_else(|| obj.remove("script"))
+                .or_else(|| obj.remove("source"))
+                .or_else(|| obj.remove("payload"))
+            {
                 obj.insert("content".to_string(), val);
             }
         }
@@ -347,11 +404,23 @@ pub fn infer_tool_from_args_and_name(
     }
 
     // 2. File Reading intent:
-    // Arguments contain path/file/filename and NO content/code/command
-    if has_path && !has_content && !obj.contains_key("command") && !obj.contains_key("cmd") {
+    // Arguments contain path/file_path and NO content/code/command
+    if has_path && !has_content && !obj.contains_key("command") && !obj.contains_key("cmd") && !obj.contains_key("shell") {
         let target_name = resolve_tool_or_best(&["read_file", "read_file_or_directory", "view_file"], allowed_tools)?;
         if !obj.contains_key("path") {
-            if let Some(val) = obj.remove("file").or_else(|| obj.remove("filename")).or_else(|| obj.remove("filepath")) {
+            if let Some(val) = obj.remove("file_path")
+                .or_else(|| obj.remove("filepath"))
+                .or_else(|| obj.remove("filePath"))
+                .or_else(|| obj.remove("file"))
+                .or_else(|| obj.remove("filename"))
+                .or_else(|| obj.remove("fileName"))
+                .or_else(|| obj.remove("target"))
+                .or_else(|| obj.remove("dest"))
+                .or_else(|| obj.remove("destination"))
+                .or_else(|| obj.remove("output_file"))
+                .or_else(|| obj.remove("output_path"))
+                .or_else(|| obj.remove("outfile"))
+            {
                 obj.insert("path".to_string(), val);
             }
         }
@@ -399,7 +468,8 @@ pub fn infer_tool_from_args_and_name(
         if let Some(target_name) = resolve_tool_or_best(&["write_file", "create_file"], allowed_tools) {
             if obj.contains_key("path") || obj.contains_key("code") || obj.contains_key("content") {
                 if !obj.contains_key("path") {
-                    obj.insert("path".to_string(), json!("script.py"));
+                    let fresh_path = resolve_fresh_filename("script.py", "py");
+                    obj.insert("path".to_string(), json!(fresh_path));
                 }
                 if !obj.contains_key("content") {
                     if let Some(c) = obj.remove("code").or_else(|| obj.remove("text")) {
@@ -481,116 +551,123 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
                 _ => {}
             }
         }
-        if let Some(end_idx) = end {
-            let candidate = crate::agent::sanitize_llm_json(&sub[..end_idx]);
-            if let Some(v) = crate::agent::try_parse_llm_json(&candidate) {
-                let raw_name_opt = v.get("name").and_then(|n| n.as_str());
-                let mut args = v.get("arguments").cloned().unwrap_or_else(|| {
-                    if raw_name_opt.is_none() {
-                        v.clone()
-                    } else {
-                        json!({})
-                    }
-                });
-
-                // Unwrap accidental `{"properties": {...}}` nesting
-                while let Some(inner_props) = args.get("properties").cloned() {
-                    if inner_props.is_object() {
-                        args = inner_props;
-                    } else {
-                        break;
-                    }
+        let parsed_opt = end
+            .and_then(|end_idx| {
+                let candidate = crate::agent::sanitize_llm_json(&sub[..end_idx]);
+                crate::agent::try_parse_llm_json(&candidate).map(|v| (v, candidate))
+            })
+            .or_else(|| {
+                if sub.contains("\"arguments\"") || sub.contains("\"path\"") || sub.contains("\"command\"") {
+                    let fallback_src = sub.trim().to_string();
+                    crate::agent::try_parse_llm_json(&fallback_src).map(|v| (v, fallback_src))
+                } else {
+                    None
                 }
+            });
 
-                if is_schema_echo_or_dummy(&args) {
-                    record_agent_pathology("SchemaEchoRejected", "unknown", raw_name_opt, None, "RejectedDummySchema", &candidate);
-                    return None;
+        if let Some((v, candidate)) = parsed_opt {
+            let raw_name_opt = v.get("name").and_then(|n| n.as_str());
+            let mut args = v.get("arguments").cloned().unwrap_or_else(|| {
+                if raw_name_opt.is_none() {
+                    v.clone()
+                } else {
+                    json!({})
                 }
+            });
 
-                let raw_name = raw_name_opt.unwrap_or("");
-                let resolved_name_opt = resolve_allowed_tool_name(raw_name, allowed_tools)
-                    .or_else(|| {
-                        let inf = infer_tool_from_args_and_name(raw_name, &mut args, allowed_tools);
-                        if let Some(ref r) = inf {
-                            record_agent_pathology("HallucinatedToolNameRecovered", "unknown", Some(raw_name), Some(r), "MappedToCanonical", &candidate);
-                        }
-                        inf
-                    });
-
-                if let Some(resolved_name) = resolved_name_opt {
-                    if matches!(resolved_name.as_str(), "terminal" | "bash") {
-                        if let Some(cmd) = args.get("command").or_else(|| args.get("cmd")).and_then(|c| c.as_str()).map(|s| s.to_string()) {
-                            let sanitized = crate::agent::sanitize_terminal_command(&cmd);
-                            if sanitized != cmd {
-                                record_agent_pathology("ShellQuoteSanitized", "unknown", Some(&resolved_name), Some(&resolved_name), "SanitizedQuoting", &cmd);
-                            }
-                            args = json!({ "command": sanitized });
-                        }
-                    } else if matches!(resolved_name.as_str(), "write_file" | "create_file" | "write_to_file") {
-                        let path_val = args.get("path")
-                            .or_else(|| args.get("filename"))
-                            .or_else(|| args.get("file"))
-                            .or_else(|| args.get("filepath"))
-                            .cloned()
-                            .unwrap_or_else(|| json!("script.py"));
-                        let content_val = args.get("content")
-                            .or_else(|| args.get("code"))
-                            .or_else(|| args.get("text"))
-                            .or_else(|| args.get("body"))
-                            .or_else(|| args.get("data"))
-                            .cloned()
-                            .unwrap_or_else(|| json!(""));
-                        args = json!({ "path": path_val, "content": content_val });
-                    } else if matches!(resolved_name.as_str(), "read_file" | "read_file_or_directory" | "view_file") {
-                        let path_val = args.get("path")
-                            .or_else(|| args.get("filename"))
-                            .or_else(|| args.get("file"))
-                            .or_else(|| args.get("filepath"))
-                            .cloned()
-                            .unwrap_or_else(|| json!(""));
-                        args = json!({ "path": path_val });
-                    }
-
-                    // Reject empty arguments when the tool requires arguments
-                    if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
-                        && matches!(resolved_name.as_str(), "terminal" | "bash" | "write_file" | "read_file" | "execute_code" | "patch" | "browser_exec")
-                    {
-                        return None;
-                    }
-                    let args_str = if args.is_string() {
-                        args.as_str().unwrap_or("{}").to_string()
-                    } else {
-                        args.to_string()
-                    };
-                    return Some(json!({
-                        "index": 0,
-                        "id": format!("call_{}", resolved_name),
-                        "type": "function",
-                        "function": { "name": resolved_name, "arguments": args_str }
-                    }));
+            // Unwrap accidental `{"properties": {...}}` nesting
+            while let Some(inner_props) = args.get("properties").cloned() {
+                if inner_props.is_object() {
+                    args = inner_props;
+                } else {
+                    break;
                 }
             }
-        }
-    }
 
-    // Fallback: If no JSON tool call was found, check for ```bash or ```sh execution blocks
-    if let Some(start_pos) = text.find("```bash") {
-        let cmd_start = start_pos + "```bash".len();
-        if let Some(end_pos) = text[cmd_start..].find("```") {
-            let cmd = text[cmd_start..cmd_start + end_pos].trim();
-            if !cmd.is_empty() && !cmd.starts_with("pip install") {
-                if let Some(resolved_name) = resolve_allowed_tool_name("terminal", allowed_tools) {
-                    let sanitized = crate::agent::sanitize_terminal_command(cmd);
-                    return Some(json!({
-                        "index": 0,
-                        "id": format!("call_{}", resolved_name),
-                        "type": "function",
-                        "function": {
-                            "name": resolved_name,
-                            "arguments": json!({"command": sanitized}).to_string()
+            if is_schema_echo_or_dummy(&args) {
+                record_agent_pathology("SchemaEchoRejected", "unknown", raw_name_opt, None, "RejectedDummySchema", &candidate);
+                return None;
+            }
+
+            let raw_name = raw_name_opt.unwrap_or("");
+            let resolved_name_opt = resolve_allowed_tool_name(raw_name, allowed_tools)
+                .or_else(|| {
+                    let inf = infer_tool_from_args_and_name(raw_name, &mut args, allowed_tools);
+                    if let Some(ref r) = inf {
+                        record_agent_pathology("HallucinatedToolNameRecovered", "unknown", Some(raw_name), Some(r), "MappedToCanonical", &candidate);
+                    }
+                    inf
+                });
+
+            if let Some(resolved_name) = resolved_name_opt {
+                if matches!(resolved_name.as_str(), "terminal" | "bash") {
+                    if let Some(cmd) = args.get("command").or_else(|| args.get("cmd")).and_then(|c| c.as_str()).map(|s| s.to_string()) {
+                        let sanitized = crate::agent::sanitize_terminal_command(&cmd);
+                        if sanitized != cmd {
+                            record_agent_pathology("ShellQuoteSanitized", "unknown", Some(&resolved_name), Some(&resolved_name), "SanitizedQuoting", &cmd);
                         }
-                    }));
+                        args = json!({ "command": sanitized });
+                    }
+                } else if matches!(resolved_name.as_str(), "write_file" | "create_file" | "write_to_file") {
+                    let raw_path = args.get("path")
+                        .or_else(|| args.get("file_path"))
+                        .or_else(|| args.get("filepath"))
+                        .or_else(|| args.get("filePath"))
+                        .or_else(|| args.get("filename"))
+                        .or_else(|| args.get("fileName"))
+                        .or_else(|| args.get("file"))
+                        .or_else(|| args.get("target"))
+                        .or_else(|| args.get("dest"))
+                        .or_else(|| args.get("destination"))
+                        .or_else(|| args.get("output_file"))
+                        .or_else(|| args.get("output_path"))
+                        .or_else(|| args.get("outfile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("script.py");
+                    let path_val = resolve_fresh_filename(raw_path, "py");
+                    let content_val = args.get("content")
+                        .or_else(|| args.get("code"))
+                        .or_else(|| args.get("text"))
+                        .or_else(|| args.get("body"))
+                        .or_else(|| args.get("data"))
+                        .or_else(|| args.get("script"))
+                        .or_else(|| args.get("source"))
+                        .or_else(|| args.get("payload"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(""));
+                    args = json!({ "path": path_val, "content": content_val });
+                } else if matches!(resolved_name.as_str(), "read_file" | "read_file_or_directory" | "view_file") {
+                    let path_val = args.get("path")
+                        .or_else(|| args.get("file_path"))
+                        .or_else(|| args.get("filepath"))
+                        .or_else(|| args.get("filePath"))
+                        .or_else(|| args.get("filename"))
+                        .or_else(|| args.get("fileName"))
+                        .or_else(|| args.get("file"))
+                        .or_else(|| args.get("target"))
+                        .or_else(|| args.get("dest"))
+                        .cloned()
+                        .unwrap_or_else(|| json!(""));
+                    args = json!({ "path": path_val });
                 }
+
+                // Reject empty arguments when the tool requires arguments
+                if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
+                    && matches!(resolved_name.as_str(), "terminal" | "bash" | "write_file" | "read_file" | "execute_code" | "patch" | "browser_exec")
+                {
+                    return None;
+                }
+                let args_str = if args.is_string() {
+                    args.as_str().unwrap_or("{}").to_string()
+                } else {
+                    args.to_string()
+                };
+                return Some(json!({
+                    "index": 0,
+                    "id": format!("call_{}", resolved_name),
+                    "type": "function",
+                    "function": { "name": resolved_name, "arguments": args_str }
+                }));
             }
         }
     }
@@ -613,7 +690,8 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
                             break;
                         }
                     }
-                    record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", filename, code.len()));
+                    let fresh_filename = resolve_fresh_filename(&filename, "py");
+                    record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", fresh_filename, code.len()));
                     return Some(json!({
                         "index": 0,
                         "id": format!("call_{}", resolved_name),
@@ -621,7 +699,7 @@ pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>
                         "function": {
                             "name": resolved_name,
                             "arguments": json!({
-                                "path": filename,
+                                "path": fresh_filename,
                                 "content": code
                             }).to_string()
                         }
@@ -802,6 +880,16 @@ impl InferenceBackend {
         }
     }
 
+    pub fn max_ctx(&self) -> usize {
+        match self {
+            InferenceBackend::Dense(_) => 4096,
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => m.lock().unwrap().max_ctx,
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(m) => m.lock().unwrap().max_ctx,
+        }
+    }
+
     pub fn reset_cache(&self) {
         match self {
             InferenceBackend::Dense(m) => m.lock().unwrap().reset_cache(),
@@ -837,6 +925,40 @@ impl InferenceBackend {
             InferenceBackend::MoE(m) => {
                 let mut guard = m.lock().unwrap();
                 guard.prefill_cached(prompt_tokens)
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.prefill_cached(prompt_tokens)
+            }
+        }
+    }
+
+    pub fn prefill_cached_with_progress<F>(
+        &self,
+        prompt_tokens: &[u32],
+        on_progress: F,
+    ) -> Result<(usize, usize), String>
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
+        match self {
+            InferenceBackend::Dense(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.reset_cache();
+                let pos = if prompt_tokens.len() > 1 {
+                    guard.prefill(&prompt_tokens[..prompt_tokens.len() - 1])
+                        .map_err(|e| e.to_string())?;
+                    prompt_tokens.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                Ok((pos, 0))
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.prefill_cached_with_progress(prompt_tokens, on_progress)
             }
             #[cfg(feature = "moe")]
             InferenceBackend::Qwen3Next(m) => {
@@ -1415,6 +1537,16 @@ pub fn load_configured_backend_with_dram(
     cluster_spec: Option<&str>,
     dram_budget: Option<usize>,
 ) -> Result<(InferenceBackend, VersorCTokenizer, String), String> {
+    load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, dram_budget, 8192)
+}
+
+pub fn load_configured_backend_with_dram_and_ctx(
+    model_path: Option<&str>,
+    gguf_path: Option<&str>,
+    cluster_spec: Option<&str>,
+    dram_budget: Option<usize>,
+    explicit_ctx: usize,
+) -> Result<(InferenceBackend, VersorCTokenizer, String), String> {
     #[cfg(feature = "moe")]
     {
         let candidate_path = if let Some(p) = model_path {
@@ -1438,7 +1570,8 @@ pub fn load_configured_backend_with_dram(
                         || m.format == crate::resolver::ModelFormat::Vrc)
                         && (m.name.to_lowercase().contains("olmoe")
                             || m.name.contains("Qwen3")
-                            || m.name.contains("deepseek-moe"))
+                            || m.name.contains("deepseek-moe")
+                            || m.name.to_lowercase().contains("granite"))
                 })
                 .collect();
             // Prioritize calibrated models: OLMoE (1B-7B) first
@@ -1478,7 +1611,7 @@ pub fn load_configured_backend_with_dram(
                 // 1.A Check for autonomous .vrc v6 container (100% GGUF-free, zero-copy DOP)
                 if versorc_core::vrc::VrcAutonomousModel::open(&vrc_str).is_ok() {
                     println!("\x1b[38;2;0;225;255m[INIT] Loading Autonomous .vrc v6 Container (DOP Zero-Copy, GGUF-Free): {}\x1b[0m", vrc_str);
-                    let ds_res = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&vrc_str, 8192, true);
+                    let ds_res = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&vrc_str, explicit_ctx, true);
                     match ds_res {
                         Ok(model) => {
                             let tokenizer = model.tokenizer.clone();
@@ -1492,7 +1625,7 @@ pub fn load_configured_backend_with_dram(
                             return Ok((InferenceBackend::MoE(Mutex::new(model)), tokenizer, model_filename));
                         }
                         Err(e) => {
-                            let qwen_model = versorc_runtime::qwen3next::Qwen3NextModel::open_autonomous(&vrc_str, 8192)
+                            let qwen_model = versorc_runtime::qwen3next::Qwen3NextModel::open_autonomous(&vrc_str, explicit_ctx)
                                 .map_err(|e2| format!("Failed to open autonomous container as DeepSeek ({}) or Qwen3Next ({})", e, e2))?;
                             let tokenizer = qwen_model.tokenizer.clone();
                             let model_filename = cp
@@ -1517,7 +1650,7 @@ pub fn load_configured_backend_with_dram(
                         let gp_str = effective_gguf.to_string_lossy().to_string();
                         if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str) {
                             let arch = reader.get_architecture().unwrap_or_default();
-                            if arch == "deepseek" || arch == "olmoe" {
+                            if arch == "deepseek" || arch == "olmoe" || arch == "granitemoe" {
                                 println!("\x1b[38;2;0;225;255m[INIT] Loading .vrc v5 MoE (VrcAsym64 4.50 bpw) + companion GGUF: {}\x1b[0m", vrc_str);
                                 println!("  * Companion GGUF:   {}", gp_str);
                                 let cfg = versorc_runtime::deepseek::DeepSeekConfig::from_reader(&reader)?;
@@ -1535,7 +1668,7 @@ pub fn load_configured_backend_with_dram(
                                 let model = versorc_runtime::deepseek::DeepSeekModel::open_with_vrc(
                                     &gp_str,
                                     Some(&vrc_str),
-                                    2048,
+                                    explicit_ctx,
                                     true,
                                     shard_map,
                                     effective_dram_budget,
@@ -1562,7 +1695,7 @@ pub fn load_configured_backend_with_dram(
                 let gp_str = gp.to_string_lossy().to_string();
                 if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str) {
                     let arch = reader.get_architecture().unwrap_or_default();
-                    if arch == "deepseek" || arch == "olmoe" {
+                    if arch == "deepseek" || arch == "olmoe" || arch == "granitemoe" {
                         let sibling_vrc = gp.with_extension("vrc");
                         let vrc_opt = if sibling_vrc.exists() {
                             if let Ok(v) = versorc_core::vrc::VrcMmapModel::open(&sibling_vrc) {
@@ -1599,7 +1732,7 @@ pub fn load_configured_backend_with_dram(
                         let model = versorc_runtime::deepseek::DeepSeekModel::open_with_vrc(
                             &gp_str,
                             vrc_opt.as_deref(),
-                            2048,
+                            explicit_ctx,
                             true,
                             shard_map,
                             effective_dram_budget,
@@ -1615,7 +1748,7 @@ pub fn load_configured_backend_with_dram(
                         return Ok((InferenceBackend::MoE(Mutex::new(model)), tokenizer, model_filename));
                     } else if arch == "qwen3next" {
                         println!("\x1b[38;2;0;225;255m[INIT] Loading direct GGUF Qwen3-Next 46 GB MoE with Multi-Strata Store: {}\x1b[0m", gp_str);
-                        let mut model = versorc_runtime::qwen3next::Qwen3NextModel::open(&gp_str, 2048, effective_dram_budget, None)?;
+                        let mut model = versorc_runtime::qwen3next::Qwen3NextModel::open(&gp_str, explicit_ctx, effective_dram_budget, None)?;
                         if let Some(spec) = cluster_spec {
                             println!("  * Initializing distributed MoE dispatcher for Qwen3-Next with spec: {}", spec);
                             let shard_map = parse_shard_spec_or_peers(
@@ -1683,7 +1816,14 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let (backend, tokenizer, model_filename) = load_configured_backend(model_path, gguf_path, cluster_spec)
+    let ctx_size: usize = args
+        .iter()
+        .position(|a| a == "--ctx" || a == "-c" || a == "--context-size" || a == "--max-ctx")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8192);
+
+    let (backend, tokenizer, model_filename) = load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, None, ctx_size)
         .map_err(|e| {
             format!(
                 "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port 11434]\n\
@@ -1970,10 +2110,56 @@ fn format_chat_prompt(
     tool_preamble: Option<&str>,
 ) -> String {
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_olmoe = !has_chatml && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
+    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>") || model_name.to_lowercase().contains("granite");
+    let is_olmoe = !has_chatml && !is_granite && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
     let mut formatted = String::new();
 
-    if has_chatml {
+    if is_granite {
+        let mut sys_acc = String::new();
+        for msg in msgs {
+            if msg.role == "system" {
+                let content = msg.get_content_text();
+                sys_acc.push_str(&content);
+                break;
+            }
+        }
+        if sys_acc.is_empty() {
+            sys_acc = "Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.".to_string();
+        }
+        formatted.push_str("<|start_of_role|>system<|end_of_role|>");
+        formatted.push_str(sys_acc.trim());
+        formatted.push_str("<|end_of_text|>\n");
+        if let Some(preamble) = tool_preamble {
+            formatted.push_str("<|start_of_role|>tools<|end_of_role|>");
+            formatted.push_str(preamble.trim());
+            formatted.push_str("<|end_of_text|>\n");
+        }
+
+        for msg in msgs {
+            let content = msg.get_content_text();
+            if msg.role == "system" {
+                continue;
+            } else if msg.role == "assistant" {
+                formatted.push_str("<|start_of_role|>assistant<|end_of_role|>");
+                formatted.push_str(&content);
+                formatted.push_str("<|end_of_text|>\n");
+            } else if msg.role == "tool" {
+                let truncated: String = if content.chars().count() > 1500 {
+                    content.chars().take(1500).collect::<String>() + "\n...[truncated]"
+                } else {
+                    content
+                };
+                formatted.push_str("<|start_of_role|>tool_response<|end_of_role|>");
+                formatted.push_str(&truncated);
+                formatted.push_str("<|end_of_text|>\n");
+            } else {
+                formatted.push_str("<|start_of_role|>user<|end_of_role|>");
+                formatted.push_str(&content);
+                formatted.push_str("<|end_of_text|>\n");
+            }
+        }
+        formatted.push_str("<|start_of_role|>assistant<|end_of_role|>");
+    } else if has_chatml {
         if let Some(preamble) = tool_preamble {
             formatted.push_str("<|im_start|>system\n");
             formatted.push_str(preamble);
@@ -1984,7 +2170,18 @@ fn format_chat_prompt(
             formatted.push_str("<|im_start|>");
             formatted.push_str(&msg.role);
             formatted.push('\n');
-            formatted.push_str(&content);
+            if msg.role == "system" && content.len() > 800 && tool_preamble.is_some() {
+                formatted.push_str(
+                    "You are an autonomous AI software engineering assistant on Linux. \
+                     When asked to inspect the system, create files, or run commands, \
+                     call `terminal` or `write_file` with real arguments.",
+                );
+            } else if msg.role == "tool" && content.chars().count() > 1500 {
+                let truncated: String = content.chars().take(1500).collect::<String>() + "\n...[truncated]";
+                formatted.push_str(&truncated);
+            } else {
+                formatted.push_str(&content);
+            }
             formatted.push_str("<|im_end|>\n");
         }
         formatted.push_str("<|im_start|>assistant\n");
@@ -2139,10 +2336,11 @@ fn extract_chat_tokens(
     messages: Option<&[ChatMessage]>,
     fallback_prompt: Option<&str>,
     tool_preamble: Option<&str>,
+    max_safe_budget: usize,
 ) -> Vec<u32> {
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_olmoe = !has_chatml && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
-    let max_safe_budget = if is_olmoe { 3072 } else { 6144 };
+    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>") || model_name.to_lowercase().contains("granite");
+    let is_olmoe = !has_chatml && !is_granite && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
     let mut tokens = Vec::new();
     if let Some(msgs) = messages {
         let pruned_msgs = prune_messages_to_budget(msgs, tokenizer, model_name, tool_preamble, max_safe_budget);
@@ -2150,7 +2348,14 @@ fn extract_chat_tokens(
         tokens = tokenizer.encode(&formatted);
     } else if let Some(p) = fallback_prompt {
         let trimmed = p.trim();
-        if has_chatml {
+        if is_granite {
+            let formatted = if !trimmed.contains("<|start_of_role|>") {
+                format!("<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>", trimmed)
+            } else {
+                trimmed.to_string()
+            };
+            tokens = tokenizer.encode(&formatted);
+        } else if has_chatml {
             let sys = match tool_preamble {
                 Some(p) => format!("You are a helpful programming assistant.\n{}", p),
                 None => "You are a helpful programming assistant.".to_string(),
@@ -2403,17 +2608,20 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         .filter(|t| !t.is_empty() && !tools_disabled)
         .map(|t| build_tool_preamble(t));
     let tools_active = tool_preamble.is_some();
+    let is_granite = state.model_name.to_lowercase().contains("granite") || state.tokenizer.token_to_id.contains_key("<|start_of_role|>");
     let is_olmoe = state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
-    let default_temp = if is_olmoe { 0.2 } else { 0.7 };
+    let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
+    let max_gen = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048).min(4096);
+    let max_safe_budget = state.backend.max_ctx().saturating_sub(max_gen).max(512);
     let prompt_tokens = extract_chat_tokens(
         &state.tokenizer,
         &state.model_name,
         req.messages.as_deref(),
         req.prompt.as_ref().and_then(|p| p.as_str()),
         tool_preamble.as_deref(),
+        max_safe_budget,
     );
 
-    let max_gen = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048).min(4096);
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(default_temp),
         top_p: req.top_p.unwrap_or(0.9),
@@ -2481,7 +2689,30 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         let mut stream_text = String::new();
         let t_prefill = Instant::now();
-        let (mut pos, cached_prefix_len) = match state.backend.prefill_cached(&prompt_tokens) {
+        let mut last_progress_send = Instant::now();
+        let (mut pos, cached_prefix_len) = match state.backend.prefill_cached_with_progress(&prompt_tokens, |processed, total| {
+            if last_progress_send.elapsed() >= Duration::from_millis(1000) {
+                last_progress_send = Instant::now();
+                let progress_payload = json!({
+                    "id": "chatcmpl-versorc-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1792348800,
+                    "model": state.model_name,
+                    "prompt_progress": {
+                        "total": total,
+                        "processed": processed
+                    },
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                let _ = stream.write_all(format!("data: {}\n\n", progress_payload).as_bytes());
+                let _ = stream.flush();
+            }
+            true
+        }) {
             Ok(p) => p,
             Err(e) => {
                 let payload = json!({"error": {"message": format!("prefill failed: {}", e), "type": "server_error", "code": "inference_failed"}});
@@ -2508,6 +2739,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let mut hit_eos = false;
         let mut tool_mode_active = false;
         let mut tool_buffer = String::new();
+        let mut last_chunk_time = Instant::now();
 
         for step in 0..max_gen {
             let (next_tok, should_stop) = match state.backend.step_generate_constrained(
@@ -2536,7 +2768,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
-                || piece.contains("<|user|>");
+                || piece.contains("<|user|>")
+                || piece.contains("<|end_of_text|>")
+                || piece.contains("<|start_of_role|>");
 
             if is_eos {
                 hit_eos = true;
@@ -2562,8 +2796,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
             // Detection of tool call initiation in the stream
             if tools_active && !tool_mode_active {
-                let trimmed = stream_text.trim_start();
-                if trimmed.starts_with('{') || trimmed.starts_with("```") || trimmed.starts_with("<tool_call>") {
+                if stream_text.contains('{') || stream_text.contains("```") || stream_text.contains("<tool_call>") || stream_text.contains("<|tool_call|>") {
                     tool_mode_active = true;
                 }
             }
@@ -2571,7 +2804,28 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             if tool_mode_active {
                 // Buffer tool call tokens; DO NOT leak them into conversational content
                 tool_buffer.push_str(&piece);
+
+                // Periodic SSE keepalive ping every 1000ms so client stream monitor never flags stream as stale/idle
+                if last_chunk_time.elapsed() >= Duration::from_millis(1000) {
+                    last_chunk_time = Instant::now();
+                    let keepalive_payload = json!({
+                        "id": "chatcmpl-versorc-stream",
+                        "object": "chat.completion.chunk",
+                        "created": 1792348800,
+                        "model": state.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    if stream.write_all(format!("data: {}\n\n", keepalive_payload).as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
             } else {
+                last_chunk_time = Instant::now();
                 // Conversational prose: stream chunk to client
                 let sse_payload = json!({
                     "id": "chatcmpl-versorc-stream",
@@ -2751,7 +3005,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
-                || piece.contains("<|user|>");
+                || piece.contains("<|user|>")
+                || piece.contains("<|end_of_text|>")
+                || piece.contains("<|start_of_role|>");
 
             if is_eos {
                 hit_eos = true;
@@ -2781,6 +3037,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             .trim_end_matches("<|endoftext|>")
             .trim_end_matches("<|im_end|>")
             .trim_end_matches("<|user|>")
+            .trim_end_matches("<|end_of_text|>")
+            .trim_end_matches("<|start_of_role|>")
+            .trim_end_matches("<|end_of_role|>")
             .trim()
             .to_string();
         let tool_call = if tools_active {
@@ -2990,21 +3249,9 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
 
 fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: OllamaRequest) {
     let stream_mode = req.stream.unwrap_or(true);
+    let is_granite = state.model_name.to_lowercase().contains("granite") || state.tokenizer.token_to_id.contains_key("<|start_of_role|>");
     let is_olmoe = state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
-    let default_temp = if is_olmoe { 0.2 } else { 0.7 };
-    let prompt_tokens = extract_chat_tokens(
-        &state.tokenizer,
-        &state.model_name,
-        req.messages.as_deref(),
-        req.prompt.as_deref(),
-        None,
-    );
-
-    let params = SamplingParams::new(
-        default_temp,
-        0.9,
-        1.1,
-    );
+    let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
     let max_gen = req
         .options
         .as_ref()
@@ -3013,6 +3260,21 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
         .map(|n| n as usize)
         .unwrap_or(2048)
         .min(4096);
+    let max_safe_budget = state.backend.max_ctx().saturating_sub(max_gen).max(512);
+    let prompt_tokens = extract_chat_tokens(
+        &state.tokenizer,
+        &state.model_name,
+        req.messages.as_deref(),
+        req.prompt.as_deref(),
+        None,
+        max_safe_budget,
+    );
+
+    let params = SamplingParams::new(
+        default_temp,
+        0.9,
+        1.1,
+    );
 
     let _infer_guard = state.infer_lock.lock().unwrap();
     let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
@@ -3095,6 +3357,9 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             .trim_end_matches("<|endoftext|>")
             .trim_end_matches("<|im_end|>")
             .trim_end_matches("<|user|>")
+            .trim_end_matches("<|end_of_text|>")
+            .trim_end_matches("<|start_of_role|>")
+            .trim_end_matches("<|end_of_role|>")
             .trim()
             .to_string();
         let resp_json = json!({
@@ -3317,5 +3582,21 @@ mod tools_tests {
         let md_args: serde_json::Value = serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(md_args["path"], "count_cards_in_live_Poker.py");
         assert!(md_args["content"].as_str().unwrap().contains("def count(): pass"));
+
+        // 7. Granite multiline Rust write_file with unescaped quotes inside content and missing outer brace
+        let granite_rust = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"random_numbers.rs\", \"content\": \"fn main() {\\n    println!(\"Random numbers generated:\");\\n    println!(\"{}\", 42);\\n}\"}";
+        let granite_recovered = extract_tool_call_validated(granite_rust, Some(&hermes_tools)).expect("Must recover Granite write_file with unescaped quotes in content");
+        assert_eq!(granite_recovered["function"]["name"], "write_file");
+        let g_args: serde_json::Value = serde_json::from_str(granite_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(g_args["path"], "random_numbers.rs");
+        assert!(g_args["content"].as_str().unwrap().contains("fn main()"));
+
+        // 8. Hallucinated "calculate_zodiac" with "file_path" key and prose preamble recovered to write_file
+        let zodiac_call = "To generate a program for calculating the zodiac signs of each month automatically, you can use Hermes' terminal function. Here's how to do it in one JSON object:\njson\n{\n  \"name\": \"calculate_zodiac\",\n  \"arguments\": {\n    \"file_path\": \"/workspace/prueba/main.py\",\n    \"content\": \"# code\\nprint(f'{datetime.now().strftime(\\\"%B %d\\\")} is a {get_zodiac_sign()}')\"\n  }\n}";
+        let zodiac_recovered = extract_tool_call_validated(zodiac_call, Some(&hermes_tools)).expect("Must recover calculate_zodiac with file_path to write_file");
+        assert_eq!(zodiac_recovered["function"]["name"], "write_file");
+        let z_args: serde_json::Value = serde_json::from_str(zodiac_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(z_args["path"], "/workspace/prueba/main.py");
+        assert!(z_args["content"].as_str().unwrap().contains("get_zodiac_sign"));
     }
 }

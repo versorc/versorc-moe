@@ -373,6 +373,160 @@ pub fn sanitize_terminal_command(cmd: &str) -> String {
     cmd.to_string()
 }
 
+fn extract_simple_json_str_field(s: &str, key: &str) -> Option<(String, usize)> {
+    let pattern = format!("\"{}\"", key);
+    let mut search_from = 0;
+    while let Some(rel_idx) = s[search_from..].find(&pattern) {
+        let idx = search_from + rel_idx + pattern.len();
+        let rest = &s[idx..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let after_colon_trimmed = after_colon.trim_start();
+            if let Some(after_quote) = after_colon_trimmed.strip_prefix('"') {
+                let value_start_offset = s.len() - after_quote.len();
+                let mut val = String::new();
+                let mut escaped = false;
+                for (ch_off, ch) in after_quote.char_indices() {
+                    if escaped {
+                        match ch {
+                            'n' => val.push('\n'),
+                            't' => val.push('\t'),
+                            'r' => val.push('\r'),
+                            '"' => val.push('"'),
+                            '\\' => val.push('\\'),
+                            other => {
+                                val.push('\\');
+                                val.push(other);
+                            }
+                        }
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        return Some((val, value_start_offset + ch_off + 1));
+                    } else {
+                        val.push(ch);
+                    }
+                }
+            }
+        }
+        search_from = idx;
+    }
+    None
+}
+
+fn find_json_str_value_start(s: &str, key: &str, min_offset: usize) -> Option<usize> {
+    let pattern = format!("\"{}\"", key);
+    let mut search_from = min_offset.min(s.len());
+    while let Some(rel_idx) = s[search_from..].find(&pattern) {
+        let idx = search_from + rel_idx + pattern.len();
+        let rest = &s[idx..];
+        let trimmed = rest.trim_start();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let after_colon_trimmed = after_colon.trim_start();
+            if let Some(after_quote) = after_colon_trimmed.strip_prefix('"') {
+                return Some(s.len() - after_quote.len());
+            }
+        }
+        search_from = idx;
+    }
+    None
+}
+
+fn unescape_llm_code_body(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('t') => {
+                    chars.next();
+                    out.push('\t');
+                }
+                Some('r') => {
+                    chars.next();
+                    out.push('\r');
+                }
+                Some('"') => {
+                    chars.next();
+                    out.push('"');
+                }
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Recovers tool call JSON when the LLM embeds unescaped quotes or multiline code inside
+/// `"content"` (for `write_file`) or `"command"` (for `terminal`).
+fn recover_tool_json_fields(s: &str) -> Option<serde_json::Value> {
+    let raw_name = extract_simple_json_str_field(s, "name")
+        .or_else(|| extract_simple_json_str_field(s, "function"))
+        .or_else(|| extract_simple_json_str_field(s, "tool"))
+        .map(|(n, _)| n);
+
+    // 1. Check for write_file-style payload ("path"/"filename" + "content"/"code")
+    let path_match = extract_simple_json_str_field(s, "path")
+        .or_else(|| extract_simple_json_str_field(s, "filename"))
+        .or_else(|| extract_simple_json_str_field(s, "file"))
+        .or_else(|| extract_simple_json_str_field(s, "filepath"));
+
+    if let Some((path_val, path_end)) = path_match {
+        let content_start = find_json_str_value_start(s, "content", path_end)
+            .or_else(|| find_json_str_value_start(s, "code", path_end))
+            .or_else(|| find_json_str_value_start(s, "text", path_end))
+            .or_else(|| find_json_str_value_start(s, "content", 0))
+            .or_else(|| find_json_str_value_start(s, "code", 0));
+
+        if let Some(start_idx) = content_start {
+            let tail = s[start_idx..].trim_end();
+            let stripped_braces = tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
+            let raw_body = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
+            let clean_body = unescape_llm_code_body(raw_body);
+            let name = raw_name.unwrap_or_else(|| "write_file".to_string());
+            return Some(serde_json::json!({
+                "name": name,
+                "arguments": {
+                    "path": path_val,
+                    "content": clean_body
+                }
+            }));
+        }
+    }
+
+    // 2. Check for terminal-style payload ("command" / "cmd")
+    let cmd_start = find_json_str_value_start(s, "command", 0)
+        .or_else(|| find_json_str_value_start(s, "cmd", 0));
+    if let Some(start_idx) = cmd_start {
+        let tail = s[start_idx..].trim_end();
+        let stripped_braces = tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
+        let raw_cmd = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
+        let clean_cmd = unescape_llm_code_body(raw_cmd);
+        if !clean_cmd.trim().is_empty() {
+            let name = raw_name.unwrap_or_else(|| "terminal".to_string());
+            return Some(serde_json::json!({
+                "name": name,
+                "arguments": {
+                    "command": clean_cmd
+                }
+            }));
+        }
+    }
+
+    None
+}
+
 pub fn try_parse_llm_json(s: &str) -> Option<serde_json::Value> {
     if let Ok(v) = serde_json::from_str(s) {
         return Some(v);
@@ -388,18 +542,14 @@ pub fn try_parse_llm_json(s: &str) -> Option<serde_json::Value> {
     if open_quotes % 2 != 0 {
         auto_closed.push('"');
     }
-    let open_braces = auto_closed.chars().filter(|&c| c == '{').count();
-    let close_braces = auto_closed.chars().filter(|&c| c == '}').count();
-    if open_braces > close_braces {
-        for _ in 0..(open_braces - close_braces) {
-            auto_closed.push('}');
-        }
-        if let Ok(v) = serde_json::from_str(&auto_closed) {
+    for extra in ["}", "}}", "}}}"] {
+        let candidate = format!("{}{}", auto_closed, extra);
+        if let Ok(v) = serde_json::from_str(&candidate) {
             return Some(v);
         }
     }
 
-    None
+    recover_tool_json_fields(s)
 }
 
 pub fn has_complete_tool_call(text: &str) -> bool {
@@ -423,7 +573,7 @@ pub fn has_complete_tool_call(text: &str) -> bool {
         let mut in_str = false;
         let mut escaped = false;
         let mut saw_open = false;
-        for &b in bytes {
+        for (idx, &b) in bytes.iter().enumerate() {
             let c = b as char;
             if in_str {
                 if escaped {
@@ -444,7 +594,25 @@ pub fn has_complete_tool_call(text: &str) -> bool {
                 '}' => {
                     depth -= 1;
                     if saw_open && depth == 0 {
-                        return true;
+                        let candidate = &sub[..=idx];
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                            if val.is_object() {
+                                if val.get("name").is_some()
+                                    || val.get("function").is_some()
+                                    || val.get("tool").is_some()
+                                    || val.get("command").is_some()
+                                    || val.get("cmd").is_some()
+                                    || val.get("path").is_some()
+                                    || val.get("filename").is_some()
+                                    || val.get("action").is_some()
+                                    || val.get("arguments").is_some()
+                                    || val.get("parameters").is_some()
+                                    || val.get("code").is_some()
+                                {
+                                    return true;
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}

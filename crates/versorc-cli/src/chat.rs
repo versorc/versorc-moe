@@ -101,6 +101,7 @@ pub fn handle_chat(args: &[String]) {
         // Format prompt according to model distribution (base vs instruct/chat/coder)
         let lower_name = model_filename.to_lowercase();
         let is_base = lower_name.contains("-base");
+        let is_granite = lower_name.contains("granite");
         let prompt_str = if is_base {
             if trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("import ") || trimmed.contains('{') {
                 format!("{}\n", trimmed)
@@ -109,6 +110,11 @@ pub fn handle_chat(args: &[String]) {
             } else {
                 format!("User: {}\nAssistant: ", trimmed)
             }
+        } else if is_granite {
+            format!(
+                "<|start_of_role|>system<|end_of_role|>You are Granite, developed by IBM. You are a helpful AI programming assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+                trimmed
+            )
         } else {
             format!(
                 "<|im_start|>system\nYou are a helpful programming assistant.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
@@ -128,7 +134,7 @@ pub fn handle_chat(args: &[String]) {
             let prefill_tokens = &prompt_tokens[..prompt_tokens.len() - 1];
             print!("\x1b[90m[prefilling {} prompt tokens...\x1b[0m", prefill_tokens.len());
             let _ = io::stdout().flush();
-            let _ = backend.prefill(&prompt_tokens);
+            let _ = backend.prefill(prefill_tokens);
             let p_dur = t0.elapsed().as_secs_f64();
             let p_tok_s = if p_dur > 0.0 { prefill_tokens.len() as f64 / p_dur } else { 0.0 };
             println!("\x1b[90m done ({:.2}s | {:.1} tok/s)]\x1b[0m", p_dur, p_tok_s);
@@ -159,6 +165,7 @@ pub fn handle_chat(args: &[String]) {
             let is_eos = tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
+                || piece.contains("<|end_of_text|>")
                 || piece.contains("<|user|>")
                 || piece.contains("<|assistant|>");
 

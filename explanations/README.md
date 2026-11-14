@@ -76,8 +76,11 @@ explanations/
 ├── 10_vulkan_vram_moe_pipeline_and_quality_alignment/ # Release v0.0.1: Full VRAM Graph & Parity
 │   └── 01_full_vram_pipeline_and_quality_alignment.md # 100% VRAM Single-Submit, Fused MoE, FP16 KV-Cache & QK-Norm
 │
-└── 11_cross_vendor_vulkan_and_competitive_viability_battery/ # Cross-Vendor Vulkan 1.3 & Viability
-    └── 01_competitive_viability_and_cross_vendor_vulkan.md # 9-Stage Viability Battery, Zero CUDA, Roofline & Sparsity
+├── 11_cross_vendor_vulkan_and_competitive_viability_battery/ # Cross-Vendor Vulkan 1.3 & Viability
+│   └── 01_competitive_viability_and_cross_vendor_vulkan.md # 9-Stage Viability Battery, Zero CUDA, Roofline & Sparsity
+│
+└── 12_universal_model_generalization_and_zero_mock_mandate/ # Universal Generalization & Zero-Mock Directive
+    └── 01_generalization_and_zero_mock_architecture.md # Modulo-64 Silicon Rule, Dynamic Scaling Hyperparameters & VRC6 Specs
 ```
 
 ---
@@ -116,6 +119,7 @@ VersorC implements two distinct high-performance paths:
 | `09_aot_compiler_and_moe_tiering_unification/*` | **Current** — v6 autonomous `.vrc` container, AOT compiler, zero-GGUF execution |
 | `10_vulkan_vram_moe_pipeline_and_quality_alignment/*` | **Current** — Release v0.0.1: 100% VRAM single-submit graph, fused MoE, calibrated QK-Norm (66.8 tok/s) |
 | `11_cross_vendor_vulkan_and_competitive_viability_battery/*` | **Current** — Release v0.0.1: 9-stage competitive viability battery, 100% vendor-agnostic Vulkan 1.3 / SPIR-V execution (NVIDIA dGPU + AMD Radeon iGPU), 85.4 tok/s sustained decode (361.3 GB/s equivalent dense bandwidth), 5.02x Turn-2 prefix cache reuse, 0.705 J/tok (5,109 tok/Wh) |
+| `12_universal_model_generalization_and_zero_mock_mandate/*` | **Current** — Universal Generalization & Zero-Mock Engineering Mandate: Modulo-64 silicon rule, dynamic hyperparameter serialization in VRC6 headers (`embedding_scale`, `residual_scale`, `attention_scale`, `logit_scale`), generalized context budgeting, zero mock fallbacks |
 
 ---
 
