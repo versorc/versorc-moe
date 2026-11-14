@@ -80,6 +80,8 @@ impl Default for EndpointMonitorConfig {
     }
 }
 
+type RawHttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
 /// Sends a low-level HTTP/1.1 request via raw TCP and returns the headers and raw body.
 fn raw_http_request(
     host: &str,
@@ -89,7 +91,7 @@ fn raw_http_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+) -> Result<RawHttpResponse, String> {
     let addr = format!("{}:{}", host, port);
     let mut stream = TcpStream::connect_timeout(
         &addr
@@ -99,10 +101,17 @@ fn raw_http_request(
     )
     .map_err(|e| format!("TCP connection to {} failed: {}", addr, e))?;
 
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| e.to_string())?;
 
-    let mut req_str = format!("{} {} HTTP/1.1\r\nHost: {}:{}\r\n", method, path, host, port);
+    let mut req_str = format!(
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\n",
+        method, path, host, port
+    );
     for (k, v) in headers {
         req_str.push_str(&format!("{}: {}\r\n", k, v));
     }
@@ -113,27 +122,37 @@ fn raw_http_request(
     }
     req_str.push_str("Connection: close\r\n\r\n");
 
-    stream.write_all(req_str.as_bytes()).map_err(|e| format!("Write failed: {}", e))?;
+    stream
+        .write_all(req_str.as_bytes())
+        .map_err(|e| format!("Write failed: {}", e))?;
     if let Some(b) = body {
-        stream.write_all(b).map_err(|e| format!("Write body failed: {}", e))?;
+        stream
+            .write_all(b)
+            .map_err(|e| format!("Write body failed: {}", e))?;
     }
     stream.flush().map_err(|e| format!("Flush failed: {}", e))?;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).map_err(|e| format!("Failed to read status line: {}", e))?;
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("Failed to read status line: {}", e))?;
 
     let parts: Vec<&str> = status_line.split_whitespace().collect();
     if parts.len() < 2 {
         return Err(format!("Malformed HTTP status line: {:?}", status_line));
     }
-    let status_code: u16 = parts[1].parse().map_err(|e| format!("Invalid status code: {}", e))?;
+    let status_code: u16 = parts[1]
+        .parse()
+        .map_err(|e| format!("Invalid status code: {}", e))?;
 
     let mut resp_headers = Vec::new();
     let mut content_length: Option<usize> = None;
     loop {
         let mut header_line = String::new();
-        reader.read_line(&mut header_line).map_err(|e| format!("Header read failed: {}", e))?;
+        reader
+            .read_line(&mut header_line)
+            .map_err(|e| format!("Header read failed: {}", e))?;
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
@@ -151,16 +170,24 @@ fn raw_http_request(
     let mut resp_body = Vec::new();
     if let Some(cl) = content_length {
         resp_body.resize(cl, 0);
-        reader.read_exact(&mut resp_body).map_err(|e| format!("Read body exact failed: {}", e))?;
+        reader
+            .read_exact(&mut resp_body)
+            .map_err(|e| format!("Read body exact failed: {}", e))?;
     } else {
-        reader.read_to_end(&mut resp_body).map_err(|e| format!("Read body to end failed: {}", e))?;
+        reader
+            .read_to_end(&mut resp_body)
+            .map_err(|e| format!("Read body to end failed: {}", e))?;
     }
 
     Ok((status_code, resp_headers, resp_body))
 }
 
 /// Executes a health probe against GET /health and GET /v1/models.
-pub fn probe_endpoint_health(host: &str, port: u16, timeout: Duration) -> Result<(f64, String), String> {
+pub fn probe_endpoint_health(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(f64, String), String> {
     let t0 = Instant::now();
     let (code, _, _) = raw_http_request(host, port, "GET", "/health", &[], None, timeout)?;
     let rtt = t0.elapsed().as_secs_f64() * 1000.0;
@@ -169,7 +196,8 @@ pub fn probe_endpoint_health(host: &str, port: u16, timeout: Duration) -> Result
     }
 
     // Discover active model
-    let (m_code, _, m_body) = raw_http_request(host, port, "GET", "/v1/models", &[], None, timeout)?;
+    let (m_code, _, m_body) =
+        raw_http_request(host, port, "GET", "/v1/models", &[], None, timeout)?;
     let mut model_name = "unknown".to_string();
     if m_code == 200 {
         if let Ok(v) = serde_json::from_slice::<Value>(&m_body) {
@@ -212,13 +240,19 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
     // 3. Connect via low-level TCP
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let mut stream = TcpStream::connect_timeout(
-        &addr.parse().map_err(|e| format!("Invalid address {}: {}", addr, e))?,
+        &addr
+            .parse()
+            .map_err(|e| format!("Invalid address {}: {}", addr, e))?,
         cfg.timeout,
     )
     .map_err(|e| format!("Connect to {} failed: {}", addr, e))?;
 
-    stream.set_read_timeout(Some(cfg.timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(cfg.timeout)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(cfg.timeout))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(cfg.timeout))
+        .map_err(|e| e.to_string())?;
 
     let req_headers = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -226,13 +260,19 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
     );
 
     let t_send = Instant::now();
-    stream.write_all(req_headers.as_bytes()).map_err(|e| e.to_string())?;
-    stream.write_all(&payload_bytes).map_err(|e| e.to_string())?;
+    stream
+        .write_all(req_headers.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(&payload_bytes)
+        .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader.read_line(&mut status_line).map_err(|e| format!("Failed to read status: {}", e))?;
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("Failed to read status: {}", e))?;
 
     let parts: Vec<&str> = status_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -240,7 +280,10 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
     }
     metrics.http_status = parts[1].parse().unwrap_or(0);
     if metrics.http_status != 200 {
-        return Err(format!("HTTP {} from endpoint: {}", metrics.http_status, status_line));
+        return Err(format!(
+            "HTTP {} from endpoint: {}",
+            metrics.http_status, status_line
+        ));
     }
 
     // Read headers until double newline
@@ -252,13 +295,18 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
         if trimmed.is_empty() {
             break;
         }
-        if trimmed.to_lowercase().starts_with("content-type:") && trimmed.contains("text/event-stream") {
+        if trimmed.to_lowercase().starts_with("content-type:")
+            && trimmed.contains("text/event-stream")
+        {
             is_sse = true;
         }
     }
 
     if cfg.stream && !is_sse {
-        return Err("Requested stream=true but server did not return Content-Type: text/event-stream".to_string());
+        return Err(
+            "Requested stream=true but server did not return Content-Type: text/event-stream"
+                .to_string(),
+        );
     }
 
     if cfg.stream {
@@ -273,8 +321,7 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
                 break;
             }
             let trimmed = line.trim();
-            if trimmed.starts_with("data: ") {
-                let data = &trimmed[6..];
+            if let Some(data) = trimmed.strip_prefix("data: ") {
                 if data == "[DONE]" {
                     metrics.stream_protocol_ok = true;
                     break;
@@ -283,11 +330,13 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
                     if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
                         if let Some(first) = choices.first() {
                             if let Some(delta) = first.get("delta") {
-                                if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                                if let Some(content) = delta.get("content").and_then(|c| c.as_str())
+                                {
                                     let now = Instant::now();
                                     if first_token_instant.is_none() {
                                         first_token_instant = Some(now);
-                                        metrics.ttft_ms = now.duration_since(t_send).as_secs_f64() * 1000.0;
+                                        metrics.ttft_ms =
+                                            now.duration_since(t_send).as_secs_f64() * 1000.0;
                                     }
                                     token_instants.push(now);
                                     stream_buffer.push_str(content);
@@ -317,7 +366,10 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
             // Compute Inter-Token Latencies (ITLs)
             let mut itls = Vec::new();
             for i in 1..token_instants.len() {
-                let itl_ms = token_instants[i].duration_since(token_instants[i - 1]).as_secs_f64() * 1000.0;
+                let itl_ms = token_instants[i]
+                    .duration_since(token_instants[i - 1])
+                    .as_secs_f64()
+                    * 1000.0;
                 itls.push(itl_ms);
             }
 
@@ -328,7 +380,8 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
                 let mean = sum / itls.len() as f64;
                 metrics.mean_itl_ms = mean;
 
-                let var: f64 = itls.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / itls.len() as f64;
+                let var: f64 =
+                    itls.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / itls.len() as f64;
                 metrics.jitter_ms = var.sqrt();
             }
         } else if token_instants.len() == 1 {
@@ -352,10 +405,14 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
                 }
             }
             if let Some(usage) = v.get("usage") {
-                metrics.completion_tokens = usage.get("completion_tokens").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
+                metrics.completion_tokens = usage
+                    .get("completion_tokens")
+                    .and_then(|u| u.as_u64())
+                    .unwrap_or(0) as usize;
             }
             if metrics.total_time_ms > 0.0 && metrics.completion_tokens > 0 {
-                metrics.tokens_per_sec = metrics.completion_tokens as f64 / (metrics.total_time_ms / 1000.0);
+                metrics.tokens_per_sec =
+                    metrics.completion_tokens as f64 / (metrics.total_time_ms / 1000.0);
             }
         }
     }
@@ -364,7 +421,11 @@ pub fn run_endpoint_probe(cfg: &EndpointMonitorConfig) -> Result<EndpointProbeMe
 }
 
 /// Runs a formatted terminal benchmark probe against the target server endpoint.
-pub fn run_endpoint_audit(host: &str, port: u16, max_tokens: usize) -> Result<EndpointProbeMetrics, String> {
+pub fn run_endpoint_audit(
+    host: &str,
+    port: u16,
+    max_tokens: usize,
+) -> Result<EndpointProbeMetrics, String> {
     println!("\x1b[38;2;0;225;255m[AUDIT 18] Probing VersorC Server Endpoint at http://{}:{}/v1 ...\x1b[0m", host, port);
     let cfg = EndpointMonitorConfig {
         host: host.to_string(),
@@ -382,33 +443,70 @@ pub fn run_endpoint_audit(host: &str, port: u16, max_tokens: usize) -> Result<En
     println!("  VERSORC ENDPOINT BENCHMARK & PROTOCOL VERIFICATION REPORT");
     println!("\x1b[32m══════════════════════════════════════════════════════════════════════════════\x1b[0m");
     println!("  * Endpoint URL:         {}", metrics.endpoint_url);
-    println!("  * Server Status:        Online (HTTP {})", metrics.http_status);
+    println!(
+        "  * Server Status:        Online (HTTP {})",
+        metrics.http_status
+    );
     println!("  * Active Model:         {}", metrics.model_id);
     println!("  * Health Ping (RTT):    {:.2} ms", metrics.health_rtt_ms);
     println!("  * Time To First Token:  {:.2} ms (TTFT)", metrics.ttft_ms);
-    println!("  * Decode Throughput:    \x1b[1;32m{:.2} tokens/sec\x1b[0m", metrics.tokens_per_sec);
-    println!("  * Completion Tokens:    {} tokens generated", metrics.completion_tokens);
-    println!("  * Total Duration:       {:.2} ms ({:.2} s)", metrics.total_time_ms, metrics.total_time_ms / 1000.0);
-    println!("  * Inter-Token Latency:  mean={:.2} ms | min={:.2} ms | max={:.2} ms", metrics.mean_itl_ms, metrics.min_itl_ms, metrics.max_itl_ms);
+    println!(
+        "  * Decode Throughput:    \x1b[1;32m{:.2} tokens/sec\x1b[0m",
+        metrics.tokens_per_sec
+    );
+    println!(
+        "  * Completion Tokens:    {} tokens generated",
+        metrics.completion_tokens
+    );
+    println!(
+        "  * Total Duration:       {:.2} ms ({:.2} s)",
+        metrics.total_time_ms,
+        metrics.total_time_ms / 1000.0
+    );
+    println!(
+        "  * Inter-Token Latency:  mean={:.2} ms | min={:.2} ms | max={:.2} ms",
+        metrics.mean_itl_ms, metrics.min_itl_ms, metrics.max_itl_ms
+    );
     println!("  * Stream Jitter (std):  {:.2} ms", metrics.jitter_ms);
-    println!("  * SSE Wire Protocol:    {}", if metrics.stream_protocol_ok { "VALIDATED (data: [DONE] received)" } else { "INCOMPLETE" });
-    println!("  * Output Sample:\n    \"{}\"", metrics.sample_text.trim().replace('\n', "\n    "));
+    println!(
+        "  * SSE Wire Protocol:    {}",
+        if metrics.stream_protocol_ok {
+            "VALIDATED (data: [DONE] received)"
+        } else {
+            "INCOMPLETE"
+        }
+    );
+    println!(
+        "  * Output Sample:\n    \"{}\"",
+        metrics.sample_text.trim().replace('\n', "\n    ")
+    );
     println!("\x1b[32m══════════════════════════════════════════════════════════════════════════════\x1b[0m\n");
 
     Ok(metrics)
 }
 
 /// Continuous live monitoring loop that queries the endpoint at a fixed interval and displays real-time metrics.
-pub fn run_endpoint_live_monitor(host: &str, port: u16, interval_secs: u64, max_tokens: usize) -> Result<(), String> {
+pub fn run_endpoint_live_monitor(
+    host: &str,
+    port: u16,
+    interval_secs: u64,
+    max_tokens: usize,
+) -> Result<(), String> {
     println!("\x1b[2J\x1b[H"); // Clear screen
     println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[38;2;0;225;255m║  VERSORC REAL-TIME ENDPOINT & THROUGHPUT MONITOR (ISO 25010)                 ║\x1b[0m");
     println!("\x1b[38;2;0;225;255m║  Target: http://{:<16}:{:<5} | Interval: {:<2}s | Press [Ctrl+C] to Exit     ║\x1b[0m", host, port, interval_secs);
     println!("\x1b[38;2;0;225;255m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
 
-    println!("┌──────────┬────────┬──────────┬──────────┬──────────┬──────────┬──────────┬─────────┐");
-    println!("│ Time     │ Status │ Model    │ TTFT(ms) │ Tok/Sec  │ Tokens   │ Lat(ms)  │ Jitter  │");
-    println!("├──────────┼────────┼──────────┼──────────┼──────────┼──────────┼──────────┼─────────┤");
+    println!(
+        "┌──────────┬────────┬──────────┬──────────┬──────────┬──────────┬──────────┬─────────┐"
+    );
+    println!(
+        "│ Time     │ Status │ Model    │ TTFT(ms) │ Tok/Sec  │ Tokens   │ Lat(ms)  │ Jitter  │"
+    );
+    println!(
+        "├──────────┼────────┼──────────┼──────────┼──────────┼──────────┼──────────┼─────────┤"
+    );
 
     let cfg = EndpointMonitorConfig {
         host: host.to_string(),

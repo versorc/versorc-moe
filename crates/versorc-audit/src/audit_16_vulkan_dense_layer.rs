@@ -8,10 +8,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 use versorc_tiering::{
-    tri_attractor::VulkanTriAttractorPipeline,
-    vram_ash::DualGpuVulkanContext,
-    vram_dense_layer::VramDenseTransformerLayer,
-    vram_kv_cache::VramKvCacheAttentionPipeline,
+    tri_attractor::VulkanTriAttractorPipeline, vram_ash::DualGpuVulkanContext,
+    vram_dense_layer::VramDenseTransformerLayer, vram_kv_cache::VramKvCacheAttentionPipeline,
     vulkan_dense::VulkanDensePrimitivesPipeline,
 };
 
@@ -84,7 +82,8 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
     let norm_bytes = (d_model * std::mem::size_of::<f32>()) as u64;
     let total_weights_bytes = matrix_bytes * 4 + norm_bytes;
 
-    let (w_buf, w_mem, w_ptr_opt) = dev_ctx.allocate_device_local_buffer(total_weights_bytes, true)?;
+    let (w_buf, w_mem, w_ptr_opt) =
+        dev_ctx.allocate_device_local_buffer(total_weights_bytes, true)?;
     let w_ptr = w_ptr_opt.ok_or_else(|| "Failed to map dense weights buffer".to_string())?;
 
     let off_q = 0u64;
@@ -107,24 +106,47 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
         host_wv[i] = ((p * 0.7).sin() * 0.02) / (d_model as f32).sqrt();
         host_wo[i] = ((p * 1.1).cos() * 0.02) / (d_model as f32).sqrt();
     }
-    for i in 0..d_model {
-        host_norm[i] = 1.0 + ((i as f32 * 0.05).sin() * 0.1);
+    for (i, slot) in host_norm.iter_mut().enumerate() {
+        *slot = 1.0 + ((i as f32 * 0.05).sin() * 0.1);
     }
 
     unsafe {
-        std::ptr::copy_nonoverlapping(host_wq.as_ptr() as *const u8, w_ptr.add(off_q as usize), matrix_bytes as usize);
-        std::ptr::copy_nonoverlapping(host_wk.as_ptr() as *const u8, w_ptr.add(off_k as usize), matrix_bytes as usize);
-        std::ptr::copy_nonoverlapping(host_wv.as_ptr() as *const u8, w_ptr.add(off_v as usize), matrix_bytes as usize);
-        std::ptr::copy_nonoverlapping(host_wo.as_ptr() as *const u8, w_ptr.add(off_o as usize), matrix_bytes as usize);
-        std::ptr::copy_nonoverlapping(host_norm.as_ptr() as *const u8, w_ptr.add(off_norm as usize), norm_bytes as usize);
+        std::ptr::copy_nonoverlapping(
+            host_wq.as_ptr() as *const u8,
+            w_ptr.add(off_q as usize),
+            matrix_bytes as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            host_wk.as_ptr() as *const u8,
+            w_ptr.add(off_k as usize),
+            matrix_bytes as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            host_wv.as_ptr() as *const u8,
+            w_ptr.add(off_v as usize),
+            matrix_bytes as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            host_wo.as_ptr() as *const u8,
+            w_ptr.add(off_o as usize),
+            matrix_bytes as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            host_norm.as_ptr() as *const u8,
+            w_ptr.add(off_norm as usize),
+            norm_bytes as usize,
+        );
     }
-    println!("  * VRAM Dense Weights:     Pinned {:.2} MiB in GDDR6", total_weights_bytes as f64 / (1024.0 * 1024.0));
+    println!(
+        "  * VRAM Dense Weights:     Pinned {:.2} MiB in GDDR6",
+        total_weights_bytes as f64 / (1024.0 * 1024.0)
+    );
 
     // Input activation
     let mut x_in = vec![0.0f32; d_model];
-    for i in 0..d_model {
+    for (i, slot) in x_in.iter_mut().enumerate() {
         let p = i as f32 * 0.023 + 1.5;
-        x_in[i] = (p.sin() * 1.8) + ((p * 0.4).cos() * 0.6);
+        *slot = (p.sin() * 1.8) + ((p * 0.4).cos() * 0.6);
     }
 
     // ------------------------------------------------------------------------
@@ -202,18 +224,20 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
 
         // For token pos, K is cpu_k and V is cpu_v
         let mut scores = vec![0.0f32; pos + 1];
-        for t in 0..=pos {
+        for (t, score_slot) in scores.iter_mut().enumerate() {
             let mut dot = 0.0f32;
             if t == pos {
-                for j in 0..head_dim {
-                    dot += q_head[j] * cpu_k[qb + j];
+                for (j, &qj) in q_head.iter().enumerate() {
+                    dot += qj * cpu_k[qb + j];
                 }
             } else {
-                for j in 0..head_dim {
-                    dot += q_head[j] * (((t as f32 + (qb + j) as f32 * 0.1).sin() * 0.1) / (d_model as f32).sqrt());
+                for (j, &qj) in q_head.iter().enumerate() {
+                    dot += qj
+                        * (((t as f32 + (qb + j) as f32 * 0.1).sin() * 0.1)
+                            / (d_model as f32).sqrt());
                 }
             }
-            scores[t] = dot * scale;
+            *score_slot = dot * scale;
         }
 
         let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -224,15 +248,17 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
         }
         let inv_sum = 1.0 / sum;
 
-        for t in 0..=pos {
-            let p = scores[t] * inv_sum;
+        for (t, &score) in scores.iter().enumerate() {
+            let p = score * inv_sum;
             if t == pos {
                 for j in 0..head_dim {
                     cpu_ctx[qb + j] += p * cpu_v[qb + j];
                 }
             } else {
                 for j in 0..head_dim {
-                    cpu_ctx[qb + j] += p * (((t as f32 + (qb + j) as f32 * 0.2).cos() * 0.1) / (d_model as f32).sqrt());
+                    cpu_ctx[qb + j] += p
+                        * (((t as f32 + (qb + j) as f32 * 0.2).cos() * 0.1)
+                            / (d_model as f32).sqrt());
                 }
             }
         }
@@ -240,13 +266,13 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
 
     // 6. GEMV Wo & Residual Add
     let mut cpu_final = x_in.clone();
-    for row in 0..d_model {
+    for (row, out_slot) in cpu_final.iter_mut().enumerate() {
         let mut sum = 0.0f32;
         let base = row * d_model;
         for col in 0..d_model {
             sum += host_wo[base + col] * cpu_ctx[col];
         }
-        cpu_final[row] += sum;
+        *out_slot += sum;
     }
 
     // ------------------------------------------------------------------------
@@ -258,13 +284,25 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
 
     // Warmup
     let _ = layer.forward_dense_attention(
-        0, pos, &x_in,
+        0,
+        pos,
+        &x_in,
         norm_sub_buf,
-        w_buf, off_q, matrix_bytes,
-        w_buf, off_k, matrix_bytes,
-        w_buf, off_v, matrix_bytes,
-        w_buf, off_o, matrix_bytes,
-        0, rope_theta, is_neox,
+        w_buf,
+        off_q,
+        matrix_bytes,
+        w_buf,
+        off_k,
+        matrix_bytes,
+        w_buf,
+        off_v,
+        matrix_bytes,
+        w_buf,
+        off_o,
+        matrix_bytes,
+        0,
+        rope_theta,
+        is_neox,
     )?;
 
     // Benchmark 10 iterations
@@ -273,13 +311,25 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
     let mut gpu_final = Vec::new();
     for _ in 0..iters {
         gpu_final = layer.forward_dense_attention(
-            0, pos, &x_in,
+            0,
+            pos,
+            &x_in,
             norm_sub_buf,
-            w_buf, off_q, matrix_bytes,
-            w_buf, off_k, matrix_bytes,
-            w_buf, off_v, matrix_bytes,
-            w_buf, off_o, matrix_bytes,
-            0, rope_theta, is_neox,
+            w_buf,
+            off_q,
+            matrix_bytes,
+            w_buf,
+            off_k,
+            matrix_bytes,
+            w_buf,
+            off_v,
+            matrix_bytes,
+            w_buf,
+            off_o,
+            matrix_bytes,
+            0,
+            rope_theta,
+            is_neox,
         )?;
     }
     let dense_layer_latency_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / (iters as f64);
@@ -298,10 +348,18 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
 
     println!("  * Dense Block Max Abs Error:   {:.2e}", max_err);
     println!("  * Dense Block Mean Abs Error:  {:.2e}", mean_err);
-    println!("  * Dense Block Total Latency:   {:.2} µs ({:.2} ms)", dense_layer_latency_us, dense_layer_latency_us / 1000.0);
+    println!(
+        "  * Dense Block Total Latency:   {:.2} µs ({:.2} ms)",
+        dense_layer_latency_us,
+        dense_layer_latency_us / 1000.0
+    );
     println!(
         "  * Dense Block Parity Status:   {}",
-        if layer_passed { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" }
+        if layer_passed {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     // Clean up temporary weights buffer
@@ -317,7 +375,11 @@ pub fn run_audit_16_vulkan_dense_layer() -> Result<VulkanDenseLayerAuditReport, 
     let all_passed = layer_passed;
     println!(
         "\n\x1b[1m=== AUDIT 16 OVERALL RESULT: {} ===\x1b[0m\n",
-        if all_passed { "\x1b[32m100% VRAM DENSE BLOCK CERTIFIED (PASS)\x1b[0m" } else { "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m" }
+        if all_passed {
+            "\x1b[32m100% VRAM DENSE BLOCK CERTIFIED (PASS)\x1b[0m"
+        } else {
+            "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m"
+        }
     );
 
     Ok(VulkanDenseLayerAuditReport {

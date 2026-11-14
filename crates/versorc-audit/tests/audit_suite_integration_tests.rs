@@ -62,14 +62,17 @@ fn test_audit_03_measures_heap_delta_on_a_real_container() {
         assert!(rep.sub_tensors_audited > 0);
         assert!(rep.measured_speedup_sequential_vs_strided > 1.0);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        assert!(rep.heap_calls_measured > 0, "mallinfo2 measurement did not run");
+        assert!(
+            rep.heap_calls_measured > 0,
+            "mallinfo2 measurement did not run"
+        );
     }
 }
 
 #[test]
 fn test_audit_04_is_labelled_synthetic_and_cannot_pass() {
-    let rep = audit_04_puf_resonance::run_puf_resonance_audit(50)
-        .expect("PUF resonance audit failed");
+    let rep =
+        audit_04_puf_resonance::run_puf_resonance_audit(50).expect("PUF resonance audit failed");
     assert_eq!(rep.data_source, provenance::DataSource::Synthetic);
     assert!(!rep.passed_resonance_boundary);
     assert!(rep.std_dev_hamming_geometric_centroid > 5.0);
@@ -93,9 +96,11 @@ fn test_audit_05_has_no_vacuous_pass_and_no_hardcoded_architecture() {
 
 #[test]
 fn test_audit_06_breakeven_has_no_floor() {
-    let rep = audit_06_symbiosis::run_symbiosis_audit(100_000)
-        .expect("Symbiosis audit failed");
-    println!("Measured bypass latency: {:.2} ns", rep.inactive_bypass_latency_ns);
+    let rep = audit_06_symbiosis::run_symbiosis_audit(100_000).expect("Symbiosis audit failed");
+    println!(
+        "Measured bypass latency: {:.2} ns",
+        rep.inactive_bypass_latency_ns
+    );
     // Allow up to 30 ns in unoptimized debug build, < 2.0 ns in release
     assert!(rep.inactive_bypass_latency_ns < 50.0);
     // No `.max(1.01)` floor: the analytical ratio must be free to fall below 1.
@@ -110,8 +115,7 @@ fn test_audit_06_breakeven_has_no_floor() {
 // this stays opt-in: `cargo test -p versorc-audit -- --ignored`.
 #[ignore = "full model battery, tens of minutes in a debug build"]
 fn test_full_diagnostic_battery() {
-    let rep = run_full_audit_suite::<&Path, &Path>(None, None)
-        .expect("Full audit suite failed");
+    let rep = run_full_audit_suite::<&Path, &Path>(None, None).expect("Full audit suite failed");
     assert!(rep.fidelity.evaluated_layers > 0);
     assert!(rep.zero_alloc.sub_tensors_audited > 0);
     assert!(rep.symbiosis.inactive_bypass_latency_ns < 50.0);
@@ -119,9 +123,9 @@ fn test_full_diagnostic_battery() {
 
 #[test]
 fn test_silicon_mechanisms_integration() {
-    use versorc_core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
-    use versorc_runtime::PufNcoRouter;
     use versorc_bridge_ffi::AsyncExecutionCoordinator;
+    use versorc_core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
+    use versorc_core::archive_legacy::nco_router::PufNcoRouter;
 
     // 1. PufNcoRouter 64B alignment & Hull-Dobell guarantee
     assert_eq!(std::mem::size_of::<PufNcoRouter>(), 64);
@@ -149,8 +153,8 @@ fn test_silicon_mechanisms_integration() {
 
 #[test]
 fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
-    use versorc_core::hal::vulkan::*;
     use versorc_bridge_ffi::AsyncExecutionCoordinator;
+    use versorc_core::hal::vulkan::*;
 
     // 1. Validate SPIR-V shader binary integrity (Magic number 0x07230203)
     assert!(HOT_STRATUM_SPIRV.len() > 16);
@@ -175,7 +179,10 @@ fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
 
     // 4. Physical GPU Probe (Vulkan Loader & Physical Devices)
     let devices = VulkanMemoryHostImporter::enumerate_devices();
-    println!("Physical Vulkan Devices detected on host: {}", devices.len());
+    println!(
+        "Physical Vulkan Devices detected on host: {}",
+        devices.len()
+    );
     for dev in &devices {
         println!(
             "  * [Device {}] {} (Vendor: {} | Wave{})",
@@ -252,7 +259,10 @@ fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
         assert!(
             diff < 1e-5,
             "Reconciliation error at index {}: out={}, ref={}, diff={}",
-            j, y_out[j], y_ref[j], diff
+            j,
+            y_out[j],
+            y_ref[j],
+            diff
         );
     }
 }
@@ -276,14 +286,14 @@ fn test_audit_07_thermal_governor_silicon_safeguards() {
     if governor.is_dgpu_available() {
         if let Some(dgpu_temp) = telemetry.dgpu_temp_c {
             assert!(
-                dgpu_temp >= 15.0 && dgpu_temp <= 105.0,
+                (15.0..=105.0).contains(&dgpu_temp),
                 "dGPU temperature out of physical bounds: {} °C",
                 dgpu_temp
             );
         }
         if let Some(dgpu_power) = telemetry.dgpu_power_w {
             assert!(
-                dgpu_power >= 0.0 && dgpu_power <= 200.0,
+                (0.0..=200.0).contains(&dgpu_power),
                 "dGPU power out of physical bounds: {} W",
                 dgpu_power
             );
@@ -292,7 +302,10 @@ fn test_audit_07_thermal_governor_silicon_safeguards() {
 
     // 4. Integrated GPU audit (AMD Radeon 680M if present)
     if governor.is_igpu_available() {
-        assert!(telemetry.igpu_temp_c.is_some(), "iGPU temp missing despite amdgpu sysfs");
+        assert!(
+            telemetry.igpu_temp_c.is_some(),
+            "iGPU temp missing despite amdgpu sysfs"
+        );
     }
 
     // 5. Audit Anti-TDR Watchdog Deadline
@@ -317,7 +330,8 @@ fn test_audit_08_multitier_gap_topology_optimizer() {
     };
 
     // 1. Audit Hardware Memory Topologies
-    let mut laptop_topo = HardwareMemoryTopology::from_profile_name("dgpu-laptop", Some(512 * 1024 * 1024)).unwrap();
+    let mut laptop_topo =
+        HardwareMemoryTopology::from_profile_name("dgpu-laptop", Some(512 * 1024 * 1024)).unwrap();
     assert_eq!(laptop_topo.name, "dgpu-laptop");
     assert_eq!(laptop_topo.tiers.len(), 2);
     assert_eq!(laptop_topo.tiers[0].capacity_bytes, 512 * 1024 * 1024);
@@ -406,15 +420,19 @@ fn test_audit_08_multitier_gap_topology_optimizer() {
 //   cargo test -p versorc-audit --release test_audit_09 -- --ignored
 #[ignore = "multi-prompt 128-token generation + sparsity sweep; release-only"]
 fn test_audit_09_throughput_frontier() {
-    let rep = audit_09_throughput_frontier::run_throughput_frontier_audit::<&Path, &Path>(None, None)
-        .expect("Throughput frontier audit failed");
+    let rep =
+        audit_09_throughput_frontier::run_throughput_frontier_audit::<&Path, &Path>(None, None)
+            .expect("Throughput frontier audit failed");
     assert!(rep.d_model > 0);
     assert!(rep.total_layers > 0);
     assert!(rep.stages.len() >= 4);
     assert!(rep.ffn_latency_per_layer_us > 0.0);
     assert!(rep.ffn_throughput_tok_s > 0.0);
     assert!(rep.all_passed, "Audit 09 stages did not all pass");
-    assert!(Path::new(&rep.log_file_path).exists(), "Audit 09 log file was not generated");
+    assert!(
+        Path::new(&rep.log_file_path).exists(),
+        "Audit 09 log file was not generated"
+    );
 }
 
 #[test]
@@ -484,10 +502,16 @@ fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
 
     let dt = (1.0f32 + (alpha_val + dt_bias).exp()).ln();
     let decay = (dt * a_val).exp().clamp(0.0, 1.0);
-    assert!(decay > 0.0 && decay < 1.0, "Decay factor must be bounded strictly inside (0, 1)");
+    assert!(
+        decay > 0.0 && decay < 1.0,
+        "Decay factor must be bounded strictly inside (0, 1)"
+    );
 
     let write_gate = 1.0 / (1.0 + (-beta_val).exp());
-    assert!(write_gate > 0.0 && write_gate < 1.0, "Write gate must be strictly inside (0, 1)");
+    assert!(
+        write_gate > 0.0 && write_gate < 1.0,
+        "Write gate must be strictly inside (0, 1)"
+    );
 
     for _step in 0..100 {
         // A. Decay memory
@@ -558,13 +582,8 @@ fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
             "Physical Qwen3.5 model must be detected as Qwen35"
         );
 
-        let (ops, states, rope) = ArchitectureBuilder::build_layers(
-            &detected_arch,
-            32,
-            4096,
-            &reader,
-            2048,
-        );
+        let (ops, states, rope) =
+            ArchitectureBuilder::build_layers(&detected_arch, 32, 4096, &reader, 2048);
 
         assert_eq!(ops.len(), 32);
         assert_eq!(states.len(), 32);
@@ -590,12 +609,13 @@ fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
             }
         }
 
-        assert_eq!(attention_count, 8, "Expected exactly 8 Full Attention layers");
+        assert_eq!(
+            attention_count, 8,
+            "Expected exactly 8 Full Attention layers"
+        );
         assert_eq!(mamba_count, 24, "Expected exactly 24 Mamba SSM layers");
         println!(
             "[AUDIT 10 CERTIFIED] Physical Qwen3.5 Hybrid Ratio: 3:1 (24 Mamba SSM : 8 GQA Attention)"
         );
     }
 }
-
-

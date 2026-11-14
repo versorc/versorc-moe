@@ -63,13 +63,16 @@ impl HardwareProfiler {
                 let type_str = fs::read_to_string(path.join("type")).unwrap_or_default();
                 let level_str = fs::read_to_string(path.join("level")).unwrap_or_default();
                 let size_str = fs::read_to_string(path.join("size")).unwrap_or_default();
-                let line_str = fs::read_to_string(path.join("coherency_line_size")).unwrap_or_default();
+                let line_str =
+                    fs::read_to_string(path.join("coherency_line_size")).unwrap_or_default();
 
                 let level: u32 = level_str.trim().parse().unwrap_or(0);
                 let bytes = Self::parse_size_bytes(size_str.trim());
 
                 if let Ok(l) = line_str.trim().parse::<usize>() {
-                    if l > 0 { line_size = l; }
+                    if l > 0 {
+                        line_size = l;
+                    }
                 }
 
                 match level {
@@ -118,7 +121,7 @@ impl HardwareProfiler {
 
         let mut checksum: u64 = 0;
         for _ in 0..ITERATIONS {
-            for chunk in slice.chunks_exact(64) {
+            for chunk in slice.as_chunks::<64>().0 {
                 let val = unsafe { *(chunk.as_ptr() as *const u64) };
                 checksum = checksum.wrapping_add(val);
             }
@@ -146,8 +149,10 @@ impl HardwareProfiler {
                 if let Ok(vendor) = fs::read_to_string(path.join("vendor")) {
                     // NVIDIA Vendor ID 0x10de
                     if vendor.trim().to_lowercase().contains("0x10de") {
-                        let speed_str = fs::read_to_string(path.join("current_link_speed")).unwrap_or_default();
-                        let width_str = fs::read_to_string(path.join("current_link_width")).unwrap_or_default();
+                        let speed_str =
+                            fs::read_to_string(path.join("current_link_speed")).unwrap_or_default();
+                        let width_str =
+                            fs::read_to_string(path.join("current_link_width")).unwrap_or_default();
                         let lanes = width_str.trim().parse::<f64>().unwrap_or(8.0);
                         let (gt_s, ratio) = if speed_str.contains("32.0") {
                             (32.0, 128.0 / 130.0)
@@ -167,7 +172,10 @@ impl HardwareProfiler {
 
         // 2. Query GPU VRAM via nvidia-smi if available
         if let Ok(output) = Command::new("nvidia-smi")
-            .args(["--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"])
+            .args([
+                "--query-gpu=memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ])
             .output()
         {
             if output.status.success() {
@@ -175,7 +183,9 @@ impl HardwareProfiler {
                 if let Some(first_line) = out_str.lines().next() {
                     let parts: Vec<&str> = first_line.split(',').map(|s| s.trim()).collect();
                     if parts.len() >= 2 {
-                        if let (Ok(tot_mb), Ok(free_mb)) = (parts[0].parse::<usize>(), parts[1].parse::<usize>()) {
+                        if let (Ok(tot_mb), Ok(free_mb)) =
+                            (parts[0].parse::<usize>(), parts[1].parse::<usize>())
+                        {
                             vram_tot = tot_mb * 1024 * 1024;
                             vram_free = free_mb * 1024 * 1024;
                         }

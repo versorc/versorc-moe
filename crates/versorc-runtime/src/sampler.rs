@@ -95,7 +95,7 @@ pub fn apply_repetition_penalty(logits: &mut [f32], recent_tokens: &[u32], penal
 }
 
 /// Applies repetition, frequency, and presence penalty to logits in-place.
-/// 
+///
 /// 1. Base Repetition Penalty (CTRL / llama.cpp):
 ///    Each distinct token in the last 128 positions is scaled by `repetition_penalty` once.
 /// 2. Frequency & Presence Penalty (OpenAI API / vLLM):
@@ -162,7 +162,7 @@ pub fn apply_advanced_penalties(
 /// DRY (Don't Repeat Yourself) sequence loop breaker.
 /// Detects when the current suffix of generated tokens matches a previous phrase of length
 /// `min_len >= 6`, and progressively penalizes the token that would verbatim continue the loop.
-/// 
+///
 /// Unlike crude 4-gram bans (which destroy morphology like "de la " in Spanish), DRY only activates
 /// on long syntactic phrases (>= 6 tokens), specifically eradicating numbered list repetition loops
 /// (e.g., "7. Implement additional functions... 8. Implement additional functions...").
@@ -197,14 +197,12 @@ pub fn apply_dry_sequence_penalty(
         }
 
         for i in 0..=preceding.len() - k {
-            if &preceding[i..i + k] == suffix {
-                if i + k < preceding.len() {
-                    let next_tok = preceding[i + k] as usize;
-                    if next_tok < logits.len() {
-                        longest_match = k;
-                        forbidden_token = Some(next_tok);
-                        break;
-                    }
+            if &preceding[i..i + k] == suffix && i + k < preceding.len() {
+                let next_tok = preceding[i + k] as usize;
+                if next_tok < logits.len() {
+                    longest_match = k;
+                    forbidden_token = Some(next_tok);
+                    break;
                 }
             }
         }
@@ -391,7 +389,11 @@ mod tests {
         apply_dry_sequence_penalty(&mut logits, &history, 6, 4.0);
 
         // Token 99 must be damped, while other tokens remain at 5.0
-        assert!(logits[99] < 1.1, "Token 99 should be suppressed by DRY, got {}", logits[99]);
+        assert!(
+            logits[99] < 1.1,
+            "Token 99 should be suppressed by DRY, got {}",
+            logits[99]
+        );
         assert_eq!(logits[98], 5.0);
         assert_eq!(logits[100], 5.0);
     }
@@ -413,7 +415,7 @@ mod tests {
         let mut rng = FastRng::new(12345);
         for _ in 0..100 {
             let f = rng.next_f32();
-            assert!(f >= 0.0 && f < 1.0, "Float {} must be in [0.0, 1.0)", f);
+            assert!((0.0..1.0).contains(&f), "Float {} must be in [0.0, 1.0)", f);
         }
     }
 }

@@ -53,7 +53,11 @@ impl ThpDramArena {
         #[cfg(target_os = "linux")]
         unsafe {
             const MADV_HUGEPAGE: i32 = 14;
-            let _ = libc::madvise(ptr.as_ptr() as *mut libc::c_void, aligned_cap, MADV_HUGEPAGE);
+            let _ = libc::madvise(
+                ptr.as_ptr() as *mut libc::c_void,
+                aligned_cap,
+                MADV_HUGEPAGE,
+            );
         }
 
         Ok(Self {
@@ -73,7 +77,10 @@ impl ThpDramArena {
     }
 
     pub fn slice(&self, offset: usize, len: usize) -> Result<&[u8], String> {
-        if offset.checked_add(len).map_or(true, |end| end > self.capacity) {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.capacity)
+        {
             return Err("arena slice out of bounds".into());
         }
         // SAFETY: bounds checked against `self.capacity`.
@@ -81,7 +88,10 @@ impl ThpDramArena {
     }
 
     pub fn slice_mut(&mut self, offset: usize, len: usize) -> Result<&mut [u8], String> {
-        if offset.checked_add(len).map_or(true, |end| end > self.capacity) {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > self.capacity)
+        {
             return Err("arena slice_mut out of bounds".into());
         }
         // SAFETY: exclusive `&mut self` and bounds checked.
@@ -91,7 +101,10 @@ impl ThpDramArena {
     /// Demotes a sub-region to zram (`MADV_PAGEOUT`) or releases physical pages (`MADV_DONTNEED`).
     pub fn apply_cooling_advice(&self, offset: usize, len: usize, target: MemoryTier) {
         #[cfg(target_os = "linux")]
-        if offset.checked_add(len).map_or(false, |end| end <= self.capacity) {
+        if offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.capacity)
+        {
             const MADV_DONTNEED: i32 = 4;
             const MADV_COLD: i32 = 20;
             const MADV_PAGEOUT: i32 = 21;

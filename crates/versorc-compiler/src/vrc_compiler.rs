@@ -1,4 +1,3 @@
-#![allow(deprecated)]
 // ============================================================================
 // VERSORC-COMPILER: AOT COMPILER FOR .VRC UNIFIED CONTAINER
 // License: Apache-2.0
@@ -14,23 +13,23 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
-use versorc_core::math::ip_rht::IpRht;
-use versorc_core::quant::{
-    quantize_2bit_rows, quantize_activation_blocks, quantize_int4_rows,
-    saxpy_int4_nibbles, u2_dot_blocks_w, unpack_2bit_row,
+use crate::ridge::AnalyticRidgeSolver;
+use crate::tiering_solver::{
+    compute_dynamic_activation_impact, solve_optimal_tiering, NeuronTieringProfile,
 };
 use versorc_core::gguf::{
     dequantize_tensor_chunk_into, is_expert_tensor, quantize_asym64_refined, GgufMmapTensorReader,
+};
+use versorc_core::math::ip_rht::IpRht;
+use versorc_core::quant::{
+    quantize_2bit_rows, quantize_activation_blocks, quantize_int4_rows, saxpy_int4_nibbles,
+    u2_dot_blocks_w, unpack_2bit_row,
 };
 use versorc_core::vrc::{
     align_to_64, VrcColdPayloadHeader, VrcFileWriter, VrcHeader, VrcLayerPayload,
     VrcMoeExpertPayload, VrcMoeLayerPayload, COLD_ENCODING_INT8_2BIT_INT4, HOT_BLOCK_MAGIC,
     HOT_HEADER_BYTES, HOT_LAYOUT_INT4, VRC_EXPERT_FORMAT_ASYM64, VRC_FLAG_MOE, VRC_MAGIC,
     VRC_ROTATION_SEED, VRC_VERSION,
-};
-use crate::ridge::AnalyticRidgeSolver;
-use crate::tiering_solver::{
-    compute_dynamic_activation_impact, solve_optimal_tiering, NeuronTieringProfile,
 };
 
 #[inline(always)]
@@ -65,7 +64,9 @@ fn load_layer_matrix(
         let start = r * bytes_per_row;
         let end = start + bytes_per_row;
         let mut row = vec![0.0f32; cols];
-        if dequantize_tensor_chunk_into(info.tensor_type, &bytes[start..end], cols, &mut row).is_err() {
+        if dequantize_tensor_chunk_into(info.tensor_type, &bytes[start..end], cols, &mut row)
+            .is_err()
+        {
             return None;
         }
         mat[r * cols..(r + 1) * cols].copy_from_slice(&row);
@@ -113,7 +114,9 @@ impl VrcCompiler {
         output_vrc: Q,
         codec_mode: crate::autonomous_compiler::VrcCodecMode,
     ) -> Result<(), String> {
-        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(input_gguf, output_vrc, codec_mode)
+        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(
+            input_gguf, output_vrc, codec_mode,
+        )
     }
 
     pub fn compile_from_gguf<P: AsRef<Path>, Q: AsRef<Path>>(
@@ -143,7 +146,7 @@ impl VrcCompiler {
 
         let (mut total_layers, d_model, d_ff) = gguf.infer_model_architecture();
 
-        for (name, _) in &gguf.tensors {
+        for name in gguf.tensors.keys() {
             if let Some(pos) = name.find("blk.") {
                 let rest = &name[pos + 4..];
                 if let Some(dot) = rest.find('.') {
@@ -159,14 +162,19 @@ impl VrcCompiler {
             total_layers = total_layers.min(limit);
         }
 
-        println!("  * Inferred Arch:    L={} (of {} total in GGUF), d_model={}, d_ff={}", total_layers, model_full_layers, d_model, d_ff);
+        println!(
+            "  * Inferred Arch:    L={} (of {} total in GGUF), d_model={}, d_ff={}",
+            total_layers, model_full_layers, d_model, d_ff
+        );
 
         let is_moe = gguf
             .tensors
             .keys()
             .any(|k| is_expert_tensor(k) || k.contains("ffn_gate_inp"));
         if is_moe {
-            println!("  * Architecture:     Mixture-of-Experts (MoE Ahead-of-Time Crystallization)");
+            println!(
+                "  * Architecture:     Mixture-of-Experts (MoE Ahead-of-Time Crystallization)"
+            );
             return Self::compile_moe_from_gguf(
                 &gguf,
                 output_vrc,
@@ -178,7 +186,7 @@ impl VrcCompiler {
             );
         }
 
-        let num_clusters = (d_ff + options.cluster_size - 1) / options.cluster_size;
+        let num_clusters = d_ff.div_ceil(options.cluster_size);
         if !(0.0..=Self::MAX_HOT_RATIO).contains(&options.hot_ratio) {
             return Err(format!(
                 "hot_ratio {} is outside [0.0, {}]: above the ceiling the container stops being \
@@ -189,22 +197,27 @@ impl VrcCompiler {
         }
         let default_hot_count = (d_ff as f32 * options.hot_ratio).round() as usize;
         let default_cold_count = d_ff - default_hot_count;
-        let default_cold_clusters = (default_cold_count + options.cluster_size - 1) / options.cluster_size;
+        let default_cold_clusters = default_cold_count.div_ceil(options.cluster_size);
 
-        let dynamic_hot_indices: Option<Vec<Vec<usize>>> = if let Some(ref topology) = options.hardware_topology {
-            println!("  * Hardware Topology: {} (Multi-Tier ILP GAP Mode)", topology.name);
+        let dynamic_hot_indices: Option<Vec<Vec<usize>>> = if let Some(ref topology) =
+            options.hardware_topology
+        {
+            println!(
+                "  * Hardware Topology: {} (Multi-Tier ILP GAP Mode)",
+                topology.name
+            );
             let n_probes = (d_model / 2).clamp(128, 512);
             let mut rng = ChaCha8Rng::seed_from_u64(0xFEED_FACE_CAFE);
             let mut manifold_probes = Vec::with_capacity(n_probes);
             for _ in 0..n_probes {
                 use rand::Rng;
                 let mut v = vec![0.0f32; d_model];
-                for j in 0..d_model {
-                    v[j] = rng.gen_range(-1.0f32..1.0f32);
+                for elem in &mut v {
+                    *elem = rng.gen_range(-1.0f32..1.0f32);
                 }
                 let norm: f32 = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
-                for j in 0..d_model {
-                    v[j] /= norm;
+                for elem in &mut v {
+                    *elem /= norm;
                 }
                 manifold_probes.push(v);
             }
@@ -230,7 +243,11 @@ impl VrcCompiler {
                             d_col[j] = down[j * d_ff + i];
                         }
                         let impact = compute_dynamic_activation_impact(
-                            d_model, g_row, u_row, &d_col, &manifold_probes,
+                            d_model,
+                            g_row,
+                            u_row,
+                            &d_col,
+                            &manifold_probes,
                         );
                         all_profiles.push(NeuronTieringProfile {
                             neuron_idx: i,
@@ -246,8 +263,13 @@ impl VrcCompiler {
 
             let gpu_tier = topology.tiers.iter().find(|t| t.is_local_to_gpu);
             let raw_vram_budget = gpu_tier.map(|t| t.capacity_bytes).unwrap_or(usize::MAX);
-            let effective_vram_budget = if model_full_layers > 0 && total_layers < model_full_layers && raw_vram_budget < usize::MAX / 2 {
-                let scaled = ((raw_vram_budget as f64) * (total_layers as f64 / model_full_layers as f64)).round() as usize;
+            let effective_vram_budget = if model_full_layers > 0
+                && total_layers < model_full_layers
+                && raw_vram_budget < usize::MAX / 2
+            {
+                let scaled = ((raw_vram_budget as f64)
+                    * (total_layers as f64 / model_full_layers as f64))
+                    .round() as usize;
                 println!("  * Proportional VRAM Budget: {} MB scaled to {:.2} MB for {}/{} compiled layers",
                     raw_vram_budget / (1024 * 1024),
                     scaled as f64 / (1024.0 * 1024.0),
@@ -259,7 +281,13 @@ impl VrcCompiler {
                 raw_vram_budget
             };
 
-            let solution = solve_optimal_tiering(all_profiles, effective_vram_budget, total_layers, d_ff, 0.05);
+            let solution = solve_optimal_tiering(
+                all_profiles,
+                effective_vram_budget,
+                total_layers,
+                d_ff,
+                0.05,
+            );
             println!("  * ILP GAP Allocation: Allocated VRAM: {:.2} MB across {} hot neurons (mean per layer: {:.1})",
                 solution.total_vram_allocated_bytes as f64 / (1024.0 * 1024.0),
                 solution.total_hot_neurons,
@@ -283,7 +311,10 @@ impl VrcCompiler {
             None
         };
 
-        println!("  * Crystallizing {} layers in parallel with Rayon...", total_layers);
+        println!(
+            "  * Crystallizing {} layers in parallel with Rayon...",
+            total_layers
+        );
 
         let layer_payloads: Result<Vec<VrcLayerPayload>, String> = (0..total_layers)
             .into_par_iter()
@@ -327,8 +358,11 @@ impl VrcCompiler {
             .map_err(|e| format!("Failed to write .vrc container: {}", e))?;
 
         let elapsed = t_start.elapsed();
-        println!("\nCrystallization complete in {:.2}s. Output: {}",
-            elapsed.as_secs_f64(), output_vrc.as_ref().display());
+        println!(
+            "\nCrystallization complete in {:.2}s. Output: {}",
+            elapsed.as_secs_f64(),
+            output_vrc.as_ref().display()
+        );
 
         Ok(())
     }
@@ -353,17 +387,19 @@ impl VrcCompiler {
             .expert_shape(first_expert_name)
             .ok_or_else(|| format!("Invalid expert shape for {}", first_expert_name))?;
 
-        let d_ff_exp = if in_dims == d_model { out_dims } else { in_dims };
+        let d_ff_exp = if in_dims == d_model {
+            out_dims
+        } else {
+            in_dims
+        };
         let arch = gguf.get_architecture().unwrap_or_default();
         let get_u32_meta = |key: &str| -> Option<usize> {
-            gguf.metadata
-                .get(key)
-                .and_then(|v| match v {
-                    versorc_core::GgufMetadataValue::Uint32(u) => Some(*u as usize),
-                    versorc_core::GgufMetadataValue::Uint64(u) => Some(*u as usize),
-                    versorc_core::GgufMetadataValue::Int32(i) => Some(*i as usize),
-                    _ => None,
-                })
+            gguf.metadata.get(key).and_then(|v| match v {
+                versorc_core::GgufMetadataValue::Uint32(u) => Some(*u as usize),
+                versorc_core::GgufMetadataValue::Uint64(u) => Some(*u as usize),
+                versorc_core::GgufMetadataValue::Int32(i) => Some(*i as usize),
+                _ => None,
+            })
         };
 
         let top_k = get_u32_meta(&format!("{}.expert_used_count", arch))
@@ -473,7 +509,11 @@ impl VrcCompiler {
                         p.extend_from_slice(&u_asym);
                         p.extend_from_slice(&d_asym);
 
-                        let d_ff_dense = if g_info.dims.len() > 1 { g_info.dims[1] as u32 } else { g_info.dims[0] as u32 };
+                        let d_ff_dense = if g_info.dims.len() > 1 {
+                            g_info.dims[1] as u32
+                        } else {
+                            g_info.dims[0] as u32
+                        };
 
                         return Ok(VrcMoeLayerPayload {
                             layer_idx: l as u32,
@@ -487,7 +527,10 @@ impl VrcCompiler {
                             experts: Vec::new(),
                         });
                     } else {
-                        return Err(format!("Layer {}: Missing both {} and {}", l, gate_name, dg_name));
+                        return Err(format!(
+                            "Layer {}: Missing both {} and {}",
+                            l, gate_name, dg_name
+                        ));
                     }
                 }
 
@@ -680,6 +723,7 @@ impl VrcCompiler {
     /// being meaningfully smaller than the source Q4_K_M FFN tensors.
     const MAX_HOT_RATIO: f32 = 1.0;
 
+    #[allow(deprecated, clippy::too_many_arguments)]
     fn compile_single_layer(
         l: usize,
         total_layers: usize,
@@ -745,9 +789,18 @@ impl VrcCompiler {
                 neuron_energies.push((i, e));
             }
 
-            neuron_energies.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let hot: Vec<usize> = neuron_energies.iter().take(hot_count).map(|&(i, _)| i).collect();
-            let cold: Vec<usize> = neuron_energies.iter().skip(hot_count).map(|&(i, _)| i).collect();
+            neuron_energies
+                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let hot: Vec<usize> = neuron_energies
+                .iter()
+                .take(hot_count)
+                .map(|&(i, _)| i)
+                .collect();
+            let cold: Vec<usize> = neuron_energies
+                .iter()
+                .skip(hot_count)
+                .map(|&(i, _)| i)
+                .collect();
             (hot, cold)
         };
 
@@ -777,14 +830,18 @@ impl VrcCompiler {
                 options.cluster_size,
             );
             let result = partitioner.partition(&signatures);
-            result.permutation_indices.iter().map(|&p_idx| cold_indices[p_idx]).collect()
+            result
+                .permutation_indices
+                .iter()
+                .map(|&p_idx| cold_indices[p_idx])
+                .collect()
         } else {
             cold_indices
         };
 
         let hot_count = hot_indices.len();
         let cold_count = cold_indices.len();
-        let cold_clusters = (cold_count + options.cluster_size - 1) / options.cluster_size;
+        let cold_clusters = cold_count.div_ceil(options.cluster_size);
 
         // 2. Hot stratum: symmetric per-row INT8 (8.02 bpw) instead of FP16 (16 bpw).
         //    Layout: [magic u32][n_hot u32][d_model u32][flags u32]
@@ -794,7 +851,7 @@ impl VrcCompiler {
         // INT8 at this ratio costs 0.80 bpw of the layer budget; INT4 costs 0.41 and
         // keeps the whole container inside the sub-Q4_K bitrate target.
         assert!(
-            d_model % 2 == 0,
+            d_model.is_multiple_of(2),
             "INT4 hot packing requires an even d_model (got {})",
             d_model
         );
@@ -839,7 +896,11 @@ impl VrcCompiler {
         let mut x_probes_vecs: Vec<Vec<f32>> = Vec::with_capacity(n_probes);
 
         // 3.1. Primary receptive field basis: Normalized rows of W_gate and W_up
-        let num_receptive = if cold_count > 0 { (n_probes / 2).min(cold_count) } else { 0 };
+        let num_receptive = if cold_count > 0 {
+            (n_probes / 2).min(cold_count)
+        } else {
+            0
+        };
         for i in 0..num_receptive {
             let cold_idx = cold_indices[i % cold_count];
             let row_g = &gate[cold_idx * d_model..(cold_idx + 1) * d_model];
@@ -866,17 +927,17 @@ impl VrcCompiler {
                     }
                 }
             } else {
-                for j in 0..d_model {
-                    probe[j] = rng.gen_range(-1.0f32..1.0f32);
+                for elem in &mut probe {
+                    *elem = rng.gen_range(-1.0f32..1.0f32);
                 }
             }
             // Add tiny isotropic jitter to guarantee strict non-singularity and full rank
-            for j in 0..d_model {
-                probe[j] += rng.gen_range(-0.005f32..0.005f32);
+            for elem in &mut probe {
+                *elem += rng.gen_range(-0.005f32..0.005f32);
             }
             let norm: f32 = probe.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-8);
-            for j in 0..d_model {
-                probe[j] /= norm;
+            for elem in &mut probe {
+                *elem /= norm;
             }
             x_probes_vecs.push(probe);
         }
@@ -908,7 +969,8 @@ impl VrcCompiler {
                 d_model,
                 cold_clusters,
                 1e-4,
-            ).map_err(|e| format!("Layer {} Ridge failure: {}", l, e))?
+            )
+            .map_err(|e| format!("Layer {} Ridge failure: {}", l, e))?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -922,14 +984,19 @@ impl VrcCompiler {
                 w_ridge_floats.as_ptr() as *const u8,
                 w_ridge_floats.len() * std::mem::size_of::<f32>(),
             )
-        }.to_vec();
+        }
+        .to_vec();
 
         // 4. Cluster table (permutation + geometric centroid PUF signatures)
         let mut cluster_table_u32 = Vec::new();
         for &idx in &cold_indices {
             cluster_table_u32.push(idx as u32);
         }
-        let puf = versorc_arx_hash::FrequencyModulatedPuf::from_hertz(1000 + l as u64, 1_000_000, l as u64);
+        let puf = versorc_arx_hash::FrequencyModulatedPuf::from_hertz(
+            1000 + l as u64,
+            1_000_000,
+            l as u64,
+        );
         let mut centroid_buf = vec![0.0f32; d_model];
         for c in 0..num_clusters {
             centroid_buf.fill(0.0);
@@ -937,15 +1004,19 @@ impl VrcCompiler {
                 let c_start = c * options.cluster_size;
                 let c_end = (c_start + options.cluster_size).min(cold_count);
                 if c_start < c_end {
-                    for i in c_start..c_end {
-                        let orig_idx = cold_indices[i];
+                    for &orig_idx in &cold_indices[c_start..c_end] {
                         let g_row = &gate[orig_idx * d_model..(orig_idx + 1) * d_model];
                         let u_row = &up[orig_idx * d_model..(orig_idx + 1) * d_model];
                         for j in 0..d_model {
                             centroid_buf[j] += 0.5 * (g_row[j] + u_row[j]);
                         }
                     }
-                    let norm: f32 = centroid_buf.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-8);
+                    let norm: f32 = centroid_buf
+                        .iter()
+                        .map(|x| x * x)
+                        .sum::<f32>()
+                        .sqrt()
+                        .max(1e-8);
                     for val in &mut centroid_buf {
                         *val /= norm;
                     }
@@ -963,12 +1034,13 @@ impl VrcCompiler {
                 cluster_table_u32.as_ptr() as *const u8,
                 cluster_table_u32.len() * std::mem::size_of::<u32>(),
             )
-        }.to_vec();
+        }
+        .to_vec();
 
         // 5. Cold stratum: 2-bit gate/up codes and INT4 down nibbles.
         //    Layout matches `COLD_ENCODING_INT8_2BIT_INT4`: codes are stored as two
         //    bitplanes per row, down as 4-bit two's-complement nibbles (2 per byte).
-        let words_per_row = (d_model + 63) / 64;
+        let words_per_row = d_model.div_ceil(64);
         let down_bytes_per_row = d_model / 2;
 
         let mut cold_gate_weights = Vec::with_capacity(cold_count * d_model);
@@ -983,7 +1055,9 @@ impl VrcCompiler {
             }
         }
 
+        #[allow(deprecated)]
         let binarized_gate = quantize_2bit_rows(&cold_gate_weights, cold_count, d_model);
+        #[allow(deprecated)]
         let binarized_up = quantize_2bit_rows(&cold_up_weights, cold_count, d_model);
         let (cold_down_nibbles, cold_down_scales) =
             quantize_int4_rows(&cold_down_weights, cold_count, d_model);
@@ -1002,7 +1076,7 @@ impl VrcCompiler {
         let mut cold_cross = 0.0f64;
 
         if cal_sample_neurons > 0 && cold_count > 0 && d_model >= 8 {
-            let act_blocks = (d_model + 31) / 32;
+            let act_blocks = d_model.div_ceil(32);
             let mut xi = vec![0i8; d_model];
             let mut xs = vec![1.0f32; act_blocks];
             let mut xsum = vec![0i32; act_blocks];
@@ -1010,8 +1084,7 @@ impl VrcCompiler {
             let mut y_ref = vec![0.0f32; d_model];
             let mut y_hat = vec![0.0f32; d_model];
 
-            for p in 0..cal_probes {
-                let x = &x_probes_vecs[p];
+            for x in x_probes_vecs.iter().take(cal_probes) {
                 let blocks = quantize_activation_blocks(x, &mut xi, &mut xs, &mut xsum);
                 y_ref.iter_mut().for_each(|v| *v = 0.0);
                 y_hat.iter_mut().for_each(|v| *v = 0.0);
@@ -1041,7 +1114,12 @@ impl VrcCompiler {
                     let bp0_u = &binarized_up.bitplane_0[w_start..w_start + words_per_row];
                     let bp1_u = &binarized_up.bitplane_1[w_start..w_start + words_per_row];
 
-                    unpack_2bit_row(u64s_as_bytes(bp0_g), u64s_as_bytes(bp1_g), &mut codes, d_model);
+                    unpack_2bit_row(
+                        u64s_as_bytes(bp0_g),
+                        u64s_as_bytes(bp1_g),
+                        &mut codes,
+                        d_model,
+                    );
                     let gate_val = u2_dot_blocks_w(
                         &codes,
                         &xi,
@@ -1053,7 +1131,12 @@ impl VrcCompiler {
                         false,
                     );
 
-                    unpack_2bit_row(u64s_as_bytes(bp0_u), u64s_as_bytes(bp1_u), &mut codes, d_model);
+                    unpack_2bit_row(
+                        u64s_as_bytes(bp0_u),
+                        u64s_as_bytes(bp1_u),
+                        &mut codes,
+                        d_model,
+                    );
                     let up_val = u2_dot_blocks_w(
                         &codes,
                         &xi,
@@ -1067,7 +1150,8 @@ impl VrcCompiler {
 
                     let act_hat = silu(gate_val) * up_val;
                     let alpha = act_hat * cold_down_scales[i];
-                    let nib_row = &cold_down_nibbles[i * down_bytes_per_row..(i + 1) * down_bytes_per_row];
+                    let nib_row =
+                        &cold_down_nibbles[i * down_bytes_per_row..(i + 1) * down_bytes_per_row];
                     saxpy_int4_nibbles(alpha, nib_row, &mut y_hat, d_model);
                 }
 

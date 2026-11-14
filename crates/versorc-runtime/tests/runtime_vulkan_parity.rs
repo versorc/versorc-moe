@@ -54,9 +54,14 @@ fn gpu_hot_stratum_matches_cpu_fallback() {
     engine
         .set_device_target(DeviceTarget::Cpu)
         .expect("switch to CPU");
-    assert!(!engine.int4_gpu_active(), "CPU target must not keep a GPU executor");
+    assert!(
+        !engine.int4_gpu_active(),
+        "CPU target must not keep a GPU executor"
+    );
     let mut y_cpu = vec![0.0f32; d];
-    engine.forward_layer(0, &x, &mut y_cpu).expect("cpu forward");
+    engine
+        .forward_layer(0, &x, &mut y_cpu)
+        .expect("cpu forward");
 
     // ---- GPU path ----
     let bound = engine
@@ -72,7 +77,9 @@ fn gpu_hot_stratum_matches_cpu_fallback() {
     );
 
     let mut y_gpu = vec![0.0f32; d];
-    engine.forward_layer(0, &x, &mut y_gpu).expect("gpu forward");
+    engine
+        .forward_layer(0, &x, &mut y_gpu)
+        .expect("gpu forward");
 
     let (cos, rel) = cosine(&y_cpu, &y_gpu);
     println!("[PARITY] cosine={:.6} rel_l2={:.3e}", cos, rel);
@@ -87,7 +94,9 @@ fn gpu_hot_stratum_matches_cpu_fallback() {
     let iters = 20;
     let mut t0 = Instant::now();
     for _ in 0..iters {
-        engine.forward_layer(0, &x, &mut y_gpu).expect("gpu forward");
+        engine
+            .forward_layer(0, &x, &mut y_gpu)
+            .expect("gpu forward");
     }
     let gpu_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
@@ -96,7 +105,9 @@ fn gpu_hot_stratum_matches_cpu_fallback() {
         .expect("switch back to CPU");
     t0 = Instant::now();
     for _ in 0..iters {
-        engine.forward_layer(0, &x, &mut y_cpu).expect("cpu forward");
+        engine
+            .forward_layer(0, &x, &mut y_cpu)
+            .expect("cpu forward");
     }
     let cpu_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 

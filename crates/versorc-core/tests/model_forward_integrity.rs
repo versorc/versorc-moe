@@ -76,10 +76,7 @@ fn test_qwen05b_ffn_stack_forward_is_finite() {
 
     // Deterministic, unit-norm input standing in for a post-RMSNorm activation.
     let mut x: Vec<f32> = (0..d_model)
-        .map(|i| {
-            let a = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5;
-            a
-        })
+        .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
         .collect();
     let norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
     for v in x.iter_mut() {

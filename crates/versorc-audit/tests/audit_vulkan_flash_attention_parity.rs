@@ -6,19 +6,23 @@
 #[test]
 fn test_audit_15_vulkan_flash_attention_empirical_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let report = match versorc_audit::audit_15_vulkan_flash_attention::run_audit_15_vulkan_flash_attention() {
-        Ok(rep) => rep,
-        Err(e) => {
-            eprintln!("[SKIP/WARN] Vulkan FlashAttention SDPA audit skipped: {}", e);
-            return;
-        }
-    };
+    let report =
+        match versorc_audit::audit_15_vulkan_flash_attention::run_audit_15_vulkan_flash_attention()
+        {
+            Ok(rep) => rep,
+            Err(e) => {
+                eprintln!(
+                    "[SKIP/WARN] Vulkan FlashAttention SDPA audit skipped: {}",
+                    e
+                );
+                return;
+            }
+        };
 
     assert!(
         report.sdpa_passed,
         "FlashAttention SDPA failed parity check: max_err={:.2e}, mean_err={:.2e}",
-        report.max_absolute_error,
-        report.mean_absolute_error
+        report.max_absolute_error, report.mean_absolute_error
     );
 
     assert!(

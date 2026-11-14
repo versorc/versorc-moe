@@ -72,7 +72,11 @@ impl SlotScratchpadPool {
             return Ok(());
         }
         if k > self.slots.len() {
-            return Err(format!("selected {} exceeds slot pool capacity {}", k, self.slots.len()));
+            return Err(format!(
+                "selected {} exceeds slot pool capacity {}",
+                k,
+                self.slots.len()
+            ));
         }
         for &(expert_id, weight) in selected {
             if !weight.is_finite() {
@@ -93,9 +97,7 @@ impl SlotScratchpadPool {
         let results: Vec<Result<(), String>> = active_slots
             .par_iter_mut()
             .zip(selected.par_iter())
-            .map(|(scratch, &(expert_id, weight))| {
-                eval_fn(expert_id, weight, scratch)
-            })
+            .map(|(scratch, &(expert_id, weight))| eval_fn(expert_id, weight, scratch))
             .collect();
 
         for r in results {
@@ -107,15 +109,18 @@ impl SlotScratchpadPool {
         let mut acc_f64 = vec![0.0f64; d];
         for (slot_idx, slot) in self.slots[..k].iter().enumerate() {
             let acc_len = slot.acc.len().min(d);
-            for i in 0..acc_len {
-                let v = slot.acc[i];
+            for (i, (&v, acc)) in slot.acc[..acc_len]
+                .iter()
+                .zip(&mut acc_f64[..acc_len])
+                .enumerate()
+            {
                 if !v.is_finite() {
                     return Err(format!(
                         "ISO Numerical Gate: expert slot {} produced non-finite value {} at index {}",
                         slot_idx, v, i
                     ));
                 }
-                acc_f64[i] += v as f64;
+                *acc += v as f64;
             }
         }
         for i in 0..d {

@@ -35,20 +35,23 @@ impl PufNcoRouter {
     ///
     /// # Arguments
     /// * `puf_seed` - Physical or layer-specific seed. Bit 0 is forced to 1 (odd)
-    ///                to satisfy the Hull-Dobell theorem for maximal period (2^32).
+    ///   to satisfy the Hull-Dobell theorem for maximal period (2^32).
     /// * `codebook_bits` - Number of bits for the coarse codebook (e.g. 8 for 256 entries).
     #[inline]
     pub fn new(puf_seed: u32, codebook_bits: u32) -> Self {
-        assert!(codebook_bits > 0 && codebook_bits <= 16, "codebook_bits must be in 1..=16");
+        assert!(
+            codebook_bits > 0 && codebook_bits <= 16,
+            "codebook_bits must be in 1..=16"
+        );
         let shift = 32 - codebook_bits;
         let mask = (1u32 << shift) - 1;
-        
+
         // Hull-Dobell maximal period requirement: omega must be coprime to 2^32 -> odd
         let omega = puf_seed | 1u32;
 
         let mut lut = [0u8; 16];
-        for i in 0..16 {
-            lut[i] = ((i * 17 + 5) & 0xFF) as u8;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = ((i * 17 + 5) & 0xFF) as u8;
         }
 
         Self {
@@ -121,10 +124,18 @@ mod tests {
         for _ in 0..10_000 {
             let (coarse, fine) = router.next_address_pair();
             assert!(coarse < 256, "Coarse index {} out of range", coarse);
-            assert!(fine <= router.fine_mask, "Fine residual {} out of range", fine);
+            assert!(
+                fine <= router.fine_mask,
+                "Fine residual {} out of range",
+                fine
+            );
 
             let norm = router.fine_residual_normalized(fine);
-            assert!(norm >= 0.0 && norm < 1.0, "Normalized fine {} out of [0, 1)", norm);
+            assert!(
+                (0.0..1.0).contains(&norm),
+                "Normalized fine {} out of [0, 1)",
+                norm
+            );
         }
     }
 

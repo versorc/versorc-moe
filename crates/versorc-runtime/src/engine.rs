@@ -3,22 +3,21 @@
 // License: Apache-2.0
 // ============================================================================
 
-use std::path::Path;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+use std::path::Path;
 
+#[cfg(feature = "experimental_collapse")]
+use versorc_core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
 use versorc_core::hal::vulkan::{VulkanHotStratumExecutor, VulkanInt4Executor};
 use versorc_core::quant::{
     int8_dot_blocks, quantize_activation_blocks, saxpy_i8_to_f32, saxpy_int4_nibbles,
     u2_dot_blocks_w, unpack_2bit_row, ACT_BLOCK,
 };
 use versorc_core::vrc::{
-    VrcColdPayloadHeader, VrcError, VrcMmapModel, COLD_ENCODING_INT8_2BIT_INT4,
-    HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4, HOT_LAYOUT_INT8,
+    VrcColdPayloadHeader, VrcError, VrcMmapModel, COLD_ENCODING_INT8_2BIT_INT4, HOT_BLOCK_MAGIC,
+    HOT_HEADER_BYTES, HOT_LAYOUT_INT4, HOT_LAYOUT_INT8,
 };
-#[cfg(feature = "experimental_collapse")]
-use versorc_core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
-
 
 // ============================================================================
 // v2 STRATUM KERNELS: INT8 activations x INT8 (hot) / 2-bit (cold) weights
@@ -84,7 +83,7 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
             flags, HOT_LAYOUT_INT8, HOT_LAYOUT_INT4
         ));
     }
-    if flags == HOT_LAYOUT_INT4 && d_model % 2 != 0 {
+    if flags == HOT_LAYOUT_INT4 && !d_model.is_multiple_of(2) {
         return Err(format!(
             "hot stratum is INT4 packed but d_model {} is odd",
             d_model
@@ -92,7 +91,11 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
     }
 
     let scales_len = 3 * n_hot;
-    let bytes_per_row = if flags == HOT_LAYOUT_INT4 { d_model / 2 } else { d_model };
+    let bytes_per_row = if flags == HOT_LAYOUT_INT4 {
+        d_model / 2
+    } else {
+        d_model
+    };
     let data_len = 3 * n_hot * bytes_per_row;
     let needed = HOT_HEADER_BYTES + scales_len * 4 + data_len;
     if raw.len() < needed {
@@ -104,7 +107,7 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
             d_model
         ));
     }
-    if (raw.as_ptr() as usize + HOT_HEADER_BYTES) % 64 != 0 {
+    if !(raw.as_ptr() as usize + HOT_HEADER_BYTES).is_multiple_of(64) {
         return Err(format!(
             "hot stratum payload is not 64-byte aligned (base 0x{:x} + {} B header); \
              recompile the container with the current `versorc-ai compile`",
@@ -114,7 +117,7 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
     }
 
     let scales_ptr = unsafe { raw.as_ptr().add(HOT_HEADER_BYTES) as *const f32 };
-    let data_ptr = unsafe { raw.as_ptr().add(HOT_HEADER_BYTES + scales_len * 4) as *const u8 };
+    let data_ptr = unsafe { raw.as_ptr().add(HOT_HEADER_BYTES + scales_len * 4) };
     unsafe {
         let scales = std::slice::from_raw_parts(scales_ptr, scales_len);
         let data = std::slice::from_raw_parts(data_ptr, data_len);
@@ -135,12 +138,12 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
 
 #[inline(always)]
 fn fast_exp(x: f32) -> f32 {
-    let x_clamped = x.max(-87.0).min(87.0);
-    let y = x_clamped * 1.4426950408889634; // x * log2(e)
+    let x_clamped = x.clamp(-87.0, 87.0);
+    let y = x_clamped * std::f32::consts::LOG2_E;
     let n = (y + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let f = y - n as f32;
-    const C1: f32 = 0.69314718;
-    const C2: f32 = 0.24022651;
+    const C1: f32 = std::f32::consts::LN_2;
+    const C2: f32 = 0.240_226_5;
     const C3: f32 = 0.05550411;
     const C4: f32 = 0.00961813;
     const C5: f32 = 0.00133336;
@@ -200,6 +203,10 @@ unsafe fn prefetch_cache_line_hint_nta(ptr: *const u8, bytes: usize) {
 
 /// AVX2 Micro-kernel for W_down (down_mode = 1).
 /// Unpacks 2 weights per byte (bits 0..1 = q0, bits 2..3 = q1) and executes exact fused SAXPY.
+///
+/// # Safety
+///
+/// Requires x86_64 `avx2` and `fma` CPU features and `packed_bytes.len() * 2 >= y_out.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn saxpy_e8_down_avx2(
@@ -216,8 +223,8 @@ pub unsafe fn saxpy_e8_down_avx2(
 
     // 4-level LUT in i8: index 0 -> -3, 1 -> -1, 2 -> +1, 3 -> +3
     let lut_256 = _mm256_setr_epi8(
-        -3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        -3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        -3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -3, -1, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
     );
 
     let mut in_ptr = packed_bytes.as_ptr();
@@ -272,7 +279,11 @@ pub unsafe fn saxpy_e8_down_avx2(
         let b_idx = idx / 2;
         let is_odd = (idx % 2) != 0;
         let byte = *packed_bytes.get_unchecked(b_idx);
-        let q = if is_odd { (byte >> 2) & 0x03 } else { byte & 0x03 };
+        let q = if is_odd {
+            (byte >> 2) & 0x03
+        } else {
+            byte & 0x03
+        };
         let w = (q as f32) - 1.5;
         *y_out.get_unchecked_mut(idx) += alpha * w;
     }
@@ -280,6 +291,10 @@ pub unsafe fn saxpy_e8_down_avx2(
 
 /// Dual-dot product AVX2 microkernel: computes dot(x, w_g) and dot(x, w_u) concurrently.
 /// Loads x vector once per 8 floats, reducing L1d bandwidth by 2x.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and valid readable `x`, `w_g`, `w_u` slices of at least `len` `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32_dual_avx2(
@@ -303,8 +318,10 @@ pub unsafe fn dot_f32_dual_avx2(
     let mut arr_u = [0.0f32; 8];
     _mm256_storeu_ps(arr_g.as_mut_ptr(), v_g);
     _mm256_storeu_ps(arr_u.as_mut_ptr(), v_u);
-    let mut g = arr_g[0] + arr_g[1] + arr_g[2] + arr_g[3] + arr_g[4] + arr_g[5] + arr_g[6] + arr_g[7];
-    let mut u = arr_u[0] + arr_u[1] + arr_u[2] + arr_u[3] + arr_u[4] + arr_u[5] + arr_u[6] + arr_u[7];
+    let mut g =
+        arr_g[0] + arr_g[1] + arr_g[2] + arr_g[3] + arr_g[4] + arr_g[5] + arr_g[6] + arr_g[7];
+    let mut u =
+        arr_u[0] + arr_u[1] + arr_u[2] + arr_u[3] + arr_u[4] + arr_u[5] + arr_u[6] + arr_u[7];
     for i in (chunks * 8)..len {
         let xi = *x.add(i);
         g += xi * *w_g.add(i);
@@ -314,6 +331,10 @@ pub unsafe fn dot_f32_dual_avx2(
 }
 
 /// Single dot product AVX2 microkernel.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and valid readable `a` and `b` buffers of at least `len` `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32_avx2(a: *const f32, b: *const f32, len: usize) -> f32 {
@@ -335,6 +356,10 @@ pub unsafe fn dot_f32_avx2(a: *const f32, b: *const f32, len: usize) -> f32 {
 }
 
 /// Vectorized SAXPY accumulation: y[i] += alpha * w[i] using AVX2 FMA.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and valid readable `w` and writable non-overlapping `y` buffers of at least `len` `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn saxpy_f32_avx2(alpha: f32, w: *const f32, y: *mut f32, len: usize) {
@@ -354,6 +379,10 @@ pub unsafe fn saxpy_f32_avx2(alpha: f32, w: *const f32, y: *mut f32, len: usize)
 
 /// Dual-dot product AVX2 + F16C microkernel: computes dot(x, w_g) and dot(x, w_u) from packed FP16 weights.
 /// Halves DRAM and cache bus traffic by 2x while expanding directly into 256-bit YMM registers.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` + `f16c` and valid readable `x`, `w_g`, `w_u` buffers of at least `len` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_f16_dual_avx2(
@@ -379,8 +408,10 @@ pub unsafe fn dot_f16_dual_avx2(
     let mut arr_u = [0.0f32; 8];
     _mm256_storeu_ps(arr_g.as_mut_ptr(), v_g);
     _mm256_storeu_ps(arr_u.as_mut_ptr(), v_u);
-    let mut g = arr_g[0] + arr_g[1] + arr_g[2] + arr_g[3] + arr_g[4] + arr_g[5] + arr_g[6] + arr_g[7];
-    let mut u = arr_u[0] + arr_u[1] + arr_u[2] + arr_u[3] + arr_u[4] + arr_u[5] + arr_u[6] + arr_u[7];
+    let mut g =
+        arr_g[0] + arr_g[1] + arr_g[2] + arr_g[3] + arr_g[4] + arr_g[5] + arr_g[6] + arr_g[7];
+    let mut u =
+        arr_u[0] + arr_u[1] + arr_u[2] + arr_u[3] + arr_u[4] + arr_u[5] + arr_u[6] + arr_u[7];
     for i in (chunks * 8)..len {
         let xi = *x.add(i);
         g += xi * versorc_core::math::f16::f16_to_f32(*w_g.add(i));
@@ -390,6 +421,10 @@ pub unsafe fn dot_f16_dual_avx2(
 }
 
 /// Vectorized SAXPY accumulation with FP16 weights: y[i] += alpha * w[i] using AVX2 + F16C.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` + `f16c` and valid readable `w` and writable non-overlapping `y` buffers of at least `len` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn saxpy_f16_avx2(alpha: f32, w: *const u16, y: *mut f32, len: usize) {
@@ -439,7 +474,7 @@ pub struct RuntimeScratchpad {
 
 impl RuntimeScratchpad {
     pub fn new(d_model: usize, max_hot: usize, max_cold_clusters: usize) -> Self {
-        let words_per_row = (d_model + 63) / 64;
+        let words_per_row = d_model.div_ceil(64);
         Self {
             ridge_scores: vec![0.0f32; max_cold_clusters],
             hot_hidden: vec![0.0f32; max_hot],
@@ -452,8 +487,8 @@ impl RuntimeScratchpad {
             hot_rows: vec![0i8; HOT_CHUNKS * d_model],
             hot_partials: vec![0.0f32; HOT_CHUNKS * d_model],
             x_i8: vec![0i8; d_model],
-            x_scales: vec![1.0f32; (d_model + ACT_BLOCK - 1) / ACT_BLOCK],
-            x_sums: vec![0i32; (d_model + ACT_BLOCK - 1) / ACT_BLOCK],
+            x_scales: vec![1.0f32; d_model.div_ceil(ACT_BLOCK)],
+            x_sums: vec![0i32; d_model.div_ceil(ACT_BLOCK)],
             codes_buf: vec![0u8; d_model],
             lookahead_scores: vec![(0usize, 0.0f32); max_cold_clusters],
         }
@@ -600,6 +635,7 @@ pub enum DeviceTarget {
 }
 
 impl DeviceTarget {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Result<Self, String> {
         match value.to_ascii_lowercase().as_str() {
             "cpu" => Ok(Self::Cpu),
@@ -723,11 +759,11 @@ impl VrcRuntimeEngine {
         let scratchpad = RuntimeScratchpad::new(d_model, max_hot.max(1), max_cold_clusters.max(1));
 
         // Attempt to initialize Vulkan 1.3 Compute Pipeline if layer hot blocks are FP16
-        let vulkan_executor = if (d_model % 2 == 0) && total_layers > 0 {
+        let vulkan_executor = if d_model.is_multiple_of(2) && total_layers > 0 {
             let mut layer_hot_blocks = Vec::with_capacity(total_layers);
             let mut all_fp16 = true;
-            for l in 0..total_layers {
-                let n_hot = layers[l].hot_neurons_count as usize;
+            for (l, layer_desc) in layers.iter().enumerate().take(total_layers) {
+                let n_hot = layer_desc.hot_neurons_count as usize;
                 let needed = n_hot * d_model * 3;
                 if let Some(hb) = model.hot_block_bytes(l) {
                     if n_hot > 0 && hb.len() >= needed * 2 && hb.len() < needed * 4 {
@@ -748,7 +784,9 @@ impl VrcRuntimeEngine {
                 if let Some(cold_raw) = model.cold_payload_bytes(l) {
                     if cold_raw.len() >= std::mem::size_of::<VrcColdPayloadHeader>() {
                         let cold_header = unsafe {
-                            std::ptr::read_unaligned(cold_raw.as_ptr() as *const VrcColdPayloadHeader)
+                            std::ptr::read_unaligned(
+                                cold_raw.as_ptr() as *const VrcColdPayloadHeader
+                            )
                         };
                         if cold_header.n_cold > 0 && cold_header.down_mode == 1 {
                             layer_cold_blocks.push((cold_raw, cold_header.n_cold, cold_header));
@@ -769,7 +807,8 @@ impl VrcRuntimeEngine {
                     &layer_hot_blocks,
                     cold_blocks_opt,
                     true,
-                ).ok()
+                )
+                .ok()
             } else {
                 None
             }
@@ -782,9 +821,17 @@ impl VrcRuntimeEngine {
         let mut vulkan_int4_executor: Option<VulkanInt4Executor> = None;
         let device_target = DeviceTarget::default();
         if device_target != DeviceTarget::Cpu {
-            match try_create_int4_executor(&model, d_model, &n_hot_per_layer, device_target.prefer_nvidia()) {
+            match try_create_int4_executor(
+                &model,
+                d_model,
+                &n_hot_per_layer,
+                device_target.prefer_nvidia(),
+            ) {
                 Ok(exec) => {
-                    println!("[Vulkan] Bound INT4 compute executor on {}", exec.device_name);
+                    println!(
+                        "[Vulkan] Bound INT4 compute executor on {}",
+                        exec.device_name
+                    );
                     vulkan_int4_executor = Some(exec);
                 }
                 Err(e) => {
@@ -844,9 +891,17 @@ impl VrcRuntimeEngine {
         }
 
         let n_hot_per_layer: Vec<u32> = self.layers.iter().map(|l| l.hot_neurons_count).collect();
-        match try_create_int4_executor(&self.model, self.d_model, &n_hot_per_layer, target.prefer_nvidia()) {
+        match try_create_int4_executor(
+            &self.model,
+            self.d_model,
+            &n_hot_per_layer,
+            target.prefer_nvidia(),
+        ) {
             Ok(exec) => {
-                println!("[Vulkan] Bound INT4 compute executor on {}", exec.device_name);
+                println!(
+                    "[Vulkan] Bound INT4 compute executor on {}",
+                    exec.device_name
+                );
                 self.vulkan_int4_executor = Some(exec);
                 Ok(true)
             }
@@ -876,7 +931,9 @@ impl VrcRuntimeEngine {
         if let Some(exec) = &self.vulkan_int4_executor {
             return Some(&exec.device_name);
         }
-        self.vulkan_executor.as_ref().map(|e| e.device_name.as_str())
+        self.vulkan_executor
+            .as_ref()
+            .map(|e| e.device_name.as_str())
     }
 
     /// Turns sub-stage timing on/off. Enabling calibrates the TSC frequency
@@ -926,11 +983,11 @@ impl VrcRuntimeEngine {
         #[cfg(not(feature = "experimental_sparsity"))]
         {
             let _ = sigma;
-            return Err(
+            Err(
                 "dynamic sparsity gating is archived (feature `experimental_sparsity` disabled); \
                  rebuild with --features experimental_sparsity to re-enable"
                     .to_string(),
-            );
+            )
         }
         #[cfg(feature = "experimental_sparsity")]
         self.set_sparse_gate_inner(sigma)
@@ -995,7 +1052,9 @@ impl VrcRuntimeEngine {
                     if let Some(cold_raw) = self.model.cold_payload_bytes(l) {
                         if cold_raw.len() >= std::mem::size_of::<VrcColdPayloadHeader>() {
                             let cold_header = unsafe {
-                                std::ptr::read_unaligned(cold_raw.as_ptr() as *const VrcColdPayloadHeader)
+                                std::ptr::read_unaligned(
+                                    cold_raw.as_ptr() as *const VrcColdPayloadHeader
+                                )
                             };
                             if cold_header.n_cold > 0 && cold_header.down_mode == 1 {
                                 layer_cold_blocks.push((cold_raw, cold_header.n_cold, cold_header));
@@ -1045,7 +1104,8 @@ impl VrcRuntimeEngine {
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), String> {
-        self.forward_layer_profiled(layer_idx, input, output).map(|_| ())
+        self.forward_layer_profiled(layer_idx, input, output)
+            .map(|_| ())
     }
 
     /// Evaluates a single FFN layer and returns high-resolution microsecond timing telemetry.
@@ -1087,13 +1147,10 @@ impl VrcRuntimeEngine {
             if cold_clusters > 0
                 && float_count >= cold_clusters * self.d_model
                 && cold_clusters <= self.scratchpad.ridge_scores.len()
-                && (w_ridge_raw.as_ptr() as usize) % std::mem::align_of::<f32>() == 0
+                && (w_ridge_raw.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
             {
                 let ridge_f32 = unsafe {
-                    std::slice::from_raw_parts(
-                        w_ridge_raw.as_ptr() as *const f32,
-                        float_count,
-                    )
+                    std::slice::from_raw_parts(w_ridge_raw.as_ptr() as *const f32, float_count)
                 };
 
                 #[cfg(target_arch = "x86_64")]
@@ -1105,7 +1162,9 @@ impl VrcRuntimeEngine {
                     let row = &ridge_f32[c * self.d_model..(c + 1) * self.d_model];
                     let mut dot = if has_avx2 {
                         #[cfg(target_arch = "x86_64")]
-                        unsafe { dot_f32_avx2(row.as_ptr(), input.as_ptr(), self.d_model) }
+                        unsafe {
+                            dot_f32_avx2(row.as_ptr(), input.as_ptr(), self.d_model)
+                        }
                         #[cfg(not(target_arch = "x86_64"))]
                         0.0f32
                     } else {
@@ -1121,7 +1180,8 @@ impl VrcRuntimeEngine {
                     }
                     self.scratchpad.ridge_scores[c] = dot;
                 }
-                self.layers[layer_idx].update_thermal_states(&self.scratchpad.ridge_scores[..cold_clusters]);
+                self.layers[layer_idx]
+                    .update_thermal_states(&self.scratchpad.ridge_scores[..cold_clusters]);
             }
         }
         timing.ridge_score_us = t_r0.elapsed().as_secs_f64() * 1_000_000.0;
@@ -1176,19 +1236,18 @@ impl VrcRuntimeEngine {
         // The shader consumes the rotation-space activation and the stored INT4
         // rows, so it needs no host-side repacking and no INT8 quantisation.
         let mut ran_on_gpu = false;
-        if self.vulkan_int4_executor.is_some() {
+        let hot_out_ref = &mut self.scratchpad.hot_out;
+        let x_rot_ref = &self.scratchpad.x_rot;
+        if let Some(ref mut gpu) = self.vulkan_int4_executor {
             let t_gpu = std::time::Instant::now();
-            let lt = {
-                let gpu = self
-                    .vulkan_int4_executor
-                    .as_mut()
-                    .expect("checked is_some above");
-                gpu.execute_layer(layer_idx, &self.scratchpad.x_rot, &mut self.scratchpad.hot_out)?;
-                gpu.last_timings
-            };
+            gpu.execute_layer(layer_idx, x_rot_ref, hot_out_ref)?;
+            let lt = gpu.last_timings;
             let gpu_us = t_gpu.elapsed().as_secs_f64() * 1e6;
-            for i in 0..self.d_model {
-                output[i] += self.scratchpad.hot_out[i];
+            for (out, &hot) in output[..self.d_model]
+                .iter_mut()
+                .zip(&hot_out_ref[..self.d_model])
+            {
+                *out += hot;
             }
             ran_on_gpu = true;
             if self.substage_profiling {
@@ -1203,163 +1262,180 @@ impl VrcRuntimeEngine {
 
         let t_cpu_hot = std::time::Instant::now();
         if !ran_on_gpu {
-        if let Some(hot_raw) = self.model.hot_block_bytes(layer_idx) {
-            let hot = parse_hot_block(hot_raw)?;
-            if hot.d_model != self.d_model {
-                return Err(format!(
-                    "layer {}: hot stratum d_model {} != engine d_model {}",
-                    layer_idx, hot.d_model, self.d_model
-                ));
-            }
-            if hot.n_hot > 0 {
-                let mut n_hot = hot.n_hot.min(self.scratchpad.hot_hidden.len());
+            if let Some(hot_raw) = self.model.hot_block_bytes(layer_idx) {
+                let hot = parse_hot_block(hot_raw)?;
+                if hot.d_model != self.d_model {
+                    return Err(format!(
+                        "layer {}: hot stratum d_model {} != engine d_model {}",
+                        layer_idx, hot.d_model, self.d_model
+                    ));
+                }
+                if hot.n_hot > 0 {
+                    let mut n_hot = hot.n_hot.min(self.scratchpad.hot_hidden.len());
 
-                let int4 = hot.layout == HOT_LAYOUT_INT4;
-                let bpr = hot.bytes_per_row();
-                let d_model = self.d_model;
+                    let int4 = hot.layout == HOT_LAYOUT_INT4;
+                    let bpr = hot.bytes_per_row();
+                    let d_model = self.d_model;
 
-                // Multithreaded INT4 hot stratum. Neurons are split into HOT_CHUNKS
-                // fixed ranges, each chunk accumulates its own d_model output vector
-                // from the down projection, and the chunks are folded in index order.
-                // Fixed partition boundaries keep the result deterministic (same bits
-                // on every run) instead of letting the thread pool decide the order.
-                if int4 && self.scratchpad.hot_rows.len() >= HOT_CHUNKS * d_model
-                {
-                    use rayon::prelude::*;
-                    let per = n_hot.div_ceil(HOT_CHUNKS);
-                    let (gate_b, up_b, down_b) = (hot.gate, hot.up, hot.down);
-                    let (gs, us, ds) = (hot.gate_scales, hot.up_scales, hot.down_scales);
-                    let x_i8 = &self.scratchpad.x_i8;
-                    let x_scales = &self.scratchpad.x_scales;
-                    let hot_rows = &mut self.scratchpad.hot_rows;
-                    let hot_partials = &mut self.scratchpad.hot_partials;
-                    let hot_hidden = &mut self.scratchpad.hot_hidden;
+                    // Multithreaded INT4 hot stratum. Neurons are split into HOT_CHUNKS
+                    // fixed ranges, each chunk accumulates its own d_model output vector
+                    // from the down projection, and the chunks are folded in index order.
+                    // Fixed partition boundaries keep the result deterministic (same bits
+                    // on every run) instead of letting the thread pool decide the order.
+                    if int4 && self.scratchpad.hot_rows.len() >= HOT_CHUNKS * d_model {
+                        use rayon::prelude::*;
+                        let per = n_hot.div_ceil(HOT_CHUNKS);
+                        let (gate_b, up_b, down_b) = (hot.gate, hot.up, hot.down);
+                        let (gs, us, ds) = (hot.gate_scales, hot.up_scales, hot.down_scales);
+                        let x_i8 = &self.scratchpad.x_i8;
+                        let x_scales = &self.scratchpad.x_scales;
+                        let hot_rows = &mut self.scratchpad.hot_rows;
+                        let hot_partials = &mut self.scratchpad.hot_partials;
+                        let hot_hidden = &mut self.scratchpad.hot_hidden;
 
-                    hot_rows
-                        .par_chunks_mut(d_model)
-                        .zip(hot_partials.par_chunks_mut(d_model))
-                        .zip(hot_hidden.par_chunks_mut(per))
-                        .enumerate()
-                        .for_each(|(c, ((rowbuf, acc), hid))| {
-                            let lo = c * per;
-                            let hi = ((c + 1) * per).min(n_hot);
-                            acc.fill(0.0);
-                            if lo >= hi {
-                                return;
-                            }
-                            for i in lo..hi {
-                                let off = i * bpr;
-                                unpack_int4_row(&gate_b[off..off + bpr], rowbuf, d_model);
-                                let g = int8_dot_blocks(
-                                    rowbuf.as_ptr(),
-                                    x_i8,
-                                    x_scales,
-                                    d_model,
-                                    x_blocks,
-                                    int_avx2,
-                                ) * gs[i];
-                                unpack_int4_row(&up_b[off..off + bpr], rowbuf, d_model);
-                                let u = int8_dot_blocks(
-                                    rowbuf.as_ptr(),
-                                    x_i8,
-                                    x_scales,
-                                    d_model,
-                                    x_blocks,
-                                    int_avx2,
-                                ) * us[i];
-                                let h = silu(g) * u;
-                                if i - lo < hid.len() {
-                                    hid[i - lo] = h;
+                        hot_rows
+                            .par_chunks_mut(d_model)
+                            .zip(hot_partials.par_chunks_mut(d_model))
+                            .zip(hot_hidden.par_chunks_mut(per))
+                            .enumerate()
+                            .for_each(|(c, ((rowbuf, acc), hid))| {
+                                let lo = c * per;
+                                let hi = ((c + 1) * per).min(n_hot);
+                                acc.fill(0.0);
+                                if lo >= hi {
+                                    return;
                                 }
-                                unpack_int4_row(&down_b[off..off + bpr], rowbuf, d_model);
-                                saxpy_i8_to_f32(h * ds[i], rowbuf.as_ptr(), acc, d_model);
-                            }
-                        });
+                                for i in lo..hi {
+                                    let off = i * bpr;
+                                    unpack_int4_row(&gate_b[off..off + bpr], rowbuf, d_model);
+                                    let g = unsafe {
+                                        int8_dot_blocks(
+                                            rowbuf.as_ptr(),
+                                            x_i8,
+                                            x_scales,
+                                            d_model,
+                                            x_blocks,
+                                            int_avx2,
+                                        )
+                                    } * gs[i];
+                                    unpack_int4_row(&up_b[off..off + bpr], rowbuf, d_model);
+                                    let u = unsafe {
+                                        int8_dot_blocks(
+                                            rowbuf.as_ptr(),
+                                            x_i8,
+                                            x_scales,
+                                            d_model,
+                                            x_blocks,
+                                            int_avx2,
+                                        )
+                                    } * us[i];
+                                    let h = silu(g) * u;
+                                    if i - lo < hid.len() {
+                                        hid[i - lo] = h;
+                                    }
+                                    unpack_int4_row(&down_b[off..off + bpr], rowbuf, d_model);
+                                    unsafe {
+                                        saxpy_i8_to_f32(h * ds[i], rowbuf.as_ptr(), acc, d_model);
+                                    }
+                                }
+                            });
 
-                    for c in 0..HOT_CHUNKS {
-                        let acc = &self.scratchpad.hot_partials[c * d_model..(c + 1) * d_model];
-                        for i in 0..d_model {
-                            output[i] += acc[i];
+                        for c in 0..HOT_CHUNKS {
+                            let acc = &self.scratchpad.hot_partials[c * d_model..(c + 1) * d_model];
+                            for i in 0..d_model {
+                                output[i] += acc[i];
+                            }
+                        }
+                        n_hot = 0; // evaluated above; skip the serial loop
+                    }
+
+                    for i in 0..n_hot {
+                        let off = i * bpr;
+                        if int4 {
+                            unpack_int4_row(
+                                &hot.gate[off..off + bpr],
+                                &mut self.scratchpad.hot_row,
+                                d_model,
+                            );
+                            let g_dot = unsafe {
+                                int8_dot_blocks(
+                                    self.scratchpad.hot_row.as_ptr(),
+                                    &self.scratchpad.x_i8,
+                                    &self.scratchpad.x_scales,
+                                    d_model,
+                                    x_blocks,
+                                    int_avx2,
+                                )
+                            };
+                            unpack_int4_row(
+                                &hot.up[off..off + bpr],
+                                &mut self.scratchpad.hot_row,
+                                d_model,
+                            );
+                            let u_dot = unsafe {
+                                int8_dot_blocks(
+                                    self.scratchpad.hot_row.as_ptr(),
+                                    &self.scratchpad.x_i8,
+                                    &self.scratchpad.x_scales,
+                                    d_model,
+                                    x_blocks,
+                                    int_avx2,
+                                )
+                            };
+                            let g = g_dot * hot.gate_scales[i];
+                            let u = u_dot * hot.up_scales[i];
+                            let h = silu(g) * u;
+                            self.scratchpad.hot_hidden[i] = h;
+                            unpack_int4_row(
+                                &hot.down[off..off + bpr],
+                                &mut self.scratchpad.hot_row,
+                                d_model,
+                            );
+                            unsafe {
+                                saxpy_i8_to_f32(
+                                    h * hot.down_scales[i],
+                                    self.scratchpad.hot_row.as_ptr(),
+                                    output,
+                                    d_model,
+                                );
+                            }
+                        } else {
+                            let g_dot = unsafe {
+                                int8_dot_blocks(
+                                    hot.gate[off..off + d_model].as_ptr() as *const i8,
+                                    &self.scratchpad.x_i8,
+                                    &self.scratchpad.x_scales,
+                                    d_model,
+                                    x_blocks,
+                                    int_avx2,
+                                )
+                            };
+                            let u_dot = unsafe {
+                                int8_dot_blocks(
+                                    hot.up[off..off + d_model].as_ptr() as *const i8,
+                                    &self.scratchpad.x_i8,
+                                    &self.scratchpad.x_scales,
+                                    d_model,
+                                    x_blocks,
+                                    int_avx2,
+                                )
+                            };
+                            let g = g_dot * hot.gate_scales[i];
+                            let u = u_dot * hot.up_scales[i];
+                            let h = silu(g) * u;
+                            self.scratchpad.hot_hidden[i] = h;
+                            unsafe {
+                                saxpy_i8_to_f32(
+                                    h * hot.down_scales[i],
+                                    hot.down[off..off + d_model].as_ptr() as *const i8,
+                                    output,
+                                    d_model,
+                                );
+                            }
                         }
                     }
-                    n_hot = 0; // evaluated above; skip the serial loop
-                }
-
-                for i in 0..n_hot {
-                    let off = i * bpr;
-                    if int4 {
-                        unpack_int4_row(
-                            &hot.gate[off..off + bpr],
-                            &mut self.scratchpad.hot_row,
-                            d_model,
-                        );
-                        let g_dot = int8_dot_blocks(
-                            self.scratchpad.hot_row.as_ptr(),
-                            &self.scratchpad.x_i8,
-                            &self.scratchpad.x_scales,
-                            d_model,
-                            x_blocks,
-                            int_avx2,
-                        );
-                        unpack_int4_row(
-                            &hot.up[off..off + bpr],
-                            &mut self.scratchpad.hot_row,
-                            d_model,
-                        );
-                        let u_dot = int8_dot_blocks(
-                            self.scratchpad.hot_row.as_ptr(),
-                            &self.scratchpad.x_i8,
-                            &self.scratchpad.x_scales,
-                            d_model,
-                            x_blocks,
-                            int_avx2,
-                        );
-                        let g = g_dot * hot.gate_scales[i];
-                        let u = u_dot * hot.up_scales[i];
-                        let h = silu(g) * u;
-                        self.scratchpad.hot_hidden[i] = h;
-                        unpack_int4_row(
-                            &hot.down[off..off + bpr],
-                            &mut self.scratchpad.hot_row,
-                            d_model,
-                        );
-                        saxpy_i8_to_f32(
-                            h * hot.down_scales[i],
-                            self.scratchpad.hot_row.as_ptr(),
-                            output,
-                            d_model,
-                        );
-                    } else {
-                        let g_dot = int8_dot_blocks(
-                            hot.gate[off..off + d_model].as_ptr() as *const i8,
-                            &self.scratchpad.x_i8,
-                            &self.scratchpad.x_scales,
-                            d_model,
-                            x_blocks,
-                            int_avx2,
-                        );
-                        let u_dot = int8_dot_blocks(
-                            hot.up[off..off + d_model].as_ptr() as *const i8,
-                            &self.scratchpad.x_i8,
-                            &self.scratchpad.x_scales,
-                            d_model,
-                            x_blocks,
-                            int_avx2,
-                        );
-                        let g = g_dot * hot.gate_scales[i];
-                        let u = u_dot * hot.up_scales[i];
-                        let h = silu(g) * u;
-                        self.scratchpad.hot_hidden[i] = h;
-                        saxpy_i8_to_f32(
-                            h * hot.down_scales[i],
-                            hot.down[off..off + d_model].as_ptr() as *const i8,
-                            output,
-                            d_model,
-                        );
-                    }
                 }
             }
-        }
         } // end CPU hot-stratum fallback
         if self.substage_profiling && !ran_on_gpu {
             self.last_substage.hot_cpu_us += t_cpu_hot.elapsed().as_secs_f64() * 1e6;
@@ -1428,7 +1504,7 @@ impl VrcRuntimeEngine {
                         n_cold * words_per_row * 8,
                     )
                 };
-                let down_bytes_per_row = (d_model + 1) / 2;
+                let down_bytes_per_row = d_model.div_ceil(2);
                 let down_raw = unsafe {
                     std::slice::from_raw_parts(
                         raw_ptr.add(cold_header.down_weights_offset as usize),
@@ -1449,30 +1525,30 @@ impl VrcRuntimeEngine {
                 // after the row scales: n_cold*words_per_row floats each.
                 let block_scales = unsafe {
                     std::slice::from_raw_parts(
-                        raw_ptr.add(cold_header.scales_offset as usize + 3 * n_cold * 4) as *const f32,
+                        raw_ptr.add(cold_header.scales_offset as usize + 3 * n_cold * 4)
+                            as *const f32,
                         n_cold * words_per_row * 2,
                     )
                 };
                 let gate_block_scales = &block_scales[..n_cold * words_per_row];
                 let up_block_scales = &block_scales[n_cold * words_per_row..];
                 let _ = (gate_scales, up_scales);
-                let layer_gamma = if cold_header.layer_gamma.is_finite()
-                    && cold_header.layer_gamma > 0.0
-                {
-                    cold_header.layer_gamma
-                } else {
-                    return Err(format!(
-                        "layer {}: invalid cold restitution gamma {}",
-                        layer_idx, cold_header.layer_gamma
-                    ));
-                };
+                let layer_gamma =
+                    if cold_header.layer_gamma.is_finite() && cold_header.layer_gamma > 0.0 {
+                        cold_header.layer_gamma
+                    } else {
+                        return Err(format!(
+                            "layer {}: invalid cold restitution gamma {}",
+                            layer_idx, cold_header.layer_gamma
+                        ));
+                    };
 
                 // ---- Dynamic sparsity gate -------------------------------------
                 // A cluster is evaluated only when its ridge score for THIS token
                 // reaches mean + sigma * std over the layer's clusters. The gate is
                 // off unless explicitly enabled: the container's gamma_l was
                 // calibrated for the full sum, so pruning changes the objective.
-                let cluster_size = ((n_cold + cold_clusters.max(1) - 1) / cold_clusters.max(1)).max(1);
+                let cluster_size = n_cold.div_ceil(cold_clusters.max(1)).max(1);
                 let gate_threshold: Option<f32> = match self.sparse_gate_sigma {
                     Some(sigma)
                         if cold_clusters > 1
@@ -1597,10 +1673,7 @@ impl VrcRuntimeEngine {
             let float_count = w_ridge_raw.len() / std::mem::size_of::<f32>();
             if float_count >= cold_clusters * self.d_model {
                 let ridge_f32 = unsafe {
-                    std::slice::from_raw_parts(
-                        w_ridge_raw.as_ptr() as *const f32,
-                        float_count,
-                    )
+                    std::slice::from_raw_parts(w_ridge_raw.as_ptr() as *const f32, float_count)
                 };
 
                 #[cfg(target_arch = "x86_64")]
@@ -1612,7 +1685,9 @@ impl VrcRuntimeEngine {
                     let row = &ridge_f32[c * self.d_model..(c + 1) * self.d_model];
                     let mut dot = if has_avx2 {
                         #[cfg(target_arch = "x86_64")]
-                        unsafe { dot_f32_avx2(row.as_ptr(), current_input.as_ptr(), self.d_model) }
+                        unsafe {
+                            dot_f32_avx2(row.as_ptr(), current_input.as_ptr(), self.d_model)
+                        }
                         #[cfg(not(target_arch = "x86_64"))]
                         0.0f32
                     } else {
@@ -1629,112 +1704,182 @@ impl VrcRuntimeEngine {
                 }
 
                 // Top 20% predicted clusters
-                self.scratchpad.lookahead_scores[..cold_clusters]
-                    .sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                self.scratchpad.lookahead_scores[..cold_clusters].sort_unstable_by(|a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
 
-        #[cfg(feature = "experimental_collapse")]
-        {
-                let budget = (((cold_clusters as f32) * 0.20).ceil() as usize)
-                    .max(1)
-                    .min(cold_clusters);
-                // 2. Prefetch 100% of cold superblock segments corresponding to predicted clusters
-                if let Some(cold_raw) = self.model.cold_payload_bytes(target_layer_idx) {
-                    let header_size = std::mem::size_of::<VrcColdPayloadHeader>();
-                    if cold_raw.len() >= header_size {
-                        let cold_header = unsafe {
-                            std::ptr::read_unaligned(cold_raw.as_ptr() as *const VrcColdPayloadHeader)
-                        };
-                        let n_cold = cold_header.n_cold as usize;
-                        let words_per_row = cold_header.words_per_row as usize;
-                        let cluster_size = self.model.header().cluster_size as usize;
-                        let raw_ptr = cold_raw.as_ptr();
-                        let down_row_bytes = if cold_header.down_mode == 1 {
-                            (self.d_model / 8) * 4
-                        } else {
-                            self.d_model * 4
-                        };
+                #[cfg(feature = "experimental_collapse")]
+                {
+                    let budget = (((cold_clusters as f32) * 0.20).ceil() as usize)
+                        .max(1)
+                        .min(cold_clusters);
+                    // 2. Prefetch 100% of cold superblock segments corresponding to predicted clusters
+                    if let Some(cold_raw) = self.model.cold_payload_bytes(target_layer_idx) {
+                        let header_size = std::mem::size_of::<VrcColdPayloadHeader>();
+                        if cold_raw.len() >= header_size {
+                            let cold_header = unsafe {
+                                std::ptr::read_unaligned(
+                                    cold_raw.as_ptr() as *const VrcColdPayloadHeader
+                                )
+                            };
+                            let n_cold = cold_header.n_cold as usize;
+                            let words_per_row = cold_header.words_per_row as usize;
+                            let cluster_size = self.model.header().cluster_size as usize;
+                            let raw_ptr = cold_raw.as_ptr();
+                            let down_row_bytes = if cold_header.down_mode == 1 {
+                                (self.d_model / 8) * 4
+                            } else {
+                                self.d_model * 4
+                            };
 
-                        // Coalesce predicted cluster activations into continuous hardware bursts
-                        let n_pred = budget.min(64);
-                        let mut cluster_indices = [0u32; 64];
-                        for k in 0..n_pred {
-                            cluster_indices[k] = self.scratchpad.lookahead_scores[k].0 as u32;
-                        }
-                        cluster_indices[..n_pred].sort_unstable();
+                            // Coalesce predicted cluster activations into continuous hardware bursts
+                            let n_pred = budget.min(64);
+                            let mut cluster_indices = [0u32; 64];
+                            for k in 0..n_pred {
+                                cluster_indices[k] = self.scratchpad.lookahead_scores[k].0 as u32;
+                            }
+                            cluster_indices[..n_pred].sort_unstable();
 
-                        let mut burst_buf = [MemoryBurstRange::default(); 64];
-                        let burst_count = collapse_sparse_reads(&cluster_indices[..n_pred], 2, 16, &mut burst_buf);
+                            let mut burst_buf = [MemoryBurstRange::default(); 64];
+                            let burst_count = collapse_sparse_reads(
+                                &cluster_indices[..n_pred],
+                                2,
+                                16,
+                                &mut burst_buf,
+                            );
 
-                        for burst in &burst_buf[..burst_count] {
-                            let c_start = burst.block_start as usize * cluster_size;
-                            if c_start < n_cold {
-                                let total_burst_neurons = (burst.block_count as usize * cluster_size)
-                                    .min(n_cold - c_start);
-                                let bp_bytes = total_burst_neurons * words_per_row * 8;
-                                let down_bytes = total_burst_neurons * down_row_bytes;
-                                let scale_bytes = total_burst_neurons * 4;
+                            for burst in &burst_buf[..burst_count] {
+                                let c_start = burst.block_start as usize * cluster_size;
+                                if c_start < n_cold {
+                                    let total_burst_neurons = (burst.block_count as usize
+                                        * cluster_size)
+                                        .min(n_cold - c_start);
+                                    let bp_bytes = total_burst_neurons * words_per_row * 8;
+                                    let down_bytes = total_burst_neurons * down_row_bytes;
+                                    let scale_bytes = total_burst_neurons * 4;
 
-                                let g0_off = cold_header.gate_bp0_offset as usize + c_start * words_per_row * 8;
-                                let g1_off = cold_header.gate_bp1_offset as usize + c_start * words_per_row * 8;
-                                let u0_off = cold_header.up_bp0_offset as usize + c_start * words_per_row * 8;
-                                let u1_off = cold_header.up_bp1_offset as usize + c_start * words_per_row * 8;
-                                let down_off = cold_header.down_weights_offset as usize + c_start * down_row_bytes;
-                                let sc_g_off = cold_header.scales_offset as usize + c_start * 4;
-                                let sc_u_off = cold_header.scales_offset as usize + (n_cold + c_start) * 4;
-                                let sc_d_off = cold_header.scales_offset as usize + (2 * n_cold + c_start) * 4;
+                                    let g0_off = cold_header.gate_bp0_offset as usize
+                                        + c_start * words_per_row * 8;
+                                    let g1_off = cold_header.gate_bp1_offset as usize
+                                        + c_start * words_per_row * 8;
+                                    let u0_off = cold_header.up_bp0_offset as usize
+                                        + c_start * words_per_row * 8;
+                                    let u1_off = cold_header.up_bp1_offset as usize
+                                        + c_start * words_per_row * 8;
+                                    let down_off = cold_header.down_weights_offset as usize
+                                        + c_start * down_row_bytes;
+                                    let sc_g_off = cold_header.scales_offset as usize + c_start * 4;
+                                    let sc_u_off =
+                                        cold_header.scales_offset as usize + (n_cold + c_start) * 4;
+                                    let sc_d_off = cold_header.scales_offset as usize
+                                        + (2 * n_cold + c_start) * 4;
 
-                                unsafe {
-                                    // If burst is an isolated single-cluster outlier, emit non-temporal streaming hints
-                                    let is_orphan = burst.block_count == 1 && (burst.valid_mask.count_ones() == 1);
-                                    if is_orphan {
-                                        if g0_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(g0_off), bp_bytes);
-                                        }
-                                        if g1_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(g1_off), bp_bytes);
-                                        }
-                                        if u0_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(u0_off), bp_bytes);
-                                        }
-                                        if u1_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(u1_off), bp_bytes);
-                                        }
-                                        if down_off + down_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(down_off), down_bytes);
-                                        }
-                                        if sc_g_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(sc_g_off), scale_bytes);
-                                        }
-                                        if sc_u_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(sc_u_off), scale_bytes);
-                                        }
-                                        if cold_header.down_mode == 1 && sc_d_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint_nta(raw_ptr.add(sc_d_off), scale_bytes);
-                                        }
-                                    } else {
-                                        if g0_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(g0_off), bp_bytes);
-                                        }
-                                        if g1_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(g1_off), bp_bytes);
-                                        }
-                                        if u0_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(u0_off), bp_bytes);
-                                        }
-                                        if u1_off + bp_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(u1_off), bp_bytes);
-                                        }
-                                        if down_off + down_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(down_off), down_bytes);
-                                        }
-                                        if sc_g_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(sc_g_off), scale_bytes);
-                                        }
-                                        if sc_u_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(sc_u_off), scale_bytes);
-                                        }
-                                        if cold_header.down_mode == 1 && sc_d_off + scale_bytes <= cold_raw.len() {
-                                            prefetch_cache_line_hint(raw_ptr.add(sc_d_off), scale_bytes);
+                                    unsafe {
+                                        // If burst is an isolated single-cluster outlier, emit non-temporal streaming hints
+                                        let is_orphan = burst.block_count == 1
+                                            && (burst.valid_mask.count_ones() == 1);
+                                        if is_orphan {
+                                            if g0_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(g0_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if g1_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(g1_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if u0_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(u0_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if u1_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(u1_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if down_off + down_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(down_off),
+                                                    down_bytes,
+                                                );
+                                            }
+                                            if sc_g_off + scale_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(sc_g_off),
+                                                    scale_bytes,
+                                                );
+                                            }
+                                            if sc_u_off + scale_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(sc_u_off),
+                                                    scale_bytes,
+                                                );
+                                            }
+                                            if cold_header.down_mode == 1
+                                                && sc_d_off + scale_bytes <= cold_raw.len()
+                                            {
+                                                prefetch_cache_line_hint_nta(
+                                                    raw_ptr.add(sc_d_off),
+                                                    scale_bytes,
+                                                );
+                                            }
+                                        } else {
+                                            if g0_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(g0_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if g1_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(g1_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if u0_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(u0_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if u1_off + bp_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(u1_off),
+                                                    bp_bytes,
+                                                );
+                                            }
+                                            if down_off + down_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(down_off),
+                                                    down_bytes,
+                                                );
+                                            }
+                                            if sc_g_off + scale_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(sc_g_off),
+                                                    scale_bytes,
+                                                );
+                                            }
+                                            if sc_u_off + scale_bytes <= cold_raw.len() {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(sc_u_off),
+                                                    scale_bytes,
+                                                );
+                                            }
+                                            if cold_header.down_mode == 1
+                                                && sc_d_off + scale_bytes <= cold_raw.len()
+                                            {
+                                                prefetch_cache_line_hint(
+                                                    raw_ptr.add(sc_d_off),
+                                                    scale_bytes,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1743,7 +1888,6 @@ impl VrcRuntimeEngine {
                     }
                 }
             }
-        }
         }
     }
 }
@@ -1768,7 +1912,11 @@ mod tests {
         // Single shared fixture: real INT4 hot rows, real 2-bit/INT4 cold rows and
         // the per-block scale region the runtime now reads.
         versorc_core::vrc::codec_fixture_layer_payload(
-            layer_idx, d_model, d_ff, hot_count, cluster_size,
+            layer_idx,
+            d_model,
+            d_ff,
+            hot_count,
+            cluster_size,
         )
     }
 
@@ -1782,10 +1930,19 @@ mod tests {
             layer.update_thermal_states(&steady_input);
         }
 
-        for i in 0..4 {
-            let diff = (layer.thermal_states[i] - steady_input[i]).abs();
-            assert!(diff < 1e-3, "IIR filter did not converge to steady state at index {}: got {}, expected {}",
-                i, layer.thermal_states[i], steady_input[i]);
+        for (i, (&actual, &expected)) in layer.thermal_states[..4]
+            .iter()
+            .zip(&steady_input[..4])
+            .enumerate()
+        {
+            let diff = (actual - expected).abs();
+            assert!(
+                diff < 1e-3,
+                "IIR filter did not converge to steady state at index {}: got {}, expected {}",
+                i,
+                actual,
+                expected
+            );
         }
     }
 
@@ -1801,7 +1958,13 @@ mod tests {
 
         let mut layer_payloads = Vec::new();
         for l in 0..2 {
-            layer_payloads.push(build_layer_payload_v2(l, d_model, d_ff, hot_count, cluster_size));
+            layer_payloads.push(build_layer_payload_v2(
+                l,
+                d_model,
+                d_ff,
+                hot_count,
+                cluster_size,
+            ));
         }
 
         let header = VrcHeader {
@@ -1820,7 +1983,8 @@ mod tests {
             rotation_seed: versorc_core::vrc::VRC_ROTATION_SEED,
         };
 
-        VrcFileWriter::write_to_file(&test_vrc_path, header, &layer_payloads).expect("write .vrc failed");
+        VrcFileWriter::write_to_file(&test_vrc_path, header, &layer_payloads)
+            .expect("write .vrc failed");
 
         let mut engine = VrcRuntimeEngine::open(&test_vrc_path).expect("open runtime failed");
         assert_eq!(engine.total_layers(), 2);
@@ -1857,8 +2021,8 @@ mod tests {
 
                 // Test with deterministic pseudo-random bytes covering all 2-bit combinations
                 let mut packed_bytes = vec![0u8; n_bytes];
-                for i in 0..n_bytes {
-                    packed_bytes[i] = ((i * 17 + 3) & 0x0F) as u8;
+                for (i, b) in packed_bytes.iter_mut().enumerate() {
+                    *b = ((i * 17 + 3) & 0x0F) as u8;
                 }
 
                 let mut y_scalar = vec![0.5f32; d_model];
@@ -1882,7 +2046,10 @@ mod tests {
                     assert!(
                         diff < 1e-6,
                         "AVX2 mismatch at index {}: got {}, expected {}, diff {}",
-                        j, y_avx2[j], y_scalar[j], diff
+                        j,
+                        y_avx2[j],
+                        y_scalar[j],
+                        diff
                     );
                 }
             }
@@ -1916,12 +2083,21 @@ mod tests {
                 }
 
                 // 2. AVX2 dual dot
-                let (avx_g, avx_u) = unsafe {
-                    dot_f32_dual_avx2(x.as_ptr(), w_g.as_ptr(), w_u.as_ptr(), d_model)
-                };
+                let (avx_g, avx_u) =
+                    unsafe { dot_f32_dual_avx2(x.as_ptr(), w_g.as_ptr(), w_u.as_ptr(), d_model) };
 
-                assert!((avx_g - ref_g).abs() < 1e-4, "Gate dot mismatch: avx={}, ref={}", avx_g, ref_g);
-                assert!((avx_u - ref_u).abs() < 1e-4, "Up dot mismatch: avx={}, ref={}", avx_u, ref_u);
+                assert!(
+                    (avx_g - ref_g).abs() < 1e-4,
+                    "Gate dot mismatch: avx={}, ref={}",
+                    avx_g,
+                    ref_g
+                );
+                assert!(
+                    (avx_u - ref_u).abs() < 1e-4,
+                    "Up dot mismatch: avx={}, ref={}",
+                    avx_u,
+                    ref_u
+                );
 
                 // 3. Single dot AVX2
                 let avx_single = unsafe { dot_f32_avx2(x.as_ptr(), w_g.as_ptr(), d_model) };
@@ -1939,7 +2115,13 @@ mod tests {
                 }
                 for i in 0..d_model {
                     let diff = (y_avx[i] - y_ref[i]).abs();
-                    assert!(diff < 1e-5, "SAXPY mismatch at {}: avx={}, ref={}", i, y_avx[i], y_ref[i]);
+                    assert!(
+                        diff < 1e-5,
+                        "SAXPY mismatch at {}: avx={}, ref={}",
+                        i,
+                        y_avx[i],
+                        y_ref[i]
+                    );
                 }
             }
         }
@@ -1954,7 +2136,13 @@ mod tests {
 
         let mut layer_payloads = Vec::new();
         for l in 0..2 {
-            layer_payloads.push(build_layer_payload_v2(l, d_model, d_ff, hot_count, cluster_size));
+            layer_payloads.push(build_layer_payload_v2(
+                l,
+                d_model,
+                d_ff,
+                hot_count,
+                cluster_size,
+            ));
         }
 
         let header = VrcHeader {
@@ -1982,24 +2170,34 @@ mod tests {
         let mut output = vec![0.0f32; d_model];
 
         // 1. Layer 0 profiling
-        let timing0 = engine.forward_layer_profiled(0, &input, &mut output).expect("Profiled layer 0 failed");
+        let timing0 = engine
+            .forward_layer_profiled(0, &input, &mut output)
+            .expect("Profiled layer 0 failed");
         assert!(timing0.total_us > 0.0);
         assert!(timing0.lookahead_prefetch_us >= 0.0);
 
         // 2. Layer 1 profiling (last layer: lookahead prefetch must be 0)
-        let timing1 = engine.forward_layer_profiled(1, &input, &mut output).expect("Profiled layer 1 failed");
+        let timing1 = engine
+            .forward_layer_profiled(1, &input, &mut output)
+            .expect("Profiled layer 1 failed");
         assert_eq!(timing1.lookahead_prefetch_us, 0.0);
 
         // 3. Error handling: invalid layer index
-        assert!(engine.forward_layer_profiled(99, &input, &mut output).is_err());
+        assert!(engine
+            .forward_layer_profiled(99, &input, &mut output)
+            .is_err());
 
         // 4. Error handling: input length mismatch
         let bad_input = vec![0.1f32; d_model / 2];
-        assert!(engine.forward_layer_profiled(0, &bad_input, &mut output).is_err());
+        assert!(engine
+            .forward_layer_profiled(0, &bad_input, &mut output)
+            .is_err());
 
         // 5. Error handling: output length mismatch
         let mut bad_output = vec![0.0f32; d_model * 2];
-        assert!(engine.forward_layer_profiled(0, &input, &mut bad_output).is_err());
+        assert!(engine
+            .forward_layer_profiled(0, &input, &mut bad_output)
+            .is_err());
 
         let _ = std::fs::remove_file(test_vrc_path);
     }
@@ -2017,14 +2215,8 @@ mod tests {
         let layer_hot_counts = [32usize, 24usize, 16usize, 8usize];
 
         let mut layer_payloads = Vec::new();
-        for l in 0..total_layers {
-            layer_payloads.push(build_layer_payload_v2(
-                l,
-                d_model,
-                d_ff,
-                layer_hot_counts[l],
-                cluster_size,
-            ));
+        for (l, &hc) in layer_hot_counts.iter().enumerate().take(total_layers) {
+            layer_payloads.push(build_layer_payload_v2(l, d_model, d_ff, hc, cluster_size));
         }
 
         let header = VrcHeader {
@@ -2046,7 +2238,8 @@ mod tests {
         VrcFileWriter::write_to_file(&test_vrc_path, header, &layer_payloads)
             .expect("Failed to write variable hot .vrc file");
 
-        let mut engine = VrcRuntimeEngine::open(&test_vrc_path).expect("Failed to open variable hot engine");
+        let mut engine =
+            VrcRuntimeEngine::open(&test_vrc_path).expect("Failed to open variable hot engine");
         assert_eq!(engine.total_layers(), 4);
 
         // Verify each layer strictly read its own independent hot_neurons_count
@@ -2056,9 +2249,18 @@ mod tests {
         assert_eq!(engine.layers[3].hot_neurons_count, 8);
 
         // Verify pairwise inequality (H0 != H1 != H2 != H3)
-        assert_ne!(engine.layers[0].hot_neurons_count, engine.layers[1].hot_neurons_count);
-        assert_ne!(engine.layers[1].hot_neurons_count, engine.layers[2].hot_neurons_count);
-        assert_ne!(engine.layers[2].hot_neurons_count, engine.layers[3].hot_neurons_count);
+        assert_ne!(
+            engine.layers[0].hot_neurons_count,
+            engine.layers[1].hot_neurons_count
+        );
+        assert_ne!(
+            engine.layers[1].hot_neurons_count,
+            engine.layers[2].hot_neurons_count
+        );
+        assert_ne!(
+            engine.layers[2].hot_neurons_count,
+            engine.layers[3].hot_neurons_count
+        );
 
         let input = vec![0.1f32; d_model];
         let mut output = vec![0.0f32; d_model];
@@ -2067,8 +2269,17 @@ mod tests {
         // without buffer overflows or reallocations
         for l in 0..total_layers {
             let res = engine.forward_layer(l, &input, &mut output);
-            assert!(res.is_ok(), "forward_layer failed for layer {}: {:?}", l, res);
-            assert!(output.iter().all(|x| x.is_finite()), "NaN/Inf detected in output of layer {}", l);
+            assert!(
+                res.is_ok(),
+                "forward_layer failed for layer {}: {:?}",
+                l,
+                res
+            );
+            assert!(
+                output.iter().all(|x| x.is_finite()),
+                "NaN/Inf detected in output of layer {}",
+                l
+            );
         }
 
         let _ = std::fs::remove_file(test_vrc_path);

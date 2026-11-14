@@ -198,7 +198,10 @@ fn test_adv_02_thermal_priority_inversion_cascade_when_middle_tier_full() {
     for _ in 0..6 {
         gov.advance_tick(&[pinned_in_dram]);
     }
-    assert_eq!(gov.get_entry(&cold_in_vram).unwrap().tier, MemoryTier::NvmeCold);
+    assert_eq!(
+        gov.get_entry(&cold_in_vram).unwrap().tier,
+        MemoryTier::NvmeCold
+    );
 }
 
 // ============================================================================
@@ -245,7 +248,9 @@ fn test_adv_04_silent_tier2_lz4_bitrot_caught_by_blake3_gate() {
     let block_len = 65_536;
     let store = PhysicalTierStore::new(2 * 1024 * 1024).unwrap();
 
-    let raw: Vec<u8> = (0..block_len).map(|i| ((i * 73 + 19) % 251) as u8).collect();
+    let raw: Vec<u8> = (0..block_len)
+        .map(|i| ((i * 73 + 19) % 251) as u8)
+        .collect();
     let id = BlockId::new(3, 12, BlockKind::RoutedExpert);
     let desc = BlockDescriptor {
         id,
@@ -257,7 +262,9 @@ fn test_adv_04_silent_tier2_lz4_bitrot_caught_by_blake3_gate() {
     };
 
     // Ingest directly into ZramCool (Tier 2 compressed RAM)
-    store.ingest_block(desc, &raw, MemoryTier::ZramCool).unwrap();
+    store
+        .ingest_block(desc, &raw, MemoryTier::ZramCool)
+        .unwrap();
 
     // Inject a 1-byte bitflip inside the Tier 2 compressed buffer
     store.inject_tier2_bitflip_for_audit(id).unwrap();
@@ -281,12 +288,15 @@ fn test_adv_05_unaligned_network_buffer_and_cwe789_oom_wire_bomb() {
     let valid_hdr = VerifiedExpertPulseHeader::new(42, id, 0.25, 2048, digest);
 
     // 1. Place the 64-byte header at an UNALIGNED offset (+1 byte) inside a 128-byte buffer
-    let mut unaligned_buf = vec![0u8; 128];
+    let mut unaligned_buf = [0u8; 128];
     unaligned_buf[1..65].copy_from_slice(valid_hdr.as_bytes());
 
     // `from_bytes` must NOT panic on unaligned slice; it must return a clean `Err` or succeed safely
     let aligned_attempt = VerifiedExpertPulseHeader::from_bytes(&unaligned_buf[1..65]);
-    assert!(aligned_attempt.is_err(), "Unaligned borrow must return Err, never panic");
+    assert!(
+        aligned_attempt.is_err(),
+        "Unaligned borrow must return Err, never panic"
+    );
 
     // `decode_unaligned` must succeed from the exact same +1 offset
     let decoded = VerifiedExpertPulseHeader::decode_unaligned(&unaligned_buf[1..65])
@@ -331,7 +341,10 @@ fn test_adv_06_nan_inf_poisoning_firewall_in_tick_and_slot_pool() {
         Ok(())
     });
 
-    assert!(res.is_err(), "SlotScratchpadPool must reject NaN output from any expert slot");
+    assert!(
+        res.is_err(),
+        "SlotScratchpadPool must reject NaN output from any expert slot"
+    );
     // Output buffer must remain uncorrupted by NaN
     assert!(out.iter().all(|v| v.is_finite()));
 
@@ -375,7 +388,10 @@ fn test_adv_07_aba_cas_storm_and_zero_byte_lease_rejection_in_community_quota() 
             let req_size = ((tid % 4) + 1) as u64 * 1024 * 1024; // 1..4 MiB asymmetric leases
             for _ in 0..2_000 {
                 if let Some(lease) = q.try_acquire(req_size) {
-                    assert!(q.used() <= limit, "Quota limit violated under asymmetric CAS storm!");
+                    assert!(
+                        q.used() <= limit,
+                        "Quota limit violated under asymmetric CAS storm!"
+                    );
                     drop(lease);
                 }
             }
@@ -385,7 +401,11 @@ fn test_adv_07_aba_cas_storm_and_zero_byte_lease_rejection_in_community_quota() 
     for h in handles {
         h.join().unwrap();
     }
-    assert_eq!(quota.used(), 0, "Exact zero byte leak after 32,000 asymmetric CAS cycles");
+    assert_eq!(
+        quota.used(),
+        0,
+        "Exact zero byte leak after 32,000 asymmetric CAS cycles"
+    );
 }
 
 // ============================================================================
@@ -397,7 +417,9 @@ fn test_adv_08_hot_tier_demotion_generation_bit_parity() {
     let block_len = 65_536; // 64 KiB
     let store = PhysicalTierStore::new(4 * 1024 * 1024).unwrap();
 
-    let raw: Vec<u8> = (0..block_len).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+    let raw: Vec<u8> = (0..block_len)
+        .map(|i| ((i * 37 + 13) % 256) as u8)
+        .collect();
     let id = BlockId::new(5, 2, BlockKind::RoutedExpert);
     let desc = BlockDescriptor {
         id,
@@ -409,7 +431,9 @@ fn test_adv_08_hot_tier_demotion_generation_bit_parity() {
     };
 
     // 1. Ingest into Tier 1 (DramWarm THP Arena)
-    store.ingest_block(desc, &raw, MemoryTier::DramWarm).unwrap();
+    store
+        .ingest_block(desc, &raw, MemoryTier::DramWarm)
+        .unwrap();
     assert_eq!(store.get_tier(&id), Some(MemoryTier::DramWarm));
 
     // 2. Read expert weights while in Tier 1 and compute dot product
@@ -521,11 +545,11 @@ fn test_adv_09_watchdog_blackhole_socket_hard_deadline() {
     let horizon = DynamicTickHorizon {
         model_ceiling: MemoryTier::RemotePeer,
         tier_latencies_ns: [
-            10_000,        // VRAM: 10 µs
-            50_000,        // DRAM: 50 µs
-            500_000,       // zram: 500 µs
-            2_000_000,     // NVMe: 2 ms
-            10_000_000,    // Remote: 10 ms
+            10_000,     // VRAM: 10 µs
+            50_000,     // DRAM: 50 µs
+            500_000,    // zram: 500 µs
+            2_000_000,  // NVMe: 2 ms
+            10_000_000, // Remote: 10 ms
         ],
     };
 
@@ -607,7 +631,10 @@ fn test_adv_10_heterogeneous_igpu_cpu_dual_dispatch_numerical_parity() {
 
     let max_diff = verify_cpu_igpu_gemv_numerical_parity(2048, 1408)
         .expect("CPU vs UMA iGPU numerical parity verification");
-    println!("Zen 4 CPU vs Radeon 680M UMA max absolute difference: {:.2e}", max_diff);
+    println!(
+        "Zen 4 CPU vs Radeon 680M UMA max absolute difference: {:.2e}",
+        max_diff
+    );
     // Real physical IEEE-754 tree reduction drift across 2048 FP32 elements is bounded by ~O(N * eps) ~ 2.4e-4
     assert!(
         max_diff < 2e-4,

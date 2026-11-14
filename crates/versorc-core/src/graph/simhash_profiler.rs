@@ -32,7 +32,7 @@ pub struct StreamingSimHashLayer {
     pub d_ff: usize,
     pub num_hyperplanes: usize,
     pub num_tokens: usize,
-    hyperplanes: Vec<f32>, // [B, M_tokens] empaquetado
+    hyperplanes: Vec<f32>,  // [B, M_tokens] empaquetado
     accumulators: Vec<f32>, // [d_ff, B]
     pub signatures: Vec<SimHash256>,
 }
@@ -111,8 +111,8 @@ impl StreamingSimHashLayer {
         w_down_norm: f32,
     ) {
         let limit = num_tokens.min(y_u_tokens.len());
-        for t in 0..limit {
-            let magnitude = y_u_tokens[t].abs() * w_down_norm;
+        for (t, &yu) in y_u_tokens.iter().enumerate().take(limit) {
+            let magnitude = yu.abs() * w_down_norm;
             if magnitude < 1e-7 {
                 continue;
             }
@@ -137,8 +137,8 @@ impl StreamingSimHashLayer {
         let acc_offset = neuron_idx * self.num_hyperplanes;
         let limit = self.num_tokens.min(y_u_tokens.len());
 
-        for t in 0..limit {
-            let magnitude = y_u_tokens[t].abs() * w_down_norm;
+        for (t, &yu) in y_u_tokens.iter().enumerate().take(limit) {
+            let magnitude = yu.abs() * w_down_norm;
             if magnitude < 1e-7 {
                 continue;
             }

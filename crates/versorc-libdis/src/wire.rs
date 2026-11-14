@@ -50,7 +50,11 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 /// Computes the keyed BLAKE3 message authentication code (MAC) for a frame.
 #[inline]
-pub fn compute_auth_mac(key: &[u8; 32], header_prefix_32b: &[u8; 32], payload_bytes: &[u8]) -> [u8; 32] {
+pub fn compute_auth_mac(
+    key: &[u8; 32],
+    header_prefix_32b: &[u8; 32],
+    payload_bytes: &[u8],
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(key);
     hasher.update(header_prefix_32b);
     hasher.update(payload_bytes);
@@ -114,8 +118,7 @@ impl MoeWireHeader {
                 "invalid VMOE wire magic",
             ));
         }
-        let weight_or_status =
-            f32::from_bits(u32::from_le_bytes(buf[20..24].try_into().unwrap()));
+        let weight_or_status = f32::from_bits(u32::from_le_bytes(buf[20..24].try_into().unwrap()));
         let d_model = u32::from_le_bytes(buf[24..28].try_into().unwrap());
         let payload_checksum = u32::from_le_bytes(buf[28..32].try_into().unwrap());
         let layer = u16::from_le_bytes([buf[16], buf[17]]);
@@ -374,7 +377,11 @@ pub fn read_forward_response_slice_auth<R: Read>(
     if out_y.len() < d {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("out_y slice length {} < response d_model {}", out_y.len(), d),
+            format!(
+                "out_y slice length {} < response d_model {}",
+                out_y.len(),
+                d
+            ),
         ));
     }
 

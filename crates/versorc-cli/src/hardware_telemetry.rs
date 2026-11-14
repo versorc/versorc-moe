@@ -115,7 +115,10 @@ impl ComputeEngines {
                     .map(|i| format!("{} (UMA Unified Memory)", i.device_name))
                     .unwrap_or_else(|| "None (Not Present)".to_string()),
             ),
-            Err(_) => ("None (Not Present)".to_string(), "None (Not Present)".to_string()),
+            Err(_) => (
+                "None (Not Present)".to_string(),
+                "None (Not Present)".to_string(),
+            ),
         };
 
         Self {
@@ -146,6 +149,12 @@ pub struct HardwareTelemetrySampler {
     _bg_worker: Option<std::thread::JoinHandle<()>>,
 }
 
+impl Default for HardwareTelemetrySampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HardwareTelemetrySampler {
     pub fn new() -> Self {
         Self::with_config(true, 4.0)
@@ -158,15 +167,19 @@ impl HardwareTelemetrySampler {
         let engines = ComputeEngines::probe();
         let has_discrete = !engines.dgpu_name.starts_with("None");
 
-        let (init_dgpu_total, init_dgpu_used) = if let Ok(topo) = versorc_tiering::probe_vulkan_topology(0.75) {
-            if let Some(d) = topo.discrete {
-                (d.total_device_local_bytes / (1024 * 1024), d.heap_usage_bytes / (1024 * 1024))
+        let (init_dgpu_total, init_dgpu_used) =
+            if let Ok(topo) = versorc_tiering::probe_vulkan_topology(0.75) {
+                if let Some(d) = topo.discrete {
+                    (
+                        d.total_device_local_bytes / (1024 * 1024),
+                        d.heap_usage_bytes / (1024 * 1024),
+                    )
+                } else {
+                    (0, 0)
+                }
             } else {
                 (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
+            };
 
         let dgpu_total = Arc::new(AtomicU64::new(init_dgpu_total));
         let dgpu_used = Arc::new(AtomicU64::new(init_dgpu_used));
@@ -184,28 +197,32 @@ impl HardwareTelemetrySampler {
         let bg = if has_discrete {
             std::thread::Builder::new()
                 .name("versorc-dgpu-telemetry".to_string())
-                .spawn(move || {
-                    loop {
-                        if en_clone.load(Ordering::Relaxed) {
-                            if let Ok(output) = std::process::Command::new("nvidia-smi")
-                                .args(["--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"])
-                                .output()
-                            {
-                                if output.status.success() {
-                                    let text = String::from_utf8_lossy(&output.stdout);
-                                    let parts: Vec<&str> = text.trim().split(',').collect();
-                                    if parts.len() == 2 {
-                                        if let (Ok(tot), Ok(used)) = (parts[0].trim().parse::<u64>(), parts[1].trim().parse::<u64>()) {
-                                            dt.store(tot, Ordering::Relaxed);
-                                            du.store(used, Ordering::Relaxed);
-                                        }
+                .spawn(move || loop {
+                    if en_clone.load(Ordering::Relaxed) {
+                        if let Ok(output) = std::process::Command::new("nvidia-smi")
+                            .args([
+                                "--query-gpu=memory.total,memory.used",
+                                "--format=csv,noheader,nounits",
+                            ])
+                            .output()
+                        {
+                            if output.status.success() {
+                                let text = String::from_utf8_lossy(&output.stdout);
+                                let parts: Vec<&str> = text.trim().split(',').collect();
+                                if parts.len() == 2 {
+                                    if let (Ok(tot), Ok(used)) = (
+                                        parts[0].trim().parse::<u64>(),
+                                        parts[1].trim().parse::<u64>(),
+                                    ) {
+                                        dt.store(tot, Ordering::Relaxed);
+                                        du.store(used, Ordering::Relaxed);
                                     }
                                 }
                             }
                         }
-                        let dur = int_clone.load(Ordering::Relaxed).max(500);
-                        std::thread::sleep(Duration::from_millis(dur));
                     }
+                    let dur = int_clone.load(Ordering::Relaxed).max(500);
+                    std::thread::sleep(Duration::from_millis(dur));
                 })
                 .ok()
         } else {
@@ -220,7 +237,11 @@ impl HardwareTelemetrySampler {
 
         let mut sampler = Self {
             prev_overall: initial_overall,
-            prev_cores: if initial_per_core.is_empty() { initial_cores } else { initial_per_core },
+            prev_cores: if initial_per_core.is_empty() {
+                initial_cores
+            } else {
+                initial_per_core
+            },
             last_stat_sample: Instant::now() - Duration::from_secs(10), // Force first sample
             cached_cpu_info: cpu_info.clone(),
             cached_engines: engines.clone(),
@@ -259,7 +280,8 @@ impl HardwareTelemetrySampler {
     }
 
     pub fn set_interval_secs(&self, secs: f32) {
-        self.interval_ms.store((secs.max(0.5) * 1000.0) as u64, Ordering::Relaxed);
+        self.interval_ms
+            .store((secs.max(0.5) * 1000.0) as u64, Ordering::Relaxed);
     }
 
     pub fn interval_secs(&self) -> f32 {
@@ -288,7 +310,9 @@ impl HardwareTelemetrySampler {
     }
 
     fn detect_cpu_info() -> (String, usize, usize) {
-        let logical_fallback = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let logical_fallback = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         let mut model = "Host Processor".to_string();
         let mut physical = logical_fallback;
         let mut logical = logical_fallback;
@@ -344,11 +368,17 @@ impl HardwareTelemetrySampler {
         if let Ok(content) = fs::read_to_string("/proc/meminfo") {
             for line in content.lines() {
                 if line.starts_with("MemTotal:") {
-                    if let Some(kb) = extract_kb(line) { snap.ram_total_bytes = kb * 1024; }
+                    if let Some(kb) = extract_kb(line) {
+                        snap.ram_total_bytes = kb * 1024;
+                    }
                 } else if line.starts_with("MemAvailable:") {
-                    if let Some(kb) = extract_kb(line) { snap.ram_available_bytes = kb * 1024; }
+                    if let Some(kb) = extract_kb(line) {
+                        snap.ram_available_bytes = kb * 1024;
+                    }
                 } else if line.starts_with("SwapTotal:") {
-                    if let Some(kb) = extract_kb(line) { snap.swap_total_bytes = kb * 1024; }
+                    if let Some(kb) = extract_kb(line) {
+                        snap.swap_total_bytes = kb * 1024;
+                    }
                 } else if line.starts_with("SwapFree:") {
                     if let Some(kb) = extract_kb(line) {
                         let free_b = kb * 1024;
@@ -356,16 +386,22 @@ impl HardwareTelemetrySampler {
                     }
                 }
             }
-            snap.ram_used_bytes = snap.ram_total_bytes.saturating_sub(snap.ram_available_bytes);
+            snap.ram_used_bytes = snap
+                .ram_total_bytes
+                .saturating_sub(snap.ram_available_bytes);
         }
 
         // 2. Process RSS and VIRT from /proc/self/status
         if let Ok(content) = fs::read_to_string("/proc/self/status") {
             for line in content.lines() {
                 if line.starts_with("VmSize:") {
-                    if let Some(kb) = extract_kb(line) { snap.process_virt_bytes = kb * 1024; }
+                    if let Some(kb) = extract_kb(line) {
+                        snap.process_virt_bytes = kb * 1024;
+                    }
                 } else if line.starts_with("VmRSS:") {
-                    if let Some(kb) = extract_kb(line) { snap.process_rss_bytes = kb * 1024; }
+                    if let Some(kb) = extract_kb(line) {
+                        snap.process_rss_bytes = kb * 1024;
+                    }
                 }
             }
         }
@@ -425,10 +461,17 @@ impl HardwareTelemetrySampler {
 
         let mut core_pcts = Vec::with_capacity(cores.len());
         for (i, cur) in cores.iter().enumerate() {
-            let prev = self.prev_cores.get(i).unwrap_or(&CpuJiffies { busy: 0, total: 0 });
+            let prev = self
+                .prev_cores
+                .get(i)
+                .unwrap_or(&CpuJiffies { busy: 0, total: 0 });
             let d_busy = cur.busy.saturating_sub(prev.busy) as f32;
             let d_tot = cur.total.saturating_sub(prev.total) as f32;
-            let pct = if d_tot > 0.0 { (d_busy / d_tot) * 100.0 } else { 0.0 };
+            let pct = if d_tot > 0.0 {
+                (d_busy / d_tot) * 100.0
+            } else {
+                0.0
+            };
             core_pcts.push(pct.clamp(0.0, 100.0));
         }
 
@@ -482,10 +525,22 @@ fn parse_stat_line(line: &str) -> CpuJiffies {
         let nice = parts[2].parse::<u64>().unwrap_or(0);
         let system = parts[3].parse::<u64>().unwrap_or(0);
         let idle = parts[4].parse::<u64>().unwrap_or(0);
-        let iowait = parts.get(5).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let irq = parts.get(6).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let softirq = parts.get(7).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let steal = parts.get(8).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let iowait = parts
+            .get(5)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let irq = parts
+            .get(6)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let softirq = parts
+            .get(7)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let steal = parts
+            .get(8)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
 
         let busy = user + nice + system + irq + softirq + steal;
         let total = busy + idle + iowait;
@@ -514,25 +569,57 @@ mod tests {
         let (mem, cpu, engines) = sampler.sample();
 
         // 1. Verify Host RAM
-        assert!(mem.ram_total_bytes > 1024 * 1024 * 1024, "Total RAM must be > 1 GB");
+        assert!(
+            mem.ram_total_bytes > 1024 * 1024 * 1024,
+            "Total RAM must be > 1 GB"
+        );
         assert!(mem.ram_available_bytes > 0, "Available RAM must be > 0");
-        assert!(mem.ram_used_bytes <= mem.ram_total_bytes, "Used RAM cannot exceed Total RAM");
+        assert!(
+            mem.ram_used_bytes <= mem.ram_total_bytes,
+            "Used RAM cannot exceed Total RAM"
+        );
 
         // 2. Verify CPU Topology & Cores
         assert!(cpu.physical_cores >= 1, "Physical cores must be >= 1");
-        assert!(cpu.logical_threads >= cpu.physical_cores, "Logical threads must be >= physical cores");
-        assert_eq!(cpu.core_loads_pct.len(), cpu.logical_threads, "Must report load for all logical threads");
+        assert!(
+            cpu.logical_threads >= cpu.physical_cores,
+            "Logical threads must be >= physical cores"
+        );
+        assert_eq!(
+            cpu.core_loads_pct.len(),
+            cpu.logical_threads,
+            "Must report load for all logical threads"
+        );
 
         // 3. Verify Compute Engines
-        assert!(!engines.dgpu_name.is_empty(), "dGPU descriptor must be present");
-        assert!(!engines.igpu_name.is_empty(), "iGPU descriptor must be present");
-        assert!(!engines.mesh_cluster.is_empty(), "Mesh descriptor must be present");
+        assert!(
+            !engines.dgpu_name.is_empty(),
+            "dGPU descriptor must be present"
+        );
+        assert!(
+            !engines.igpu_name.is_empty(),
+            "iGPU descriptor must be present"
+        );
+        assert!(
+            !engines.mesh_cluster.is_empty(),
+            "Mesh descriptor must be present"
+        );
 
         println!("[Empirical Telemetry Verified]");
-        println!("  * CPU: {} ({}C/{}T)", cpu.model_name, cpu.physical_cores, cpu.logical_threads);
-        println!("  * RAM: {:.2} GB Total | {:.2} GB Used", mem.ram_total_bytes as f64 / 1e9, mem.ram_used_bytes as f64 / 1e9);
+        println!(
+            "  * CPU: {} ({}C/{}T)",
+            cpu.model_name, cpu.physical_cores, cpu.logical_threads
+        );
+        println!(
+            "  * RAM: {:.2} GB Total | {:.2} GB Used",
+            mem.ram_total_bytes as f64 / 1e9,
+            mem.ram_used_bytes as f64 / 1e9
+        );
         println!("  * Cores Count: {}", cpu.core_loads_pct.len());
-        println!("  * dGPU VRAM: {} MB | iGPU GTT: {} MB", mem.dgpu_vram_total_mb, mem.igpu_gtt_total_mb);
+        println!(
+            "  * dGPU VRAM: {} MB | iGPU GTT: {} MB",
+            mem.dgpu_vram_total_mb, mem.igpu_gtt_total_mb
+        );
     }
 
     #[test]
@@ -552,7 +639,10 @@ mod tests {
         let (mem, cpu, _) = sampler.sample();
         let elapsed = t0.elapsed();
         // Disabled sample should take less than 50 microseconds
-        assert!(elapsed.as_micros() < 50, "Disabled sample must be instantaneous cache return");
+        assert!(
+            elapsed.as_micros() < 50,
+            "Disabled sample must be instantaneous cache return"
+        );
         assert!(mem.ram_total_bytes > 0);
         assert!(cpu.logical_threads > 0);
 

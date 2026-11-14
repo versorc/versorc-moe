@@ -78,14 +78,23 @@ impl ModelResolver {
             if let Some(exe_dir) = exe_path.parent() {
                 dirs.push((exe_dir.join("models"), "Binary Dir (models)"));
                 dirs.push((exe_dir.join("../models"), "Binary Parent (../models)"));
-                dirs.push((exe_dir.join("../../models"), "Workspace Root (../../models)"));
-                dirs.push((exe_dir.join("../../../models"), "Workspace Parent (../../../models)"));
+                dirs.push((
+                    exe_dir.join("../../models"),
+                    "Workspace Root (../../models)",
+                ));
+                dirs.push((
+                    exe_dir.join("../../../models"),
+                    "Workspace Parent (../../../models)",
+                ));
             }
         }
 
         // 3. Compile-time Cargo manifest workspace directories
         let compile_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        dirs.push((compile_manifest.join("../../models"), "Workspace Models (CARGO_MANIFEST_DIR/../../models)"));
+        dirs.push((
+            compile_manifest.join("../../models"),
+            "Workspace Models (CARGO_MANIFEST_DIR/../../models)",
+        ));
         dirs.push((compile_manifest.join("../models"), "Crate Parent Models"));
         dirs.push((compile_manifest.join("models"), "Crate Models"));
 
@@ -109,7 +118,10 @@ impl ModelResolver {
             dirs.push((home_p.join(".ollama/models/blobs"), "Ollama Store (User)"));
             dirs.push((home_p.join(".cache/huggingface/hub"), "Hugging Face Cache"));
         }
-        dirs.push((PathBuf::from("/usr/share/ollama/.ollama/models/blobs"), "Ollama Store (System)"));
+        dirs.push((
+            PathBuf::from("/usr/share/ollama/.ollama/models/blobs"),
+            "Ollama Store (System)",
+        ));
 
         dirs
     }
@@ -208,32 +220,42 @@ impl ModelResolver {
                     let companion = if same_dir_gguf.exists() {
                         Some(same_dir_gguf)
                     } else {
-                        let stem = direct_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                        let stem = direct_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
                         let base_prefix = get_model_base_prefix(stem);
-                        all_models.iter().find(|m| {
-                            m.format == ModelFormat::Gguf && (
-                                m.name.contains(stem)
-                                || stem.contains(&m.name[..m.name.len().saturating_sub(5)])
-                                || get_model_base_prefix(&m.name) == base_prefix
-                            )
-                        }).map(|m| m.path.clone())
+                        all_models
+                            .iter()
+                            .find(|m| {
+                                m.format == ModelFormat::Gguf
+                                    && (m.name.contains(stem)
+                                        || stem.contains(&m.name[..m.name.len().saturating_sub(5)])
+                                        || get_model_base_prefix(&m.name) == base_prefix)
+                            })
+                            .map(|m| m.path.clone())
                     };
                     return Ok((direct_path, companion));
                 } else if query.ends_with(".gguf") {
                     // User supplied GGUF directly; check if .vrc twin exists in same dir or stores
-                    let stem = direct_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    let stem = direct_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
                     let same_dir_vrc = direct_path.with_extension("vrc");
                     let vrc_twin = if same_dir_vrc.exists() {
                         Some(same_dir_vrc)
                     } else {
                         let base_prefix = get_model_base_prefix(stem);
-                        all_models.iter().find(|m| {
-                            m.format == ModelFormat::Vrc && (
-                                m.name.contains(stem)
-                                || stem.contains(&m.name[..m.name.len().saturating_sub(4)])
-                                || get_model_base_prefix(&m.name) == base_prefix
-                            )
-                        }).map(|m| m.path.clone())
+                        all_models
+                            .iter()
+                            .find(|m| {
+                                m.format == ModelFormat::Vrc
+                                    && (m.name.contains(stem)
+                                        || stem.contains(&m.name[..m.name.len().saturating_sub(4)])
+                                        || get_model_base_prefix(&m.name) == base_prefix)
+                            })
+                            .map(|m| m.path.clone())
                     };
 
                     if let Some(vrc) = vrc_twin {
@@ -250,12 +272,21 @@ impl ModelResolver {
         }
 
         // 2. Semantic query matching against discovered models
-        let vrc_models: Vec<&DiscoveredModel> = all_models.iter().filter(|m| m.format == ModelFormat::Vrc).collect();
-        let gguf_models: Vec<&DiscoveredModel> = all_models.iter().filter(|m| m.format == ModelFormat::Gguf).collect();
+        let vrc_models: Vec<&DiscoveredModel> = all_models
+            .iter()
+            .filter(|m| m.format == ModelFormat::Vrc)
+            .collect();
+        let gguf_models: Vec<&DiscoveredModel> = all_models
+            .iter()
+            .filter(|m| m.format == ModelFormat::Gguf)
+            .collect();
 
         if let Some(query) = model_query {
             let q_lower = query.to_lowercase().replace(':', "-");
-            let tokens: Vec<&str> = q_lower.split(|c: char| c == '-' || c == '_' || c == '.').filter(|s| !s.is_empty()).collect();
+            let tokens: Vec<&str> = q_lower
+                .split(['-', '_', '.'])
+                .filter(|s| !s.is_empty())
+                .collect();
 
             // Best match among .vrc models
             let mut best_vrc: Option<(&DiscoveredModel, usize)> = None;
@@ -269,12 +300,16 @@ impl ModelResolver {
 
             if let Some((matched_vrc, _)) = best_vrc {
                 let stem = matched_vrc.name.trim_end_matches(".vrc");
-                let companion = gguf_models.iter().find(|gm| {
-                    let g_lower = gm.name.to_lowercase();
-                    tokens.iter().all(|&t| g_lower.contains(t))
-                        || g_lower.contains(stem)
-                        || get_model_base_prefix(&gm.name) == get_model_base_prefix(&matched_vrc.name)
-                }).map(|gm| gm.path.clone());
+                let companion = gguf_models
+                    .iter()
+                    .find(|gm| {
+                        let g_lower = gm.name.to_lowercase();
+                        tokens.iter().all(|&t| g_lower.contains(t))
+                            || g_lower.contains(stem)
+                            || get_model_base_prefix(&gm.name)
+                                == get_model_base_prefix(&matched_vrc.name)
+                    })
+                    .map(|gm| gm.path.clone());
 
                 return Ok((matched_vrc.path.clone(), companion));
             }
@@ -290,7 +325,11 @@ impl ModelResolver {
             }
 
             if let Some((matched_gguf, _)) = best_gguf {
-                let stem = matched_gguf.path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+                let stem = matched_gguf
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model");
                 return Err(format!(
                     "Found base GGUF model '{}' in {}, but it has not been crystallized to .vrc yet.\n\
                     Run compilation:\n  versorc-moe compile --input {} --output ./models/{}.vrc",
@@ -309,11 +348,14 @@ impl ModelResolver {
         if let Some(first_vrc) = vrc_models.first() {
             let stem = first_vrc.name.trim_end_matches(".vrc");
             let base_prefix = get_model_base_prefix(stem);
-            let companion = gguf_models.iter().find(|gm| {
-                gm.name.contains(stem)
-                    || get_model_base_prefix(&gm.name) == base_prefix
-                    || (base_prefix.len() > 5 && gm.name.starts_with(base_prefix))
-            }).map(|gm| gm.path.clone());
+            let companion = gguf_models
+                .iter()
+                .find(|gm| {
+                    gm.name.contains(stem)
+                        || get_model_base_prefix(&gm.name) == base_prefix
+                        || (base_prefix.len() > 5 && gm.name.starts_with(base_prefix))
+                })
+                .map(|gm| gm.path.clone());
             return Ok((first_vrc.path.clone(), companion));
         }
 

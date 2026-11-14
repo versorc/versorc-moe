@@ -85,13 +85,19 @@ pub unsafe extern "C" fn versorc_context_forward_ffn(
     let input = slice::from_raw_parts(input_ptr, d_model as usize);
     let output = slice::from_raw_parts_mut(output_ptr, d_model as usize);
 
-    match context.engine.forward_layer(layer_idx as usize, input, output) {
+    match context
+        .engine
+        .forward_layer(layer_idx as usize, input, output)
+    {
         Ok(()) => 0,
         Err(_) => -2,
     }
 }
 
 /// Returns the embedding dimension `d_model` of an active context.
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer previously returned by [`versorc_context_create`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_d_model(ctx: *const VersorCContext) -> u32 {
     if ctx.is_null() {
@@ -101,6 +107,9 @@ pub unsafe extern "C" fn versorc_context_d_model(ctx: *const VersorCContext) -> 
 }
 
 /// Returns the total layer count of an active context.
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer previously returned by [`versorc_context_create`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_total_layers(ctx: *const VersorCContext) -> u32 {
     if ctx.is_null() {
@@ -161,7 +170,11 @@ pub extern "C" fn versorc_bridge_free_model() -> i32 {
 /// Executes via an atomic relaxed load taking < 1 nanosecond (0 overhead).
 #[no_mangle]
 pub extern "C" fn versorc_bridge_is_active() -> i32 {
-    if BRIDGE_ACTIVE.load(Ordering::Relaxed) { 1 } else { 0 }
+    if BRIDGE_ACTIVE.load(Ordering::Relaxed) {
+        1
+    } else {
+        0
+    }
 }
 
 /// Returns the embedding dimension `d_model` of the loaded global model (or 0 if none).
@@ -263,8 +276,7 @@ mod tests {
             rotation_seed: 0,
         };
 
-        let layer0 =
-            versorc_core::vrc::codec_fixture_layer_payload(0, 64, 256, 16, 256);
+        let layer0 = versorc_core::vrc::codec_fixture_layer_payload(0, 64, 256, 16, 256);
 
         VrcFileWriter::write_to_file(&path, header, &[layer0]).expect("Failed to write model");
         path
@@ -341,7 +353,11 @@ mod tests {
         }
         let elapsed = t_start.elapsed();
         let ns_per_call = elapsed.as_nanos() as f64 / 10_000.0;
-        assert!(ns_per_call < 50.0, "Bypass latency too high: {:.2} ns/call", ns_per_call);
+        assert!(
+            ns_per_call < 50.0,
+            "Bypass latency too high: {:.2} ns/call",
+            ns_per_call
+        );
 
         let _ = std::fs::remove_file(path);
     }

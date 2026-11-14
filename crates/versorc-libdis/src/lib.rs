@@ -99,7 +99,8 @@ mod tests {
 
     #[test]
     fn test_universal64_and_full_self_audit() {
-        let metrics = run_libdis_comprehensive_audit().expect("libdis comprehensive audit must pass");
+        let metrics =
+            run_libdis_comprehensive_audit().expect("libdis comprehensive audit must pass");
         assert!(metrics.asm_vs_swar_max_diff < 1e-4);
         assert!(metrics.dot_throughput_gbps > 0.1);
         assert!(metrics.pooled_quickack_rpc_us > 0.0);
@@ -119,7 +120,10 @@ mod tests {
         let mut cursor = std::io::Cursor::new(pipe);
         let mut out_x = Vec::new();
         let res = read_forward_request(&mut cursor, &mut out_x);
-        assert!(res.is_err(), "64-bit wire checksum must reject corrupted payload");
+        assert!(
+            res.is_err(),
+            "64-bit wire checksum must reject corrupted payload"
+        );
     }
 
     #[test]
@@ -127,8 +131,8 @@ mod tests {
         let n = 256;
         let mut packed = vec![0u8; n / 2];
         let mut x = vec![0.0f32; n];
-        for i in 0..n {
-            x[i] = ((i as f32) * 0.17).sin();
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.17).sin();
         }
         for (i, b) in packed.iter_mut().enumerate() {
             let q0 = ((i * 3) % 15) as u8;
@@ -139,7 +143,12 @@ mod tests {
         let scale = 0.042;
         let swar_dot = dot_int4_signed_row_universal64(&packed, scale, &x);
         let disp_dot = dot_int4_signed_row_dispatched(&packed, scale, &x);
-        assert!((swar_dot - disp_dot).abs() < 1e-4, "INT4 dot parity failed: {} vs {}", swar_dot, disp_dot);
+        assert!(
+            (swar_dot - disp_dot).abs() < 1e-4,
+            "INT4 dot parity failed: {} vs {}",
+            swar_dot,
+            disp_dot
+        );
 
         let mut y_swar = vec![1.0f32; n];
         let mut y_disp = vec![1.0f32; n];
@@ -151,7 +160,9 @@ mod tests {
             assert!(
                 (y_swar[i] - y_disp[i]).abs() < 1e-4,
                 "SAXPY parity failed at index {}: swar {} vs disp {}",
-                i, y_swar[i], y_disp[i]
+                i,
+                y_swar[i],
+                y_disp[i]
             );
         }
     }
@@ -176,8 +187,8 @@ mod tests {
         }
 
         let mut x = vec![0.0f32; 256];
-        for i in 0..256 {
-            x[i] = ((i as f32) * 0.05).cos();
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.05).cos();
         }
 
         let swar_res = dot_block_q4_k_universal64(&block, &x);
@@ -185,7 +196,8 @@ mod tests {
         assert!(
             (swar_res - disp_res).abs() < 1e-3,
             "BlockQ4K parity failed: swar {} vs disp {}",
-            swar_res, disp_res
+            swar_res,
+            disp_res
         );
     }
 }

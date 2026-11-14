@@ -7,10 +7,10 @@
 // JSON, hallucinated keys, and syntax corruption (e.g. Python booleans).
 // ============================================================================
 
-use std::sync::Arc;
-use llguidance::{api::TopLevelGrammar, Constraint, ParserFactory};
-use toktrie::TokEnv;
 use crate::tokenizer::VersorCTokenizer;
+use llguidance::{api::TopLevelGrammar, Constraint, ParserFactory};
+use std::sync::Arc;
+use toktrie::TokEnv;
 
 /// Reusable grammar engine holding compiled tokenizer state and parser factory.
 #[derive(Clone)]

@@ -18,13 +18,28 @@ pub fn run_audit_12_libdis() -> Result<Audit12LibdisReport, String> {
     let m = run_libdis_comprehensive_audit()?;
 
     println!("\n── Stage 1: Universal 64-Bit Architecture & Inline ASM Kernel Parity ──");
-    println!("  * Active 64-Bit Backend:           {}", m.backend_detected);
-    println!("  * ASM vs Universal64 Max Diff:     {:.8} (< 1e-4 threshold)", m.asm_vs_swar_max_diff);
-    println!("  * Sustained 64-Bit Dot Bandwidth:  {:.2} GB/s", m.dot_throughput_gbps);
+    println!(
+        "  * Active 64-Bit Backend:           {}",
+        m.backend_detected
+    );
+    println!(
+        "  * ASM vs Universal64 Max Diff:     {:.8} (< 1e-4 threshold)",
+        m.asm_vs_swar_max_diff
+    );
+    println!(
+        "  * Sustained 64-Bit Dot Bandwidth:  {:.2} GB/s",
+        m.dot_throughput_gbps
+    );
 
     println!("\n── Stage 2: 64-Bit Wire Integrity Checksum (`crc32q` ASM vs SWAR64) ──");
-    println!("  * Universal 64-Bit SWAR Speed:     {:.2} GB/s", m.checksum_swar_gbps);
-    println!("  * Hardware `crc32q` ASM Speed:     {:.2} GB/s", m.checksum_asm_gbps);
+    println!(
+        "  * Universal 64-Bit SWAR Speed:     {:.2} GB/s",
+        m.checksum_swar_gbps
+    );
+    println!(
+        "  * Hardware `crc32q` ASM Speed:     {:.2} GB/s",
+        m.checksum_asm_gbps
+    );
 
     println!("\n── Stage 3: Zero-Copy Vectored Framing (`IoSlice`) & ISO Security Gates ──");
     println!("  * CWE-20 (NaN/Inf Firewall):       \x1b[32mVERIFIED\x1b[0m");
@@ -34,20 +49,47 @@ pub fn run_audit_12_libdis() -> Result<Audit12LibdisReport, String> {
     println!("  * 64-Bit Payload Bitflip Gate:     \x1b[32mVERIFIED\x1b[0m");
 
     println!("\n── Stage 4: Ephemeral TCP vs PersistentSocketPool (`TCP_QUICKACK`) ──");
-    println!("  * Legacy Ephemeral Connect/RPC:    {:.2} µs/expert", m.ephemeral_tcp_rpc_us);
-    println!("  * Persistent Pool + QUICKACK RPC:  {:.2} µs/expert", m.pooled_quickack_rpc_us);
-    println!("  * Connection Pool Speedup:         \x1b[32m{:.2}x faster\x1b[0m", m.pool_speedup_factor);
+    println!(
+        "  * Legacy Ephemeral Connect/RPC:    {:.2} µs/expert",
+        m.ephemeral_tcp_rpc_us
+    );
+    println!(
+        "  * Persistent Pool + QUICKACK RPC:  {:.2} µs/expert",
+        m.pooled_quickack_rpc_us
+    );
+    println!(
+        "  * Connection Pool Speedup:         \x1b[32m{:.2}x faster\x1b[0m",
+        m.pool_speedup_factor
+    );
 
     println!("\n── Stage 5: Zero-Conf UDP P2P Discovery Beacon (`VMOEDISC` 64B) ──");
-    println!("  * Peer Discovery Loopback RTT:     {:.2} µs", m.discovery_rtt_us);
+    println!(
+        "  * Peer Discovery Loopback RTT:     {:.2} µs",
+        m.discovery_rtt_us
+    );
 
     println!("\n── Stage 6: Organic Bottleneck Profiler & Stage Breakdown ──");
     let b = &m.bottleneck_report;
-    println!("  * Socket Pool Checkout Total:      {:.2} µs (Pool Hit Rate: {:.1}%)", b.socket_checkout_us, b.pool_hit_rate_pct);
-    println!("  * Wire RPC Roundtrip Total:        {:.2} µs", b.wire_rpc_roundtrip_us);
-    println!("  * Vector Reduction Total:          {:.2} µs", b.reduction_us);
-    println!("  * Dominant Organic Bottleneck:     \x1b[33m{} ({:.1}%)\x1b[0m", b.dominant_stage, b.dominant_share_pct);
-    println!("  * Engineering Diagnosis:           {}", b.engineering_diagnosis);
+    println!(
+        "  * Socket Pool Checkout Total:      {:.2} µs (Pool Hit Rate: {:.1}%)",
+        b.socket_checkout_us, b.pool_hit_rate_pct
+    );
+    println!(
+        "  * Wire RPC Roundtrip Total:        {:.2} µs",
+        b.wire_rpc_roundtrip_us
+    );
+    println!(
+        "  * Vector Reduction Total:          {:.2} µs",
+        b.reduction_us
+    );
+    println!(
+        "  * Dominant Organic Bottleneck:     \x1b[33m{} ({:.1}%)\x1b[0m",
+        b.dominant_stage, b.dominant_share_pct
+    );
+    println!(
+        "  * Engineering Diagnosis:           {}",
+        b.engineering_diagnosis
+    );
 
     let all_passed = m.asm_vs_swar_max_diff < 1e-4
         && m.dot_throughput_gbps > 0.1

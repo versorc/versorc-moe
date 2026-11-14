@@ -74,7 +74,10 @@ pub fn run_tool_grammar_audit() -> Result<ToolGrammarAuditReport, String> {
                 let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 if name != *expected_name {
                     gate1_passed = false;
-                    eprintln!("[AUDIT 22 Gate 1 FAIL] Expected tool name '{}', got '{}'", expected_name, name);
+                    eprintln!(
+                        "[AUDIT 22 Gate 1 FAIL] Expected tool name '{}', got '{}'",
+                        expected_name, name
+                    );
                 }
             } else {
                 gate1_passed = false;
@@ -161,7 +164,8 @@ pub fn run_tool_grammar_audit() -> Result<ToolGrammarAuditReport, String> {
     let none_masked = logits[18] == f32::NEG_INFINITY;
     let hello_masked = logits[20] == f32::NEG_INFINITY;
 
-    let gate2_passed = open_brace_allowed && false_masked && true_masked && none_masked && hello_masked;
+    let gate2_passed =
+        open_brace_allowed && false_masked && true_masked && none_masked && hello_masked;
     if !gate2_passed {
         eprintln!(
             "[AUDIT 22 Gate 2 FAIL] open_brace={}, false_masked={}, true_masked={}, none_masked={}, hello_masked={}",
@@ -218,7 +222,9 @@ pub fn run_tool_grammar_audit() -> Result<ToolGrammarAuditReport, String> {
     let exec_args = json!({ "command": py_command }).to_string();
     let exec_output = NativeToolRegistry::execute_tool("bash", &exec_args);
 
-    let gate4_passed = (exec_output.contains("exit code: 0") || exec_output.contains("exit: 0") || exec_output.contains("[OK]"))
+    let gate4_passed = (exec_output.contains("exit code: 0")
+        || exec_output.contains("exit: 0")
+        || exec_output.contains("[OK]"))
         && (exec_output.contains("[") && exec_output.contains("]"));
 
     let all_passed = gate1_passed && gate2_passed && gate3_passed && gate4_passed;

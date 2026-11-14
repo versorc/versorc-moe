@@ -21,8 +21,8 @@ use versorc_runtime::deepseek::DeepSeekModel;
 use versorc_runtime::qwen3next::Qwen3NextModel;
 
 enum ActiveMoEModel {
-    DeepSeek(DeepSeekModel),
-    Qwen3Next(Qwen3NextModel),
+    DeepSeek(Box<DeepSeekModel>),
+    Qwen3Next(Box<Qwen3NextModel>),
 }
 
 impl ActiveMoEModel {
@@ -223,7 +223,9 @@ pub fn resolve_moe_path(explicit: Option<&str>) -> Result<(PathBuf, bool), Strin
         return Ok((found.path, true));
     }
 
-    if let Ok(env_path) = std::env::var("VERSORC_MODEL_PATH").or_else(|_| std::env::var("MODEL_PATH")) {
+    if let Ok(env_path) =
+        std::env::var("VERSORC_MODEL_PATH").or_else(|_| std::env::var("MODEL_PATH"))
+    {
         let pb = PathBuf::from(&env_path);
         if pb.exists() {
             let is_q = env_path.to_lowercase().contains("qwen");
@@ -232,9 +234,18 @@ pub fn resolve_moe_path(explicit: Option<&str>) -> Result<(PathBuf, bool), Strin
     }
 
     let candidates = [
-        ("./models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf", true),
-        ("../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf", true),
-        ("../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf", true),
+        (
+            "./models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+            true,
+        ),
+        (
+            "../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+            true,
+        ),
+        (
+            "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+            true,
+        ),
         ("./models/deepseek-moe-16b-base-q4_k_m.gguf", false),
         ("../models/deepseek-moe-16b-base-q4_k_m.gguf", false),
         ("../../models/deepseek-moe-16b-base-q4_k_m.gguf", false),
@@ -251,7 +262,8 @@ pub fn resolve_moe_path(explicit: Option<&str>) -> Result<(PathBuf, bool), Strin
 }
 
 pub fn load_heterogeneous_prompts() -> Result<Vec<PromptInput>, String> {
-    let manifest_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/heterogeneous_100_prompts.json");
+    let manifest_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/heterogeneous_100_prompts.json");
     let candidate_paths = [
         manifest_path,
         PathBuf::from("crates/versorc-audit/data/heterogeneous_100_prompts.json"),
@@ -261,7 +273,8 @@ pub fn load_heterogeneous_prompts() -> Result<Vec<PromptInput>, String> {
 
     for p in &candidate_paths {
         if p.exists() {
-            let file = File::open(p).map_err(|e| format!("Failed to open {}: {}", p.display(), e))?;
+            let file =
+                File::open(p).map_err(|e| format!("Failed to open {}: {}", p.display(), e))?;
             let reader = BufReader::new(file);
             let prompts: Vec<PromptInput> = serde_json::from_reader(reader)
                 .map_err(|e| format!("Failed to parse JSON in {}: {}", p.display(), e))?;
@@ -284,7 +297,10 @@ pub fn run_moe_dynamics_audit(
 
     // 1. Hardware Headroom Pre-flight Guard
     let ram_avail_before = get_available_ram_mb();
-    println!("  * Hardware Pre-flight:             Host MemAvailable = {:.1} MB (Floor = 2,000 MB)", ram_avail_before);
+    println!(
+        "  * Hardware Pre-flight:             Host MemAvailable = {:.1} MB (Floor = 2,000 MB)",
+        ram_avail_before
+    );
     if ram_avail_before < 2000.0 {
         return Err(format!(
             "Insufficient Host RAM headroom: {:.1} MB available, minimum safety floor is 2,000 MB to prevent desktop lockups.",
@@ -294,7 +310,11 @@ pub fn run_moe_dynamics_audit(
 
     // 2. Model Resolution & Initialization
     let (model_path, is_qwen) = resolve_moe_path(model_override)?;
-    let model_filename = model_path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let model_filename = model_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     println!("  * Target MoE Checkpoint:           {}", model_filename);
 
     let t_load = Instant::now();
@@ -302,15 +322,19 @@ pub fn run_moe_dynamics_audit(
         println!("  * Architecture Discovered:         Qwen3-Next (46 GB MoE / 48 Layers / PhysicalTierStore)");
         let qm = Qwen3NextModel::open(&model_path.to_string_lossy(), 256, None, None)
             .map_err(|e| format!("Failed to open Qwen3NextModel: {}", e))?;
-        ActiveMoEModel::Qwen3Next(qm)
+        ActiveMoEModel::Qwen3Next(Box::new(qm))
     } else {
         println!("  * Architecture Discovered:         DeepSeek-MoE (16B / 28 Layers / SLRU)");
         let dm = DeepSeekModel::open(&model_path.to_string_lossy(), 256, true)
             .map_err(|e| format!("Failed to open DeepSeekModel: {}", e))?;
-        ActiveMoEModel::DeepSeek(dm)
+        ActiveMoEModel::DeepSeek(Box::new(dm))
     };
     let load_secs = t_load.elapsed().as_secs_f64();
-    println!("  * Model Initialized:               in {:.2} s (RSS = {:.1} MB)", load_secs, get_process_rss_mb());
+    println!(
+        "  * Model Initialized:               in {:.2} s (RSS = {:.1} MB)",
+        load_secs,
+        get_process_rss_mb()
+    );
 
     let total_layers = model.total_layers();
     let routed_layers = model.routed_layers();
@@ -378,13 +402,16 @@ pub fn run_moe_dynamics_audit(
         for k in trace {
             prompt_unique.insert(*k);
             cumulative_global_experts.insert(*k);
-            domain_expert_sets.entry(p_item.category.clone()).or_default().insert(*k);
+            domain_expert_sets
+                .entry(p_item.category.clone())
+                .or_default()
+                .insert(*k);
         }
 
         // Measure step-to-step expert retention (permanence)
         // Each step routes routed_layers * top_k activations
         let step_stride = routed_layers * top_k;
-        let num_steps = if step_stride > 0 { trace.len() / step_stride } else { 0 };
+        let num_steps = trace.len().checked_div(step_stride).unwrap_or(0);
         let mut step_retentions: Vec<f64> = Vec::new();
         for s in 0..num_steps.saturating_sub(1) {
             let s1_start = s * step_stride;
@@ -393,8 +420,10 @@ pub fn run_moe_dynamics_audit(
             let s2_end = s2_start + step_stride;
 
             if s2_end <= trace.len() {
-                let set1: HashSet<(usize, usize)> = trace[s1_start..s1_end].iter().cloned().collect();
-                let set2: HashSet<(usize, usize)> = trace[s2_start..s2_end].iter().cloned().collect();
+                let set1: HashSet<(usize, usize)> =
+                    trace[s1_start..s1_end].iter().cloned().collect();
+                let set2: HashSet<(usize, usize)> =
+                    trace[s2_start..s2_end].iter().cloned().collect();
                 let inter = set1.intersection(&set2).count();
                 let union = set1.union(&set2).count();
                 if union > 0 {
@@ -413,10 +442,20 @@ pub fn run_moe_dynamics_audit(
         let minflt_sum: i64 = gen_stats.minflt_per_token.iter().sum();
         let tok_s = gen_stats.tokens as f64 / p_dur.max(1e-9);
 
-        *domain_prompt_counts.entry(p_item.category.clone()).or_default() += 1;
-        *domain_token_counts.entry(p_item.category.clone()).or_default() += gen_stats.tokens;
-        domain_retentions.entry(p_item.category.clone()).or_default().push(avg_retention);
-        domain_speeds.entry(p_item.category.clone()).or_default().push(tok_s);
+        *domain_prompt_counts
+            .entry(p_item.category.clone())
+            .or_default() += 1;
+        *domain_token_counts
+            .entry(p_item.category.clone())
+            .or_default() += gen_stats.tokens;
+        domain_retentions
+            .entry(p_item.category.clone())
+            .or_default()
+            .push(avg_retention);
+        domain_speeds
+            .entry(p_item.category.clone())
+            .or_default()
+            .push(tok_s);
 
         println!(
             "  [{:>2}/{:>2}] {:<22} | {:>2} uniq exp | Ret: {:>4.1}% | MajFlt: {:>3} | {:.1} tok/s",
@@ -461,8 +500,16 @@ pub fn run_moe_dynamics_audit(
         let rets = domain_retentions.get(name).cloned().unwrap_or_default();
         let speeds = domain_speeds.get(name).cloned().unwrap_or_default();
 
-        let avg_ret = if rets.is_empty() { 0.0 } else { rets.iter().sum::<f64>() / rets.len() as f64 };
-        let avg_speed = if speeds.is_empty() { 0.0 } else { speeds.iter().sum::<f64>() / speeds.len() as f64 };
+        let avg_ret = if rets.is_empty() {
+            0.0
+        } else {
+            rets.iter().sum::<f64>() / rets.len() as f64
+        };
+        let avg_speed = if speeds.is_empty() {
+            0.0
+        } else {
+            speeds.iter().sum::<f64>() / speeds.len() as f64
+        };
         let coverage = (set.len() as f64 / total_expert_pool as f64) * 100.0;
 
         domain_summaries.push(DomainSummary {
@@ -479,14 +526,18 @@ pub fn run_moe_dynamics_audit(
 
     // 6. Compute Pairwise Jaccard Matrix
     let mut jaccard_matrix: Vec<Vec<f64>> = Vec::with_capacity(domain_names.len());
-    for i in 0..domain_names.len() {
+    for name_a in &domain_names {
         let mut row: Vec<f64> = Vec::with_capacity(domain_names.len());
-        let set_a = domain_expert_sets.get(&domain_names[i]).unwrap();
-        for j in 0..domain_names.len() {
-            let set_b = domain_expert_sets.get(&domain_names[j]).unwrap();
+        let set_a = domain_expert_sets.get(name_a).unwrap();
+        for name_b in &domain_names {
+            let set_b = domain_expert_sets.get(name_b).unwrap();
             let inter = set_a.intersection(set_b).count();
             let union = set_a.union(set_b).count();
-            let jaccard = if union == 0 { 1.0 } else { inter as f64 / union as f64 };
+            let jaccard = if union == 0 {
+                1.0
+            } else {
+                inter as f64 / union as f64
+            };
             row.push(jaccard);
         }
         jaccard_matrix.push(row);
@@ -495,7 +546,8 @@ pub fn run_moe_dynamics_audit(
     // 7. Empirical Bottleneck Diagnostics
     let mut bottlenecks: Vec<String> = Vec::new();
     let pool_hit_rate = model.pool_hit_rate() * 100.0;
-    let global_coverage = (cumulative_global_experts.len() as f64 / total_expert_pool as f64) * 100.0;
+    let global_coverage =
+        (cumulative_global_experts.len() as f64 / total_expert_pool as f64) * 100.0;
 
     if total_majflt_all > (total_tokens_all as i64 * 15) {
         bottlenecks.push(format!(
@@ -525,7 +577,8 @@ pub fn run_moe_dynamics_audit(
 
     let ram_avail_end = get_available_ram_mb();
     let passed_safety = ram_avail_end >= 800.0;
-    let all_passed = !trace_results.is_empty() && cumulative_global_experts.len() > top_k && passed_safety;
+    let all_passed =
+        !trace_results.is_empty() && cumulative_global_experts.len() > top_k && passed_safety;
 
     let now = chrono::Utc::now();
     let timestamp_str = now.to_rfc3339();
@@ -594,7 +647,11 @@ pub fn run_moe_dynamics_audit(
     history.push(report.clone());
     if let Ok(f) = File::create(history_path) {
         let _ = serde_json::to_writer_pretty(f, &history);
-        println!("  * Saved Cumulative History:        {} ({} runs recorded)", history_path, history.len());
+        println!(
+            "  * Saved Cumulative History:        {} ({} runs recorded)",
+            history_path,
+            history.len()
+        );
     }
 
     Ok(report)
@@ -605,14 +662,34 @@ pub fn print_moe_dynamics_report(r: &MoEDynamicsAuditReport) {
     println!("\x1b[1m  AUDIT 13: MoE DYNAMIC ROUTING & PERMANENCE AUDIT REPORT\x1b[0m");
     println!("\x1b[1m════════════════════════════════════════════════════════════════════════════════\x1b[0m");
     println!("  * Target Checkpoint:               {}", r.model_name);
-    println!("  * Geometry:                        L={} (Routed={}), E={}, top_k={}, Pool Size={}", r.total_layers, r.routed_layers, r.experts_per_layer, r.top_k, r.total_expert_pool);
+    println!(
+        "  * Geometry:                        L={} (Routed={}), E={}, top_k={}, Pool Size={}",
+        r.total_layers, r.routed_layers, r.experts_per_layer, r.top_k, r.total_expert_pool
+    );
     println!("  * Battery Throughput:              {} prompts | {} tokens generated in {:.2} s ({:.1} tok/s global)", r.prompts_evaluated_count, r.total_tokens_evaluated, r.elapsed_total_secs, r.total_tokens_evaluated as f64 / r.elapsed_total_secs.max(1e-9));
-    println!("  * Global Expert Expansion:         {} / {} experts activated ({:.1}% global coverage)", r.cumulative_unique_experts, r.total_expert_pool, r.global_expert_coverage_pct);
-    println!("  * SLRU Hot-Pool Residency:         {:.1}% hit rate ({} hits / {} cold fetches)", r.slru_pool_hit_rate_pct, r.total_slru_hits, r.total_slru_fetches);
-    println!("  * Host Memory Headroom:            {:.1} MB Available (Safety Guard: {})", r.host_ram_headroom_mb, if r.passed_safety_guard { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+    println!(
+        "  * Global Expert Expansion:         {} / {} experts activated ({:.1}% global coverage)",
+        r.cumulative_unique_experts, r.total_expert_pool, r.global_expert_coverage_pct
+    );
+    println!(
+        "  * SLRU Hot-Pool Residency:         {:.1}% hit rate ({} hits / {} cold fetches)",
+        r.slru_pool_hit_rate_pct, r.total_slru_hits, r.total_slru_fetches
+    );
+    println!(
+        "  * Host Memory Headroom:            {:.1} MB Available (Safety Guard: {})",
+        r.host_ram_headroom_mb,
+        if r.passed_safety_guard {
+            "\x1b[32mPASS\x1b[0m"
+        } else {
+            "\x1b[31mFAIL\x1b[0m"
+        }
+    );
 
     println!("\n\x1b[1m── Domain Breakdown & Permanence Metrics ──\x1b[0m");
-    println!("  {:<22} | {:>8} | {:>9} | {:>10} | {:>10} | {:>8}", "Domain", "Experts", "Coverage", "Retention", "Pool Hit%", "Speed");
+    println!(
+        "  {:<22} | {:>8} | {:>9} | {:>10} | {:>10} | {:>8}",
+        "Domain", "Experts", "Coverage", "Retention", "Pool Hit%", "Speed"
+    );
     println!("  ──────────────────────────────────────────────────────────────────────────────");
     for d in &r.domain_summaries {
         println!(
@@ -655,5 +732,12 @@ pub fn print_moe_dynamics_report(r: &MoEDynamicsAuditReport) {
     }
 
     println!("  ──────────────────────────────────────────────────────────────────────────────");
-    println!("  * Audit Certification Status:     {}\n", if r.all_passed { "\x1b[32mPASS (MoE Routing Dynamics Certified)\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+    println!(
+        "  * Audit Certification Status:     {}\n",
+        if r.all_passed {
+            "\x1b[32mPASS (MoE Routing Dynamics Certified)\x1b[0m"
+        } else {
+            "\x1b[31mFAIL\x1b[0m"
+        }
+    );
 }

@@ -43,7 +43,13 @@ impl KvLayerCache {
 
     /// Appends key and value vectors for a specific KV head at the current sequence step.
     /// If capacity is exceeded, evicts the oldest non-sink tokens (StreamingLLM).
-    pub fn append_kv(&mut self, kv_head: usize, k_slice: &[f32], v_slice: &[f32], target_pos: usize) {
+    pub fn append_kv(
+        &mut self,
+        kv_head: usize,
+        k_slice: &[f32],
+        v_slice: &[f32],
+        target_pos: usize,
+    ) {
         debug_assert_eq!(k_slice.len(), self.head_dim);
         debug_assert_eq!(v_slice.len(), self.head_dim);
 
@@ -59,8 +65,10 @@ impl KvLayerCache {
                 let off_dest = self.get_offset(h, dest_start);
                 let off_src = self.get_offset(h, shift_start);
                 let copy_floats = shift_len * self.head_dim;
-                self.k_buf.copy_within(off_src..off_src + copy_floats, off_dest);
-                self.v_buf.copy_within(off_src..off_src + copy_floats, off_dest);
+                self.k_buf
+                    .copy_within(off_src..off_src + copy_floats, off_dest);
+                self.v_buf
+                    .copy_within(off_src..off_src + copy_floats, off_dest);
             }
             self.max_seq_len - 1
         };
@@ -103,7 +111,12 @@ pub struct KvCache {
 }
 
 impl KvCache {
-    pub fn new(total_layers: usize, n_kv_heads: usize, head_dim: usize, max_seq_len: usize) -> Self {
+    pub fn new(
+        total_layers: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+    ) -> Self {
         let mut layers = Vec::with_capacity(total_layers);
         for _ in 0..total_layers {
             layers.push(KvLayerCache::new(n_kv_heads, head_dim, max_seq_len, 4));

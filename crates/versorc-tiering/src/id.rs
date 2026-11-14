@@ -154,7 +154,10 @@ impl VerifiedExpertPulseHeader {
         }
         self.id.validate_wire()?;
         if !self.weight.is_finite() {
-            return Err(format!("non-finite routing weight in pulse header: {}", self.weight));
+            return Err(format!(
+                "non-finite routing weight in pulse header: {}",
+                self.weight
+            ));
         }
         if self.d_model == 0 || self.d_model > MAX_WIRE_D_MODEL {
             return Err(format!(
@@ -206,12 +209,12 @@ pub struct DopExpertTagTable {
     pub num_layers: usize,
     pub experts_per_layer: usize,
     pub total_experts: usize,
-    pub current_tiers: Vec<u8>,        // 0=VRAM, 1=DRAM/UMA, 2=ZRAM, 3=NVMe
-    pub target_attractors: Vec<u8>,    // 0=dGPU, 1=iGPU, 2=Host CPU
-    pub ggml_types: Vec<u8>,           // 12=Q4_K, 14=Q6_K
-    pub physical_offsets: Vec<u64>,    // NVMe file offset or Arena byte offset
-    pub byte_lengths: Vec<u32>,        // Length of expert weights in bytes
-    pub digests: Vec<[u8; 32]>,        // BLAKE3 cryptographic digest
+    pub current_tiers: Vec<u8>,     // 0=VRAM, 1=DRAM/UMA, 2=ZRAM, 3=NVMe
+    pub target_attractors: Vec<u8>, // 0=dGPU, 1=iGPU, 2=Host CPU
+    pub ggml_types: Vec<u8>,        // 12=Q4_K, 14=Q6_K
+    pub physical_offsets: Vec<u64>, // NVMe file offset or Arena byte offset
+    pub byte_lengths: Vec<u32>,     // Length of expert weights in bytes
+    pub digests: Vec<[u8; 32]>,     // BLAKE3 cryptographic digest
 }
 
 impl DopExpertTagTable {
@@ -223,7 +226,7 @@ impl DopExpertTagTable {
             total_experts,
             current_tiers: vec![3; total_experts], // Default to 3 (NVMe)
             target_attractors: vec![2; total_experts], // Default to 2 (Host CPU)
-            ggml_types: vec![12; total_experts], // Default to 12 (Q4_K)
+            ggml_types: vec![12; total_experts],   // Default to 12 (Q4_K)
             physical_offsets: vec![0; total_experts],
             byte_lengths: vec![0; total_experts],
             digests: vec![[0u8; 32]; total_experts],
@@ -239,6 +242,7 @@ impl DopExpertTagTable {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_expert(
         &mut self,
         layer: usize,
@@ -290,9 +294,9 @@ impl DopExpertTagTable {
 
     #[inline(always)]
     pub fn update_tier(&mut self, layer: usize, expert: usize, tier: u8) -> Result<(), String> {
-        let idx = self.index_of(layer, expert).ok_or_else(|| {
-            format!("Layer {} or expert {} out of bounds", layer, expert)
-        })?;
+        let idx = self
+            .index_of(layer, expert)
+            .ok_or_else(|| format!("Layer {} or expert {} out of bounds", layer, expert))?;
         self.current_tiers[idx] = tier;
         Ok(())
     }
@@ -304,9 +308,9 @@ impl DopExpertTagTable {
         expert: usize,
         attractor: ProcessingAttractor,
     ) -> Result<(), String> {
-        let idx = self.index_of(layer, expert).ok_or_else(|| {
-            format!("Layer {} or expert {} out of bounds", layer, expert)
-        })?;
+        let idx = self
+            .index_of(layer, expert)
+            .ok_or_else(|| format!("Layer {} or expert {} out of bounds", layer, expert))?;
         self.target_attractors[idx] = attractor as u8;
         Ok(())
     }

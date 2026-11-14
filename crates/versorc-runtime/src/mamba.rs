@@ -14,14 +14,14 @@ use versorc_core::GgufMmapTensorReader;
 /// Hyperparameters for Mamba-2 / Gated DeltaNet SSM layers.
 #[derive(Debug, Clone)]
 pub struct MambaConfig {
-    pub d_model: usize,       // Hidden model dimension (4096)
-    pub d_inner: usize,       // SSM inner hidden dimension (4096)
-    pub d_state: usize,       // Key/Query head dimension (128)
-    pub d_conv: usize,        // 1D causal convolution kernel size (4)
-    pub n_groups: usize,      // Number of key/query groups (16)
-    pub num_v_heads: usize,   // Number of value / state heads = d_inner / d_state (32)
-    pub d_t_rank: usize,      // Discretization time-step rank (32)
-    pub qkv_dim: usize,       // Fused QKV dimension = n_groups * d_state * 2 + d_inner (8192)
+    pub d_model: usize,     // Hidden model dimension (4096)
+    pub d_inner: usize,     // SSM inner hidden dimension (4096)
+    pub d_state: usize,     // Key/Query head dimension (128)
+    pub d_conv: usize,      // 1D causal convolution kernel size (4)
+    pub n_groups: usize,    // Number of key/query groups (16)
+    pub num_v_heads: usize, // Number of value / state heads = d_inner / d_state (32)
+    pub d_t_rank: usize,    // Discretization time-step rank (32)
+    pub qkv_dim: usize,     // Fused QKV dimension = n_groups * d_state * 2 + d_inner (8192)
 }
 
 impl Default for MambaConfig {
@@ -115,14 +115,14 @@ pub struct MambaSsmLayer {
     ssm_out_name: String,
 
     // Preallocated execution scratchpad buffers (Zero Allocations in forward loop)
-    qkv_buf: Vec<f32>,       // [qkv_dim] = 8192
-    conv_act_buf: Vec<f32>,  // [qkv_dim] = 8192
-    gate_buf: Vec<f32>,      // [d_inner] = 4096
-    alpha_buf: Vec<f32>,     // [d_t_rank] = 32
-    beta_buf: Vec<f32>,      // [d_t_rank] = 32
-    v_hat_buf: Vec<f32>,     // [d_state] = 128
-    delta_buf: Vec<f32>,     // [d_state] = 128
-    ssm_out_buf: Vec<f32>,   // [d_inner] = 4096
+    qkv_buf: Vec<f32>,      // [qkv_dim] = 8192
+    conv_act_buf: Vec<f32>, // [qkv_dim] = 8192
+    gate_buf: Vec<f32>,     // [d_inner] = 4096
+    alpha_buf: Vec<f32>,    // [d_t_rank] = 32
+    beta_buf: Vec<f32>,     // [d_t_rank] = 32
+    v_hat_buf: Vec<f32>,    // [d_state] = 128
+    delta_buf: Vec<f32>,    // [d_state] = 128
+    ssm_out_buf: Vec<f32>,  // [d_inner] = 4096
 }
 
 impl MambaSsmLayer {
@@ -171,26 +171,54 @@ impl MambaSsmLayer {
 
         // 1. Projections from normalized hidden input
         // A. Fused QKV projection: x -> [8192]
-        let qkv_info = reader.tensors.get(&self.attn_qkv_name).ok_or("Missing attn_qkv tensor")?;
-        let qkv_data = reader.get_tensor_data(&self.attn_qkv_name).ok_or("Missing attn_qkv data")?;
+        let qkv_info = reader
+            .tensors
+            .get(&self.attn_qkv_name)
+            .ok_or("Missing attn_qkv tensor")?;
+        let qkv_data = reader
+            .get_tensor_data(&self.attn_qkv_name)
+            .ok_or("Missing attn_qkv data")?;
         gguf_matvec_in_place(qkv_info, qkv_data, norm_input, &mut self.qkv_buf, None)?;
 
         // B. Output gate projection: x -> [4096]
-        let gate_info = reader.tensors.get(&self.attn_gate_name).ok_or("Missing attn_gate tensor")?;
-        let gate_data = reader.get_tensor_data(&self.attn_gate_name).ok_or("Missing attn_gate data")?;
+        let gate_info = reader
+            .tensors
+            .get(&self.attn_gate_name)
+            .ok_or("Missing attn_gate tensor")?;
+        let gate_data = reader
+            .get_tensor_data(&self.attn_gate_name)
+            .ok_or("Missing attn_gate data")?;
         gguf_matvec_in_place(gate_info, gate_data, norm_input, &mut self.gate_buf, None)?;
 
         // C. Discretization alpha & beta projections: x -> [32]
-        let alpha_info = reader.tensors.get(&self.ssm_alpha_name).ok_or("Missing ssm_alpha tensor")?;
-        let alpha_data = reader.get_tensor_data(&self.ssm_alpha_name).ok_or("Missing ssm_alpha data")?;
-        gguf_matvec_in_place(alpha_info, alpha_data, norm_input, &mut self.alpha_buf, None)?;
+        let alpha_info = reader
+            .tensors
+            .get(&self.ssm_alpha_name)
+            .ok_or("Missing ssm_alpha tensor")?;
+        let alpha_data = reader
+            .get_tensor_data(&self.ssm_alpha_name)
+            .ok_or("Missing ssm_alpha data")?;
+        gguf_matvec_in_place(
+            alpha_info,
+            alpha_data,
+            norm_input,
+            &mut self.alpha_buf,
+            None,
+        )?;
 
-        let beta_info = reader.tensors.get(&self.ssm_beta_name).ok_or("Missing ssm_beta tensor")?;
-        let beta_data = reader.get_tensor_data(&self.ssm_beta_name).ok_or("Missing ssm_beta data")?;
+        let beta_info = reader
+            .tensors
+            .get(&self.ssm_beta_name)
+            .ok_or("Missing ssm_beta tensor")?;
+        let beta_data = reader
+            .get_tensor_data(&self.ssm_beta_name)
+            .ok_or("Missing ssm_beta data")?;
         gguf_matvec_in_place(beta_info, beta_data, norm_input, &mut self.beta_buf, None)?;
 
         // 2. 1D Causal Depthwise Convolution + SiLU Activation
-        let conv_raw = reader.get_tensor_data(&self.ssm_conv1d_name).ok_or("Missing ssm_conv1d data")?;
+        let conv_raw = reader
+            .get_tensor_data(&self.ssm_conv1d_name)
+            .ok_or("Missing ssm_conv1d data")?;
         let conv_weights: &[f32] = unsafe {
             std::slice::from_raw_parts(conv_raw.as_ptr() as *const f32, conv_raw.len() / 4)
         };
@@ -226,11 +254,14 @@ impl MambaSsmLayer {
         let v_slice = &self.conv_act_buf[q_dim + k_dim..q_dim + k_dim + d_inner];
 
         // 4. Fetch ssm_a and ssm_dt.bias parameters (length 32)
-        let a_raw = reader.get_tensor_data(&self.ssm_a_name).ok_or("Missing ssm_a data")?;
-        let ssm_a: &[f32] = unsafe {
-            std::slice::from_raw_parts(a_raw.as_ptr() as *const f32, a_raw.len() / 4)
-        };
-        let dt_bias_raw = reader.get_tensor_data(&self.ssm_dt_bias_name).ok_or("Missing ssm_dt.bias data")?;
+        let a_raw = reader
+            .get_tensor_data(&self.ssm_a_name)
+            .ok_or("Missing ssm_a data")?;
+        let ssm_a: &[f32] =
+            unsafe { std::slice::from_raw_parts(a_raw.as_ptr() as *const f32, a_raw.len() / 4) };
+        let dt_bias_raw = reader
+            .get_tensor_data(&self.ssm_dt_bias_name)
+            .ok_or("Missing ssm_dt.bias data")?;
         let ssm_dt_bias: &[f32] = unsafe {
             std::slice::from_raw_parts(dt_bias_raw.as_ptr() as *const f32, dt_bias_raw.len() / 4)
         };
@@ -267,22 +298,25 @@ impl MambaSsmLayer {
             for i in 0..d_state {
                 let k_i = k_g[i];
                 let row = &ssm_h[i * d_state..(i + 1) * d_state];
-                for j in 0..d_state {
-                    self.v_hat_buf[j] += k_i * row[j];
+                for (hat, &r) in self.v_hat_buf[..d_state].iter_mut().zip(row) {
+                    *hat += k_i * r;
                 }
             }
 
             // C. Compute gated prediction error: delta = write_gate * (v_h - v_hat)
-            for j in 0..d_state {
-                self.delta_buf[j] = write_gate * (v_h[j] - self.v_hat_buf[j]);
+            for (d, (&vh, &vhat)) in self.delta_buf[..d_state]
+                .iter_mut()
+                .zip(v_h[..d_state].iter().zip(&self.v_hat_buf[..d_state]))
+            {
+                *d = write_gate * (vh - vhat);
             }
 
             // D. Outer-product rank-1 memory write: S_h <- S_h + k_g (x) delta
             for i in 0..d_state {
                 let k_i = k_g[i];
                 let row = &mut ssm_h[i * d_state..(i + 1) * d_state];
-                for j in 0..d_state {
-                    row[j] += k_i * self.delta_buf[j];
+                for (r, &d) in row[..d_state].iter_mut().zip(&self.delta_buf[..d_state]) {
+                    *r += k_i * d;
                 }
             }
 
@@ -299,7 +333,9 @@ impl MambaSsmLayer {
         }
 
         // 6. Per-head RMSNorm on SSM outputs (using ssm_norm.weight of length 128)
-        let norm_raw = reader.get_tensor_data(&self.ssm_norm_name).ok_or("Missing ssm_norm data")?;
+        let norm_raw = reader
+            .get_tensor_data(&self.ssm_norm_name)
+            .ok_or("Missing ssm_norm data")?;
         let ssm_norm_weights: &[f32] = unsafe {
             std::slice::from_raw_parts(norm_raw.as_ptr() as *const f32, norm_raw.len() / 4)
         };
@@ -322,8 +358,13 @@ impl MambaSsmLayer {
         }
 
         // 8. Out-projection into residual stream: y = ssm_out * gated_ssm_out
-        let out_info = reader.tensors.get(&self.ssm_out_name).ok_or("Missing ssm_out tensor")?;
-        let out_data = reader.get_tensor_data(&self.ssm_out_name).ok_or("Missing ssm_out data")?;
+        let out_info = reader
+            .tensors
+            .get(&self.ssm_out_name)
+            .ok_or("Missing ssm_out tensor")?;
+        let out_data = reader
+            .get_tensor_data(&self.ssm_out_name)
+            .ok_or("Missing ssm_out data")?;
         gguf_matvec_in_place(out_info, out_data, &self.ssm_out_buf, output_residual, None)?;
 
         Ok(())

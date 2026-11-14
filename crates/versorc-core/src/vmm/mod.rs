@@ -1,12 +1,12 @@
-pub mod vmm_elastic;
 pub mod direct_io;
 pub mod provider;
+pub mod vmm_elastic;
 
-pub use vmm_elastic::{VmmElasticArena, VmmError};
 pub use direct_io::{DirectAlignedBuffer, DirectIoReader, DIRECT_IO_ALIGNMENT};
 pub use provider::{
-    VirtualMemoryProvider, MemoryAllocationAdvice, GenericAlignedProvider, default_vmm_provider,
+    default_vmm_provider, GenericAlignedProvider, MemoryAllocationAdvice, VirtualMemoryProvider,
 };
+pub use vmm_elastic::{VmmElasticArena, VmmError};
 
 #[cfg(target_os = "linux")]
 pub use provider::LinuxVmmProvider;

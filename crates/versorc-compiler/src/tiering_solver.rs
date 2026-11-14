@@ -18,10 +18,10 @@
 pub struct NeuronTieringProfile {
     pub neuron_idx: usize,
     pub layer_idx: usize,
-    pub dynamic_impact: f32,       // I_{i,l}
-    pub vram_cost_bytes: usize,     // Bytes in uncompressed FP32 (12 * d_model)
-    pub dram_cost_bytes: usize,     // Bytes in E8P + DualRotor (vram / 13.93)
-    pub efficiency_ratio: f32,      // I_{i,l} / vram_cost_bytes
+    pub dynamic_impact: f32,    // I_{i,l}
+    pub vram_cost_bytes: usize, // Bytes in uncompressed FP32 (12 * d_model)
+    pub dram_cost_bytes: usize, // Bytes in E8P + DualRotor (vram / 13.93)
+    pub efficiency_ratio: f32,  // I_{i,l} / vram_cost_bytes
 }
 
 /// Descriptor for a physical hardware memory tier
@@ -75,17 +75,15 @@ impl HardwareMemoryTopology {
     pub fn unified_uma_profile(total_ram_bytes: usize) -> Self {
         Self {
             name: "unified-uma",
-            tiers: vec![
-                MemoryTierDescriptor {
-                    tier_id: 1,
-                    name: "Unified LPDDR5X",
-                    capacity_bytes: total_ram_bytes,
-                    bandwidth_gbps: 273.0, // Strix Halo 256-bit bus
-                    latency_ns: 45.0,
-                    is_local_to_gpu: true,
-                    is_local_to_cpu: true,
-                },
-            ],
+            tiers: vec![MemoryTierDescriptor {
+                tier_id: 1,
+                name: "Unified LPDDR5X",
+                capacity_bytes: total_ram_bytes,
+                bandwidth_gbps: 273.0, // Strix Halo 256-bit bus
+                latency_ns: 45.0,
+                is_local_to_gpu: true,
+                is_local_to_cpu: true,
+            }],
         }
     }
 
@@ -120,7 +118,9 @@ impl HardwareMemoryTopology {
         let budget = vram_budget.unwrap_or(2 * 1024 * 1024 * 1024); // 2.0 GB default
         match name.to_lowercase().as_str() {
             "dgpu-laptop" | "dgpu" | "laptop" => Some(Self::dgpu_laptop_profile(budget)),
-            "unified-uma" | "uma" | "apple" | "strix" => Some(Self::unified_uma_profile(budget * 4)),
+            "unified-uma" | "uma" | "apple" | "strix" => {
+                Some(Self::unified_uma_profile(budget * 4))
+            }
             "datacenter-hbm" | "hbm" | "server" => Some(Self::datacenter_hbm_profile(budget * 8)),
             _ => None,
         }
@@ -209,10 +209,8 @@ pub fn solve_optimal_tiering(
     // 1. Guarantee minimum baseline quota per layer (Shader pipeline invariant)
     // Pre-allocate the top min_hot_per_layer neurons per layer first
     for l in 0..total_layers {
-        let mut layer_profiles: Vec<&NeuronTieringProfile> = profiles
-            .iter()
-            .filter(|p| p.layer_idx == l)
-            .collect();
+        let mut layer_profiles: Vec<&NeuronTieringProfile> =
+            profiles.iter().filter(|p| p.layer_idx == l).collect();
 
         layer_profiles.sort_unstable_by(|a, b| {
             b.dynamic_impact
@@ -272,7 +270,13 @@ pub fn solve_multitier_gap(
     let gpu_tier = topology.tiers.iter().find(|t| t.is_local_to_gpu);
     let vram_budget = gpu_tier.map(|t| t.capacity_bytes).unwrap_or(usize::MAX);
 
-    solve_optimal_tiering(profiles, vram_budget, total_layers, d_ff, min_layer_hot_ratio)
+    solve_optimal_tiering(
+        profiles,
+        vram_budget,
+        total_layers,
+        d_ff,
+        min_layer_hot_ratio,
+    )
 }
 
 // ============================================================================
@@ -290,10 +294,7 @@ mod tests {
         let up = vec![0.2f32; d_model];
         let down = vec![0.05f32; d_model];
 
-        let probes = vec![
-            vec![1.0f32; d_model],
-            vec![0.5f32; d_model],
-        ];
+        let probes = vec![vec![1.0f32; d_model], vec![0.5f32; d_model]];
 
         let impact = compute_dynamic_activation_impact(d_model, &gate, &up, &down, &probes);
         assert!(impact > 0.0, "Impact must be strictly positive");
@@ -361,7 +362,8 @@ mod tests {
 
     #[test]
     fn test_multitier_gap_topology_profiles() {
-        let topology = HardwareMemoryTopology::from_profile_name("dgpu-laptop", Some(1024 * 1024)).unwrap();
+        let topology =
+            HardwareMemoryTopology::from_profile_name("dgpu-laptop", Some(1024 * 1024)).unwrap();
         assert_eq!(topology.name, "dgpu-laptop");
         assert_eq!(topology.tiers.len(), 2);
         assert_eq!(topology.tiers[0].capacity_bytes, 1024 * 1024);

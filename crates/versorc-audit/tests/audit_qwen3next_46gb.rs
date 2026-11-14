@@ -81,14 +81,12 @@ fn create_synthetic_qwen3next_vrc(path: &Path) {
     }
     string_offsets.push(string_pool.len() as u32);
 
-    let merges = vec![
-        VrcBpeMergeEntry {
-            token_left: 1,
-            token_right: 2,
-            rank: 0,
-            result_token: 3,
-        },
-    ];
+    let merges = vec![VrcBpeMergeEntry {
+        token_left: 1,
+        token_right: 2,
+        rank: 0,
+        result_token: 3,
+    }];
 
     let tok_header = VrcTokenizerHeader {
         string_pool_bytes: string_pool.len() as u64,
@@ -219,8 +217,13 @@ fn audit_qwen3next_header_and_tier_registration() {
     let rss_before = get_rss_bytes();
     let t0 = Instant::now();
 
-    let model = Qwen3NextModel::open(MODEL_PATH, 512, Some(128 * 1024 * 1024), Some(256 * 1024 * 1024))
-        .expect("Failed to open Qwen3Next model");
+    let model = Qwen3NextModel::open(
+        MODEL_PATH,
+        512,
+        Some(128 * 1024 * 1024),
+        Some(256 * 1024 * 1024),
+    )
+    .expect("Failed to open Qwen3Next model");
     let elapsed = t0.elapsed();
     let rss_after = get_rss_bytes();
     let rss_delta = rss_after.saturating_sub(rss_before);
@@ -228,14 +231,21 @@ fn audit_qwen3next_header_and_tier_registration() {
     println!("\n=== AUDIT 1: ZERO-RAM REGISTRATION TELEMETRY ===");
     println!("  * Model Architecture:  qwen3next");
     println!("  * Total Layers:        {}", model.cfg.n_layers);
-    println!("  * Total Experts:       {}", model.cfg.n_layers * model.cfg.n_experts);
+    println!(
+        "  * Total Experts:       {}",
+        model.cfg.n_layers * model.cfg.n_experts
+    );
     println!("  * Top-K Per Layer:     {}", model.cfg.top_k);
-    println!("  * Active per Token:    {} experts (~{:.1} MB)",
+    println!(
+        "  * Active per Token:    {} experts (~{:.1} MB)",
         model.cfg.n_layers * model.cfg.top_k,
         (model.cfg.n_layers * model.cfg.top_k * 1_769_472) as f64 / 1_048_576.0
     );
     println!("  * Registration Time:   {:.3} s", elapsed.as_secs_f64());
-    println!("  * RSS Footprint Delta: {:.2} MB", rss_delta as f64 / 1_048_576.0);
+    println!(
+        "  * RSS Footprint Delta: {:.2} MB",
+        rss_delta as f64 / 1_048_576.0
+    );
 
     // Gate 1: Startup time must be fast (< 4.0s, accounting for Vulkan dual-GPU enumeration)
     assert!(
@@ -272,8 +282,13 @@ fn audit_qwen3next_single_token_strata_telemetry() {
         return;
     }
 
-    let mut model = Qwen3NextModel::open(MODEL_PATH, 512, Some(1024 * 1024 * 1024), Some(2048 * 1024 * 1024))
-        .expect("Failed to open Qwen3Next model");
+    let mut model = Qwen3NextModel::open(
+        MODEL_PATH,
+        512,
+        Some(1024 * 1024 * 1024),
+        Some(2048 * 1024 * 1024),
+    )
+    .expect("Failed to open Qwen3Next model");
 
     let prompt_token = 100u32;
     let t0 = Instant::now();
@@ -281,7 +296,10 @@ fn audit_qwen3next_single_token_strata_telemetry() {
     let forward_time = t0.elapsed();
 
     println!("\n=== AUDIT 2: SINGLE TOKEN FORWARD TELEMETRY ===");
-    println!("  * 48-Layer Forward Time: {:.3} s", forward_time.as_secs_f64());
+    println!(
+        "  * 48-Layer Forward Time: {:.3} s",
+        forward_time.as_secs_f64()
+    );
     println!("  * Logits Dim:            {}", model.logits.len());
 
     // Gate 1: Check logits validity (no NaNs, no Infs)
@@ -300,7 +318,10 @@ fn audit_qwen3next_single_token_strata_telemetry() {
 
     let argmax = model.argmax();
     println!("  * Argmax Predicted Token: {}", argmax);
-    println!("  * Argmax Logit Value:     {:.4}", model.logits[argmax as usize]);
+    println!(
+        "  * Argmax Logit Value:     {:.4}",
+        model.logits[argmax as usize]
+    );
 
     // Gate 2: Verify strata telemetry
     if let Some(store) = model.tier_store() {
@@ -309,9 +330,18 @@ fn audit_qwen3next_single_token_strata_telemetry() {
         println!("    - DRAM Warm Hits:        {}", telem.hits_dram_warm);
         println!("    - ZRAM LZ4 Hits:         {}", telem.hits_zram_cool);
         println!("    - NVMe Cold Reads:       {}", telem.hits_nvme_cold);
-        println!("    - Total Expert Demands:  {}", telem.hits_dram_warm + telem.hits_zram_cool + telem.hits_nvme_cold);
-        println!("    - NVMe Bytes Streamed:   {:.2} MB", telem.bytes_read_nvme as f64 / 1_048_576.0);
-        println!("    - DRAM Used in Arena:    {:.2} MB", store.dram_bytes_used() as f64 / 1_048_576.0);
+        println!(
+            "    - Total Expert Demands:  {}",
+            telem.hits_dram_warm + telem.hits_zram_cool + telem.hits_nvme_cold
+        );
+        println!(
+            "    - NVMe Bytes Streamed:   {:.2} MB",
+            telem.bytes_read_nvme as f64 / 1_048_576.0
+        );
+        println!(
+            "    - DRAM Used in Arena:    {:.2} MB",
+            store.dram_bytes_used() as f64 / 1_048_576.0
+        );
 
         let total_expert_hits = telem.hits_dram_warm + telem.hits_zram_cool + telem.hits_nvme_cold;
         assert_eq!(
@@ -325,12 +355,16 @@ fn audit_qwen3next_single_token_strata_telemetry() {
             "No VRAM PCIe CPU readbacks are permitted (Guardrail I-2)!"
         );
         let budget = model.strata_budget();
-        println!("    - Dynamic Budgets:       VRAM: {:.1} MB | DRAM: {:.1} MB | ZRAM: {:.1} MB",
+        println!(
+            "    - Dynamic Budgets:       VRAM: {:.1} MB | DRAM: {:.1} MB | ZRAM: {:.1} MB",
             budget.vram_hot_bytes as f64 / 1_048_576.0,
             budget.dram_warm_bytes as f64 / 1_048_576.0,
             budget.zram_cool_uncompressed_bytes as f64 / 1_048_576.0
         );
-        println!("    - VRAM CPU Readbacks:    {} (Guardrail I-2 Verified: 0)", store.vram_cpu_readbacks());
+        println!(
+            "    - VRAM CPU Readbacks:    {} (Guardrail I-2 Verified: 0)",
+            store.vram_cpu_readbacks()
+        );
     }
 }
 
@@ -345,8 +379,13 @@ fn audit_qwen3next_coherent_code_generation() {
         return;
     }
 
-    let mut model = Qwen3NextModel::open(MODEL_PATH, 512, Some(1536 * 1024 * 1024), Some(2048 * 1024 * 1024))
-        .expect("Failed to open Qwen3Next model");
+    let mut model = Qwen3NextModel::open(
+        MODEL_PATH,
+        512,
+        Some(1536 * 1024 * 1024),
+        Some(2048 * 1024 * 1024),
+    )
+    .expect("Failed to open Qwen3Next model");
 
     let prompt = "<|im_start|>system\nYou are a coding assistant.<|im_end|>\n<|im_start|>user\nWrite a python function for fibonacci.<|im_end|>\n<|im_start|>assistant\n";
     println!("\n=== AUDIT 3: COHERENT CODE GENERATION ===");
@@ -355,16 +394,30 @@ fn audit_qwen3next_coherent_code_generation() {
     let stats = model.generate(prompt, 6, 0.0).expect("Generation failed");
 
     println!("  * Generated Tokens:  {}", stats.tokens);
-    println!("  * Elapsed Time:      {:.3} s ({:.2} tok/s)", stats.seconds, stats.tokens as f64 / stats.seconds.max(1e-6));
+    println!(
+        "  * Elapsed Time:      {:.3} s ({:.2} tok/s)",
+        stats.seconds,
+        stats.tokens as f64 / stats.seconds.max(1e-6)
+    );
     println!("  * Output Code:\n{}", stats.text);
 
     assert!(stats.tokens > 0, "Model produced 0 tokens");
     assert!(!stats.text.is_empty(), "Generated text is empty");
-    assert!(!stats.text.contains('\u{FFFD}'), "Generated text contains corrupted unicode replacement characters");
-    assert!(!stats.text.contains(" ** **"), "Generated text contains corrupted repeated token asterisks");
+    assert!(
+        !stats.text.contains('\u{FFFD}'),
+        "Generated text contains corrupted unicode replacement characters"
+    );
+    assert!(
+        !stats.text.contains(" ** **"),
+        "Generated text contains corrupted repeated token asterisks"
+    );
     let lower = stats.text.to_lowercase();
     assert!(
-        lower.contains("python") || lower.contains("def ") || lower.contains("fib") || lower.contains("function") || lower.contains("here"),
+        lower.contains("python")
+            || lower.contains("def ")
+            || lower.contains("fib")
+            || lower.contains("function")
+            || lower.contains("here"),
         "Generated text must contain coherent code/assistant response, got: {:?}",
         stats.text
     );
@@ -379,9 +432,18 @@ fn audit_qwen3next_coherent_code_generation() {
         println!("    - NVMe Cold Reads:       {}", telem.hits_nvme_cold);
         println!("    - Demotions to ZRAM:     {}", telem.demotions_to_zram);
         println!("    - Demotions to NVMe:     {}", telem.demotions_to_nvme);
-        println!("    - DRAM Arena Used:       {:.2} MB", store.dram_bytes_used() as f64 / 1_048_576.0);
-        println!("    - ZRAM Bytes Used:       {:.2} MB", store.zram_bytes_used() as f64 / 1_048_576.0);
-        println!("    - VRAM CPU Readbacks:    {} (Guardrail I-2)", store.vram_cpu_readbacks());
+        println!(
+            "    - DRAM Arena Used:       {:.2} MB",
+            store.dram_bytes_used() as f64 / 1_048_576.0
+        );
+        println!(
+            "    - ZRAM Bytes Used:       {:.2} MB",
+            store.zram_bytes_used() as f64 / 1_048_576.0
+        );
+        println!(
+            "    - VRAM CPU Readbacks:    {} (Guardrail I-2)",
+            store.vram_cpu_readbacks()
+        );
         assert_eq!(
             store.vram_cpu_readbacks(),
             0,
@@ -389,10 +451,22 @@ fn audit_qwen3next_coherent_code_generation() {
         );
         let dist = model.activation_distribution();
         println!("  * Expert Locality Distribution:");
-        println!("    - Unique Experts:        {}", dist.unique_experts_activated);
-        println!("    - Top-10% Coverage:      {:.1}%", dist.top10_pct_coverage * 100.0);
-        println!("    - Top-20% Coverage:      {:.1}%", dist.top20_pct_coverage * 100.0);
-        println!("    - Top-30% Coverage:      {:.1}%", dist.top30_pct_coverage * 100.0);
+        println!(
+            "    - Unique Experts:        {}",
+            dist.unique_experts_activated
+        );
+        println!(
+            "    - Top-10% Coverage:      {:.1}%",
+            dist.top10_pct_coverage * 100.0
+        );
+        println!(
+            "    - Top-20% Coverage:      {:.1}%",
+            dist.top20_pct_coverage * 100.0
+        );
+        println!(
+            "    - Top-30% Coverage:      {:.1}%",
+            dist.top30_pct_coverage * 100.0
+        );
     }
 }
 
@@ -443,13 +517,31 @@ fn audit_cli_resolution_from_external_directory() {
 
     println!("\n=== AUDIT 4: CLI EXTERNAL DIRECTORY RESOLUTION ===");
     println!("  * Working Directory:   {}", outside_dir.display());
-    println!("  * Command:             {} chat --model Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf", canonical_bin.display());
+    println!(
+        "  * Command:             {} chat --model Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
+        canonical_bin.display()
+    );
     println!("  * Exit Status:         {}", output.status);
-    println!("  * Stdout Snippet:\n{}", stdout.lines().take(15).collect::<Vec<_>>().join("\n"));
+    println!(
+        "  * Stdout Snippet:\n{}",
+        stdout.lines().take(15).collect::<Vec<_>>().join("\n")
+    );
 
-    assert!(output.status.success(), "CLI invocation failed with stderr: {}", stderr);
-    assert!(!stderr.contains("No model matched tag or query"), "CLI failed to resolve model from outside workspace: {}", stderr);
-    assert!(stdout.contains("Active Model: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M"), "CLI did not bind model correctly: {}", stdout);
+    assert!(
+        output.status.success(),
+        "CLI invocation failed with stderr: {}",
+        stderr
+    );
+    assert!(
+        !stderr.contains("No model matched tag or query"),
+        "CLI failed to resolve model from outside workspace: {}",
+        stderr
+    );
+    assert!(
+        stdout.contains("Active Model: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M"),
+        "CLI did not bind model correctly: {}",
+        stdout
+    );
 }
 
 #[test]
@@ -465,7 +557,10 @@ fn audit_qwen3next_synthetic_topology_forward() {
     let init_time = t0.elapsed();
     println!("\n=== AUDIT 5: SYNTHETIC QWEN3-NEXT TOPOLOGY EMPIRICAL FORWARD ===");
     println!("  * Autonomous Container: {}", path.display());
-    println!("  * Initialization Time:  {:.3} ms", init_time.as_secs_f64() * 1000.0);
+    println!(
+        "  * Initialization Time:  {:.3} ms",
+        init_time.as_secs_f64() * 1000.0
+    );
     println!("  * Model Layers:         {}", model.cfg.n_layers);
     println!("  * Model Experts/Layer:  {}", model.cfg.n_experts);
     println!("  * Model Top-K:          {}", model.cfg.top_k);
@@ -479,15 +574,24 @@ fn audit_qwen3next_synthetic_topology_forward() {
 
     // Gate 1: finite logits, non-zero variance
     assert_eq!(model.logits.len(), 256);
-    assert!(model.logits.iter().all(|v| v.is_finite()), "Logits must be finite");
-    let max_logit = model.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "Logits must be finite"
+    );
+    let max_logit = model
+        .logits
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
     let min_logit = model.logits.iter().cloned().fold(f32::INFINITY, f32::min);
     assert!(max_logit > min_logit, "Logits must not be uniform");
 
     // Gate 2: Deterministic multi-step rollout (4 steps)
     let mut current_token = 1u32;
     for pos in 0..4 {
-        model.forward(current_token, pos).expect("Rollout forward step must succeed");
+        model
+            .forward(current_token, pos)
+            .expect("Rollout forward step must succeed");
         assert!(model.logits.iter().all(|v| v.is_finite()));
         let next_token = model
             .logits
@@ -502,4 +606,3 @@ fn audit_qwen3next_synthetic_topology_forward() {
 
     let _ = std::fs::remove_file(path);
 }
-

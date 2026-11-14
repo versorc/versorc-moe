@@ -12,14 +12,14 @@ pub struct HardwareFanCurve;
 
 /// Mathematically calibrated 8-point fan curve (35°C to 80°C)
 pub const PROACTIVE_FAN_CURVE_8_POINTS: [(u32, u32); 8] = [
-    (35, 35),   // P1: 35°C -> 14% PWM (~1,800 RPM, passive quiet)
-    (45, 65),   // P2: 45°C -> 25% PWM (~2,400 RPM, baseline flow)
-    (55, 105),  // P3: 55°C -> 41% PWM (~3,200 RPM, load onset)
-    (62, 140),  // P4: 62°C -> 55% PWM (~3,900 RPM, active evacuation)
-    (68, 180),  // P5: 68°C -> 70% PWM (~4,600 RPM, exponential ramp)
-    (73, 215),  // P6: 73°C -> 84% PWM (~5,200 RPM, shock evacuation)
-    (77, 240),  // P7: 77°C -> 94% PWM (~5,600 RPM, pre-limit alert)
-    (80, 255),  // P8: 80°C -> 100% PWM (~6,000 RPM, 100% speed before throttle limit)
+    (35, 35),  // P1: 35°C -> 14% PWM (~1,800 RPM, passive quiet)
+    (45, 65),  // P2: 45°C -> 25% PWM (~2,400 RPM, baseline flow)
+    (55, 105), // P3: 55°C -> 41% PWM (~3,200 RPM, load onset)
+    (62, 140), // P4: 62°C -> 55% PWM (~3,900 RPM, active evacuation)
+    (68, 180), // P5: 68°C -> 70% PWM (~4,600 RPM, exponential ramp)
+    (73, 215), // P6: 73°C -> 84% PWM (~5,200 RPM, shock evacuation)
+    (77, 240), // P7: 77°C -> 94% PWM (~5,600 RPM, pre-limit alert)
+    (80, 255), // P8: 80°C -> 100% PWM (~6,000 RPM, 100% speed before throttle limit)
 ];
 
 impl HardwareFanCurve {
@@ -30,7 +30,8 @@ impl HardwareFanCurve {
                 let path = entry.path();
                 let name_file = path.join("name");
                 if let Ok(name) = fs::read_to_string(name_file) {
-                    if name.trim().contains("asus_custom_fan_curve") || name.trim().contains("asus") {
+                    if name.trim().contains("asus_custom_fan_curve") || name.trim().contains("asus")
+                    {
                         let pwm1_enable = path.join("pwm1_enable");
                         if pwm1_enable.exists() {
                             return Some(path);
@@ -56,7 +57,7 @@ impl HardwareFanCurve {
             // 1. Configure 8 points (Temperature and PWM)
             for (point_idx, &(temp_c, pwm_val)) in PROACTIVE_FAN_CURVE_8_POINTS.iter().enumerate() {
                 let p_num = point_idx + 1;
-                
+
                 let temp_path = hwmon_path.join(format!("pwm{}_auto_point{}_temp", fan_idx, p_num));
                 let pwm_path = hwmon_path.join(format!("pwm{}_auto_point{}_pwm", fan_idx, p_num));
 
@@ -139,7 +140,10 @@ mod tests {
         let applied = HardwareFanCurve::apply_proactive_curve();
         if !is_root && HardwareFanCurve::find_asus_fan_hwmon().is_some() {
             // Unprivileged user cannot write to /sys/class/hwmon
-            assert!(!applied, "Unprivileged user must not simulate successful application");
+            assert!(
+                !applied,
+                "Unprivileged user must not simulate successful application"
+            );
         }
     }
 }

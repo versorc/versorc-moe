@@ -57,7 +57,10 @@ impl DeepSeekConfig {
     pub fn from_reader(r: &GgufMmapTensorReader) -> Result<Self, String> {
         let arch = r.get_architecture().unwrap_or_default();
         if arch != "deepseek" && arch != "olmoe" && arch != "granitemoe" {
-            return Err(format!("arch is {}, expected deepseek, olmoe or granitemoe", arch));
+            return Err(format!(
+                "arch is {}, expected deepseek, olmoe or granitemoe",
+                arch
+            ));
         }
         let m = |k: &str| -> Result<usize, String> {
             r.get_u32_meta(&format!("{}.{}", arch, k))
@@ -66,13 +69,20 @@ impl DeepSeekConfig {
         };
         let n_heads = m("attention.head_count")?;
         let emb_len = m("embedding_length")?;
-        let head_dim = r.get_u32_meta(&format!("{}.rope.dimension_count", arch))
+        let head_dim = r
+            .get_u32_meta(&format!("{}.rope.dimension_count", arch))
             .map(|v| v as usize)
             .unwrap_or_else(|| emb_len / n_heads);
-        let embedding_scale = r.get_f32_meta(&format!("{}.embedding_scale", arch)).unwrap_or(1.0);
-        let residual_scale = r.get_f32_meta(&format!("{}.residual_scale", arch)).unwrap_or(1.0);
+        let embedding_scale = r
+            .get_f32_meta(&format!("{}.embedding_scale", arch))
+            .unwrap_or(1.0);
+        let residual_scale = r
+            .get_f32_meta(&format!("{}.residual_scale", arch))
+            .unwrap_or(1.0);
         let attention_scale = r.get_f32_meta(&format!("{}.attention.scale", arch));
-        let logit_scale = r.get_f32_meta(&format!("{}.logit_scale", arch)).unwrap_or(1.0);
+        let logit_scale = r
+            .get_f32_meta(&format!("{}.logit_scale", arch))
+            .unwrap_or(1.0);
         let norm_topk_prob = if arch == "granitemoe" {
             true
         } else {
@@ -90,7 +100,10 @@ impl DeepSeekConfig {
             n_layers: m("block_count")?,
             d_model: emb_len,
             n_heads,
-            n_kv_heads: r.get_u32_meta(&format!("{}.attention.head_count_kv", arch)).map(|v| v as usize).unwrap_or(n_heads),
+            n_kv_heads: r
+                .get_u32_meta(&format!("{}.attention.head_count_kv", arch))
+                .map(|v| v as usize)
+                .unwrap_or(n_heads),
             head_dim,
             rope_theta: r
                 .get_f32_meta(&format!("{}.rope.freq_base", arch))
@@ -104,14 +117,25 @@ impl DeepSeekConfig {
                 .get_u32_meta(&format!("{}.expert_feed_forward_length", arch))
                 .or_else(|| r.get_u32_meta(&format!("{}.feed_forward_length", arch)))
                 .map(|v| v as usize)
-                .ok_or_else(|| format!("missing metadata {}.expert_feed_forward_length or feed_forward_length", arch))?,
+                .ok_or_else(|| {
+                    format!(
+                        "missing metadata {}.expert_feed_forward_length or feed_forward_length",
+                        arch
+                    )
+                })?,
             d_ff_dense: r
                 .tensors
                 .get("blk.0.ffn_gate.weight")
                 .map(|t| t.dims[1] as usize)
                 .unwrap_or(0),
-            n_shared: r.get_u32_meta(&format!("{}.expert_shared_count", arch)).map(|v| v as usize).unwrap_or(0),
-            n_dense_layers: r.get_u32_meta(&format!("{}.leading_dense_block_count", arch)).map(|v| v as usize).unwrap_or(0),
+            n_shared: r
+                .get_u32_meta(&format!("{}.expert_shared_count", arch))
+                .map(|v| v as usize)
+                .unwrap_or(0),
+            n_dense_layers: r
+                .get_u32_meta(&format!("{}.leading_dense_block_count", arch))
+                .map(|v| v as usize)
+                .unwrap_or(0),
             vocab: r
                 .tensors
                 .get("token_embd.weight")
@@ -233,7 +257,6 @@ pub struct DeepSeekModel {
     pub versor_ff_shexp: Option<versorc_math::versor::DyadicWalshVersor>,
 }
 
-
 /// MoE routing: softmax over ALL experts, take top-k, and optionally renormalise probabilities.
 /// DeepSeek-MoE has norm_topk_prob = false; OLMoE and Mixtral have norm_topk_prob = true.
 pub fn route_topk_raw(
@@ -264,16 +287,23 @@ pub fn route_topk_with_norm(
             (e, dot)
         })
         .collect();
-    let max = logits.iter().map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+    let max = logits
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<(usize, f32)> = logits.iter().map(|(e, v)| (*e, (v - max).exp())).collect();
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if !(total > 0.0) || !total.is_finite() {
+    if !total.is_finite() || total <= 0.0 {
         return Err("router softmax degenerate".into());
     }
     for p in probs.iter_mut() {
         p.1 /= total;
     }
-    probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    probs.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     probs.truncate(k);
     if norm_topk_prob {
         let top_sum: f32 = probs.iter().map(|(_, p)| *p).sum();
@@ -376,22 +406,30 @@ fn eval_packed_swiglu_vrc(
         let h_rot = clifford3_rotate_input(h, versor_d, versor_seed);
         let mut gate = vec![0.0f32; n_ff];
         let mut up = vec![0.0f32; n_ff];
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d_padded, &h_rot, &mut gate);
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d_padded, &h_rot, &mut up);
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            g_bytes, n_ff, d_padded, &h_rot, &mut gate,
+        );
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            u_bytes, n_ff, d_padded, &h_rot, &mut up,
+        );
         let mut act = vec![0.0f32; n_ff];
         for i in 0..n_ff {
             act[i] = silu(gate[i]) * up[i];
         }
         let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
         out.fill(0.0);
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, ff_padded, &act_rot, out);
+        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+            d_bytes, d, ff_padded, &act_rot, out,
+        );
         return true;
     }
 
-    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS)
+        * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
     let g_len = n_ff * g_stride;
     let u_len = g_len;
-    let d_stride = (n_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+    let d_stride = (n_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS)
+        * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
     let d_len = d * d_stride;
     if shexp.len() < g_len + u_len + d_len {
         return false;
@@ -580,8 +618,14 @@ impl DeepSeekModel {
         max_ctx: usize,
         with_placement: bool,
     ) -> Result<Self, String> {
-        let vrc = Arc::new(versorc_core::vrc::VrcAutonomousModel::open(vrc_path)
-            .map_err(|e| format!("Failed to open autonomous .vrc model container '{}': {}", vrc_path, e))?);
+        let vrc = Arc::new(
+            versorc_core::vrc::VrcAutonomousModel::open(vrc_path).map_err(|e| {
+                format!(
+                    "Failed to open autonomous .vrc model container '{}': {}",
+                    vrc_path, e
+                )
+            })?,
+        );
         let h = &vrc.header;
 
         let first_moe_hdr = vrc.moe_layer_header(0);
@@ -615,18 +659,23 @@ impl DeepSeekModel {
             } else if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
                 false
             } else {
-                first_moe_hdr.map(|mh| mh.norm_topk_prob != 0).unwrap_or(true)
+                first_moe_hdr
+                    .map(|mh| mh.norm_topk_prob != 0)
+                    .unwrap_or(true)
             },
-            bos_id: if vrc.tokenizer_header.bos_token_id > 0 { Some(vrc.tokenizer_header.bos_token_id) } else { None },
+            bos_id: if vrc.tokenizer_header.bos_token_id > 0 {
+                Some(vrc.tokenizer_header.bos_token_id)
+            } else {
+                None
+            },
             embedding_scale: h.get_embedding_scale(),
             residual_scale: h.get_residual_scale(),
             attention_scale: h.get_attention_scale(),
             logit_scale: h.get_logit_scale(),
         };
 
-        let mmap_slice = unsafe {
-            std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len())
-        };
+        let mmap_slice =
+            unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len()) };
         let tokenizer = VersorCTokenizer::from_vrc_mmap(mmap_slice, &vrc.header)
             .map_err(|e| format!("Failed to initialize tokenizer from vrc mmap: {}", e))?;
 
@@ -636,7 +685,10 @@ impl DeepSeekModel {
         let placement = if with_placement {
             let mut m = PlacementEngine::new(PlacementConfig::default());
             for l in cfg.n_dense_layers..cfg.n_layers {
-                let per = vrc.moe_expert_entry(l, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048);
+                let per = vrc
+                    .moe_expert_entry(l, 0)
+                    .map(|e| e.cold_payload_bytes as usize)
+                    .unwrap_or(4_866_048);
                 for e in 0..cfg.n_experts {
                     m.register(ExpertKey::new(l, e), per);
                 }
@@ -646,22 +698,27 @@ impl DeepSeekModel {
             None
         };
 
-        let q_dim = (cfg.n_heads * cfg.head_dim) as usize;
-        let k_dim = (cfg.n_kv_heads * cfg.head_dim) as usize;
-        let q_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers).map(|l| {
-            vrc.layer_qk_norm(l).map(|s| s[..q_dim.min(s.len())].to_vec())
-        }).collect();
-        let k_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers).map(|l| {
-            vrc.layer_qk_norm(l).map(|s| {
-                if s.len() >= q_dim + k_dim {
-                    s[q_dim..q_dim + k_dim].to_vec()
-                } else if s.len() > q_dim {
-                    s[q_dim..].to_vec()
-                } else {
-                    Vec::new()
-                }
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let k_dim = cfg.n_kv_heads * cfg.head_dim;
+        let q_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers)
+            .map(|l| {
+                vrc.layer_qk_norm(l)
+                    .map(|s| s[..q_dim.min(s.len())].to_vec())
             })
-        }).collect();
+            .collect();
+        let k_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers)
+            .map(|l| {
+                vrc.layer_qk_norm(l).map(|s| {
+                    if s.len() >= q_dim + k_dim {
+                        s[q_dim..q_dim + k_dim].to_vec()
+                    } else if s.len() > q_dim {
+                        s[q_dim..].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                })
+            })
+            .collect();
 
         let d = cfg.d_model;
         let n_layers = cfg.n_layers;
@@ -677,13 +734,16 @@ impl DeepSeekModel {
         let buf_y_moe = vec![0.0f32; d];
 
         let gpu_probe = versorc_tiering::probe_discrete_gpu_vram(0.75).ok();
-        let pinned_shexp_bytes = if cfg.n_shared > 0 { (cfg.n_layers as u64) * 11_200_000 } else { 0 };
-        let tier_budgets = versorc_tiering::DeviceTierBudgets::from_physical_telemetry(
-            0.75,
-            pinned_shexp_bytes,
-        );
+        let pinned_shexp_bytes = if cfg.n_shared > 0 {
+            (cfg.n_layers as u64) * 11_200_000
+        } else {
+            0
+        };
+        let tier_budgets =
+            versorc_tiering::DeviceTierBudgets::from_physical_telemetry(0.75, pinned_shexp_bytes);
         let half_life_ticks = ((cfg.n_layers as u64) * 32).max(512);
-        let mut tier_governor = versorc_tiering::ThermalCoolingGovernor::new(tier_budgets, half_life_ticks, 2);
+        let mut tier_governor =
+            versorc_tiering::ThermalCoolingGovernor::new(tier_budgets, half_life_ticks, 2);
 
         // In autonomous .vrc mode, non-VRAM weights are already memory mapped zero-copy from the .vrc container.
         // We set minimal DRAM/ZRAM heap budgets (64 MB) to prevent allocating gigabytes of duplicate anonymous pages.
@@ -697,96 +757,122 @@ impl DeepSeekModel {
             )
         });
 
-        let slot_size = vrc.moe_expert_entry(cfg.n_dense_layers, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048);
-        let is_clifford3_container = vrc.moe_expert_entry(cfg.n_dense_layers, 0)
-            .map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
-            || vrc.layer_descriptor(0).map_or(false, |d| d.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+        let slot_size = vrc
+            .moe_expert_entry(cfg.n_dense_layers, 0)
+            .map(|e| e.cold_payload_bytes as usize)
+            .unwrap_or(4_866_048);
+        let is_clifford3_container = vrc
+            .moe_expert_entry(cfg.n_dense_layers, 0)
+            .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+            || vrc
+                .layer_descriptor(0)
+                .is_some_and(|d| d.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
 
-        let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): (
+        type VulkanMoEPipelineBundle = (
             Option<Arc<versorc_tiering::VramHotExpertArena>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
-        ) = if !is_clifford3_container && cfg.d_model % 64 == 0 && cfg.d_ff_exp % 64 == 0
-        {
-            if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-                let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
-                let budget = gpu_probe.as_ref().map(|b| b.tier0_budget_bytes as usize).unwrap_or(512 * 1024 * 1024);
-                let total_model_experts = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
-                let mut safe_slots = (budget / slot_size.max(1024)).min(total_model_experts).max(2);
-                let mut arena_opt = None;
-                while safe_slots >= 16 {
-                    let vram_cap = safe_slots * slot_size;
-                    match versorc_tiering::VramHotExpertArena::new(Arc::clone(dgpu), vram_cap, slot_size) {
-                        Ok(arena) => {
-                            println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
+        );
+        let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): VulkanMoEPipelineBundle =
+            if !is_clifford3_container
+                && cfg.d_model.is_multiple_of(64)
+                && cfg.d_ff_exp.is_multiple_of(64)
+            {
+                if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
+                    let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
+                        let budget = gpu_probe
+                            .as_ref()
+                            .map(|b| b.tier0_budget_bytes as usize)
+                            .unwrap_or(512 * 1024 * 1024);
+                        let total_model_experts =
+                            (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+                        let mut safe_slots = (budget / slot_size.max(1024))
+                            .min(total_model_experts)
+                            .max(2);
+                        let mut arena_opt = None;
+                        while safe_slots >= 16 {
+                            let vram_cap = safe_slots * slot_size;
+                            match versorc_tiering::VramHotExpertArena::new(
+                                Arc::clone(dgpu),
+                                vram_cap,
+                                slot_size,
+                            ) {
+                                Ok(arena) => {
+                                    println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
                                 vram_cap as f64 / 1_048_576.0,
                                 arena.total_slots,
                                 slot_size,
                                 dgpu.device_name
                             );
-                            arena_opt = Some(Arc::new(arena));
-                            break;
-                        }
-                        Err(e) => {
-                            eprintln!("\x1b[33m[WARN] VRAM allocation for {:.1} MB failed ({}), backing off by 25%...\x1b[0m",
+                                    arena_opt = Some(Arc::new(arena));
+                                    break;
+                                }
+                                Err(e) => {
+                                    eprintln!("\x1b[33m[WARN] VRAM allocation for {:.1} MB failed ({}), backing off by 25%...\x1b[0m",
                                 vram_cap as f64 / 1_048_576.0, e
                             );
-                            safe_slots = (safe_slots * 3) / 4;
+                                    safe_slots = (safe_slots * 3) / 4;
+                                }
+                            }
                         }
-                    }
-                }
 
-                let pipe = match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
-                    Ok(p) => {
-                        println!("\x1b[38;2;0;225;255m[GPU COMPUTE READY] Vulkan compute pipeline active on {} (Wave {})\x1b[0m",
+                        let pipe = match versorc_tiering::VulkanTriAttractorPipeline::create(
+                            Arc::clone(dgpu),
+                        ) {
+                            Ok(p) => {
+                                println!("\x1b[38;2;0;225;255m[GPU COMPUTE READY] Vulkan compute pipeline active on {} (Wave {})\x1b[0m",
                             dgpu.device_name,
                             p.wave_size
                         );
-                        Some(Arc::new(p))
-                    }
-                    Err(e) => {
-                        eprintln!("\x1b[33m[WARN] Vulkan compute pipeline creation failed: {}\x1b[0m", e);
-                        None
-                    }
-                };
+                                Some(Arc::new(p))
+                            }
+                            Err(e) => {
+                                eprintln!("\x1b[33m[WARN] Vulkan compute pipeline creation failed: {}\x1b[0m", e);
+                                None
+                            }
+                        };
 
-                let fused = if let Some(ref arena) = arena_opt {
-                    match versorc_tiering::VramFusedMoePipeline::create(Arc::clone(dgpu), arena.buffer) {
-                        Ok(p) => {
-                            println!("\x1b[38;2;0;225;255m[FUSED MOE READY] VRAM fused multi-expert pipeline active on {}\x1b[0m", dgpu.device_name);
-                            Some(Arc::new(p))
-                        }
-                        Err(e) => {
-                            eprintln!("\x1b[33m[WARN] Fused MoE pipeline creation failed: {}\x1b[0m", e);
+                        let fused = if let Some(ref arena) = arena_opt {
+                            match versorc_tiering::VramFusedMoePipeline::create(
+                                Arc::clone(dgpu),
+                                arena.buffer,
+                            ) {
+                                Ok(p) => {
+                                    println!("\x1b[38;2;0;225;255m[FUSED MOE READY] VRAM fused multi-expert pipeline active on {}\x1b[0m", dgpu.device_name);
+                                    Some(Arc::new(p))
+                                }
+                                Err(e) => {
+                                    eprintln!("\x1b[33m[WARN] Fused MoE pipeline creation failed: {}\x1b[0m", e);
+                                    None
+                                }
+                            }
+                        } else {
                             None
+                        };
+
+                        (arena_opt, pipe, fused)
+                    } else {
+                        (None, None, None)
+                    };
+
+                    let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
+                        match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu))
+                        {
+                            Ok(p) => Some(Arc::new(p)),
+                            Err(_) => None,
                         }
-                    }
+                    } else {
+                        None
+                    };
+
+                    (arena_opt, d_pipe, i_pipe, fused_pipe)
                 } else {
-                    None
-                };
-
-                (arena_opt, pipe, fused)
-            } else {
-                (None, None, None)
-            };
-
-            let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
-                match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(_) => None,
+                    (None, None, None, None)
                 }
             } else {
-                None
+                (None, None, None, None)
             };
-
-            (arena_opt, d_pipe, i_pipe, fused_pipe)
-        } else {
-            (None, None, None, None)
-        }
-    } else {
-        (None, None, None, None)
-    };
 
         let tier_store = versorc_tiering::PhysicalTierStore::with_vram_and_backing(
             vram_arena,
@@ -803,10 +889,16 @@ impl DeepSeekModel {
             for l in cfg.n_dense_layers..cfg.n_layers {
                 for e in 0..cfg.n_experts {
                     if let Some(entry) = vrc.moe_expert_entry(l, e) {
-                        let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                        let id = versorc_tiering::BlockId::new(
+                            l as u16,
+                            e as u16,
+                            versorc_tiering::BlockKind::RoutedExpert,
+                        );
                         let off = entry.cold_payload_offset;
                         let len = entry.cold_payload_bytes as usize;
-                        let slice = unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr().add(off as usize), len) };
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(vrc.raw_mmap_ptr().add(off as usize), len)
+                        };
                         let digest = versorc_tiering::WeightDigest([0u8; 32]);
 
                         let desc = versorc_tiering::BlockDescriptor {
@@ -829,7 +921,9 @@ impl DeepSeekModel {
             }
         }
 
-        let full_model_pipeline = if let (Some(ref store), Some(ref g_pipe)) = (&tier_store, &gpu_pipeline) {
+        let full_model_pipeline = if let (Some(ref store), Some(ref g_pipe)) =
+            (&tier_store, &gpu_pipeline)
+        {
             let total_exp = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
             let out_fmt = vrc.global_tensors.output_format;
             let all_vram = cfg.n_dense_layers == 0
@@ -840,17 +934,28 @@ impl DeepSeekModel {
 
             if all_vram {
                 let mut dense_weights_blob: Vec<u8> = Vec::with_capacity(212 * 1024 * 1024);
-                let mut norms_blob: Vec<f32> = Vec::with_capacity(cfg.n_layers * 4 * cfg.d_model + cfg.d_model);
-                let mut routers_blob: Vec<f32> = Vec::with_capacity(cfg.n_layers * cfg.n_experts * cfg.d_model);
+                let mut norms_blob: Vec<f32> =
+                    Vec::with_capacity(cfg.n_layers * 4 * cfg.d_model + cfg.d_model);
+                let mut routers_blob: Vec<f32> =
+                    Vec::with_capacity(cfg.n_layers * cfg.n_experts * cfg.d_model);
                 let mut slot_u32_offsets: Vec<u32> = Vec::with_capacity(total_exp);
                 let mut layer_offsets = Vec::with_capacity(cfg.n_layers);
                 let mut arena_buf_handle = None;
                 let mut build_ok = true;
 
-                let has_qk_norm = q_norms.iter().all(|q| q.is_some()) && k_norms.iter().all(|k| k.is_some());
+                let has_qk_norm =
+                    q_norms.iter().all(|q| q.is_some()) && k_norms.iter().all(|k| k.is_some());
 
                 for l in 0..cfg.n_layers {
-                    let (Some(wq), Some(wk), Some(wv), Some(wo), Some(an), Some(fn_w), Some(r_bytes)) = (
+                    let (
+                        Some(wq),
+                        Some(wk),
+                        Some(wv),
+                        Some(wo),
+                        Some(an),
+                        Some(fn_w),
+                        Some(r_bytes),
+                    ) = (
                         vrc.layer_attn_q(l),
                         vrc.layer_attn_k(l),
                         vrc.layer_attn_v(l),
@@ -858,7 +963,8 @@ impl DeepSeekModel {
                         vrc.layer_attn_norm(l),
                         vrc.layer_ffn_norm(l),
                         vrc.moe_router_bytes(l),
-                    ) else {
+                    )
+                    else {
                         build_ok = false;
                         break;
                     };
@@ -916,7 +1022,11 @@ impl DeepSeekModel {
                     routers_blob.extend_from_slice(r_floats);
 
                     for e in 0..cfg.n_experts {
-                        let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                        let id = versorc_tiering::BlockId::new(
+                            l as u16,
+                            e as u16,
+                            versorc_tiering::BlockKind::RoutedExpert,
+                        );
                         if let Some((abuf, byte_off, _)) = store.get_vram_slot_info(&id) {
                             arena_buf_handle = Some(abuf);
                             slot_u32_offsets.push((byte_off / 4) as u32);
@@ -956,7 +1066,9 @@ impl DeepSeekModel {
                     && cfg.attention_scale.is_none()
                     && (cfg.logit_scale - 1.0).abs() < 1e-4;
 
-                if is_standard_scales && build_ok && gate_u32_len > 0 && arena_buf_handle.is_some() {
+                if let Some(arena_buf) =
+                    arena_buf_handle.filter(|_| is_standard_scales && build_ok && gate_u32_len > 0)
+                {
                     let full_cfg = versorc_tiering::FullModelGpuConfig {
                         n_layers: cfg.n_layers,
                         d_model: cfg.d_model,
@@ -981,7 +1093,7 @@ impl DeepSeekModel {
                     match versorc_tiering::VramFullModelPipeline::create(
                         Arc::clone(&g_pipe.device),
                         full_cfg,
-                        arena_buf_handle.unwrap(),
+                        arena_buf,
                         &dense_weights_blob,
                         &norms_blob,
                         &routers_blob,
@@ -1027,7 +1139,8 @@ impl DeepSeekModel {
         let versor_seed = vrc.global_tensors.resolved_versor_seed();
         let is_clifford3 = h.is_clifford3() || is_clifford3_container;
         let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
-        let versor_attn_ctx = build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
+        let versor_attn_ctx =
+            build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
         let versor_ff_exp = build_versor_if_clifford3(is_clifford3, cfg.d_ff_exp, versor_seed);
         let versor_ff_dense = build_versor_if_clifford3(is_clifford3, cfg.d_ff_dense, versor_seed);
         let versor_ff_shexp = build_versor_if_clifford3(
@@ -1106,12 +1219,20 @@ impl DeepSeekModel {
             .ok_or_else(|| "tokenizer vocabulary missing from GGUF".to_string())?;
 
         let vrc_model = if let Some(vp) = vrc_path {
-            let vrc = versorc_core::vrc::VrcMmapModel::open(vp).map_err(|e| format!("Failed to open .vrc model container '{}': {}", vp, e))?;
+            let vrc = versorc_core::vrc::VrcMmapModel::open(vp)
+                .map_err(|e| format!("Failed to open .vrc model container '{}': {}", vp, e))?;
             if !vrc.is_moe() {
-                return Err(format!("Container '{}' is not a .vrc v5 MoE container (missing VRC_FLAG_MOE)", vp));
+                return Err(format!(
+                    "Container '{}' is not a .vrc v5 MoE container (missing VRC_FLAG_MOE)",
+                    vp
+                ));
             }
             if vrc.total_layers() != cfg.n_layers {
-                return Err(format!("Layer count mismatch: .vrc container has {} layers, GGUF has {}", vrc.total_layers(), cfg.n_layers));
+                return Err(format!(
+                    "Layer count mismatch: .vrc container has {} layers, GGUF has {}",
+                    vrc.total_layers(),
+                    cfg.n_layers
+                ));
             }
             Some(Arc::new(vrc))
         } else {
@@ -1126,7 +1247,9 @@ impl DeepSeekModel {
             let mut m = PlacementEngine::new(PlacementConfig::default());
             for l in cfg.n_dense_layers..cfg.n_layers {
                 let per = if let Some(ref vrc) = vrc_model {
-                    vrc.moe_expert_entry(l, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048)
+                    vrc.moe_expert_entry(l, 0)
+                        .map(|e| e.cold_payload_bytes as usize)
+                        .unwrap_or(4_866_048)
                 } else {
                     Self::expert_bytes(&reader, l)?
                 };
@@ -1148,13 +1271,8 @@ impl DeepSeekModel {
             has_shared_expert: cfg.n_shared > 0,
         };
 
-        let dispatcher = shard_map.map(|map| {
-            ParallelDistributedMoEDispatcher::new(
-                reader.clone(),
-                shape,
-                map,
-            )
-        });
+        let dispatcher =
+            shard_map.map(|map| ParallelDistributedMoEDispatcher::new(reader.clone(), shape, map));
 
         let d = cfg.d_model;
         let buf_x = vec![0.0f32; d];
@@ -1171,51 +1289,64 @@ impl DeepSeekModel {
         let cfg_n_layers = cfg.n_layers;
 
         let gpu_probe = versorc_tiering::probe_discrete_gpu_vram(0.75).ok();
-        let pinned_shexp_bytes = if cfg.n_shared > 0 { (cfg.n_layers as u64) * 11_200_000 } else { 0 };
-        let tier_budgets = versorc_tiering::DeviceTierBudgets::from_physical_telemetry(
-            0.75,
-            pinned_shexp_bytes,
-        );
+        let pinned_shexp_bytes = if cfg.n_shared > 0 {
+            (cfg.n_layers as u64) * 11_200_000
+        } else {
+            0
+        };
+        let tier_budgets =
+            versorc_tiering::DeviceTierBudgets::from_physical_telemetry(0.75, pinned_shexp_bytes);
         let half_life_ticks = ((cfg.n_layers as u64) * 32).max(512);
-        let mut tier_governor = versorc_tiering::ThermalCoolingGovernor::new(tier_budgets, half_life_ticks, 2);
+        let mut tier_governor =
+            versorc_tiering::ThermalCoolingGovernor::new(tier_budgets, half_life_ticks, 2);
 
         let mut q_norms = Vec::with_capacity(cfg.n_layers);
         let mut k_norms = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let q_name = format!("blk.{}.attn_q_norm.weight", l);
-            let qn = reader.tensors.get(&q_name)
-                .and_then(|t_info| {
-                    let raw = reader.get_tensor_data(&q_name)?;
-                    let mut w = vec![0.0f32; cfg.d_model];
-                    dequantize_tensor_chunk_into(t_info.tensor_type, raw, cfg.d_model, &mut w).ok()?;
-                    Some(w)
-                });
+            let qn = reader.tensors.get(&q_name).and_then(|t_info| {
+                let raw = reader.get_tensor_data(&q_name)?;
+                let mut w = vec![0.0f32; cfg.d_model];
+                dequantize_tensor_chunk_into(t_info.tensor_type, raw, cfg.d_model, &mut w).ok()?;
+                Some(w)
+            });
             let k_name = format!("blk.{}.attn_k_norm.weight", l);
-            let kn = reader.tensors.get(&k_name)
-                .and_then(|t_info| {
-                    let raw = reader.get_tensor_data(&k_name)?;
-                    let mut w = vec![0.0f32; kv_dim];
-                    dequantize_tensor_chunk_into(t_info.tensor_type, raw, kv_dim, &mut w).ok()?;
-                    Some(w)
-                });
+            let kn = reader.tensors.get(&k_name).and_then(|t_info| {
+                let raw = reader.get_tensor_data(&k_name)?;
+                let mut w = vec![0.0f32; kv_dim];
+                dequantize_tensor_chunk_into(t_info.tensor_type, raw, kv_dim, &mut w).ok()?;
+                Some(w)
+            });
             q_norms.push(qn);
             k_norms.push(kn);
         }
 
         for l in 0..cfg.n_layers {
             let exp_bytes = if let Some(ref vrc) = vrc_model {
-                vrc.moe_expert_entry(l, 0).map(|e| e.cold_payload_bytes as u64).unwrap_or(4_866_048)
+                vrc.moe_expert_entry(l, 0)
+                    .map(|e| e.cold_payload_bytes as u64)
+                    .unwrap_or(4_866_048)
             } else {
                 Self::expert_bytes(&reader, l).unwrap_or(6_312_728) as u64
             };
             for e in 0..cfg.n_experts {
-                let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                let id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    e as u16,
+                    versorc_tiering::BlockKind::RoutedExpert,
+                );
                 tier_governor.register_block(id, exp_bytes, versorc_tiering::MemoryTier::DramWarm);
             }
             if cfg.n_shared > 0 {
-                let s_id = versorc_tiering::BlockId::new(l as u16, 0, versorc_tiering::BlockKind::SharedExpert);
+                let s_id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    0,
+                    versorc_tiering::BlockKind::SharedExpert,
+                );
                 let s_bytes = if let Some(ref vrc) = vrc_model {
-                    vrc.moe_shexp_bytes(l).map(|b| b.len() as u64).unwrap_or(9_732_096)
+                    vrc.moe_shexp_bytes(l)
+                        .map(|b| b.len() as u64)
+                        .unwrap_or(9_732_096)
                 } else {
                     reader
                         .tensors
@@ -1227,12 +1358,10 @@ impl DeepSeekModel {
             }
         }
 
-        let dram_cap = explicit_dram_budget.unwrap_or_else(|| {
-            (tier_budgets.dram_budget_bytes as usize).max(64 * 1024 * 1024)
-        });
-        let zram_cap = explicit_zram_budget.unwrap_or_else(|| {
-            (tier_budgets.zram_budget_bytes as usize).max(64 * 1024 * 1024)
-        });
+        let dram_cap = explicit_dram_budget
+            .unwrap_or_else(|| (tier_budgets.dram_budget_bytes as usize).max(64 * 1024 * 1024));
+        let zram_cap = explicit_zram_budget
+            .unwrap_or_else(|| (tier_budgets.zram_budget_bytes as usize).max(64 * 1024 * 1024));
 
         let backing_reader = if let Some(ref vrc) = vrc_model {
             Arc::new(unsafe {
@@ -1251,92 +1380,112 @@ impl DeepSeekModel {
         };
 
         let slot_size = if let Some(ref vrc) = vrc_model {
-            vrc.moe_expert_entry(cfg.n_dense_layers, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048)
+            vrc.moe_expert_entry(cfg.n_dense_layers, 0)
+                .map(|e| e.cold_payload_bytes as usize)
+                .unwrap_or(4_866_048)
         } else {
             Self::expert_bytes(&reader, cfg.n_dense_layers).unwrap_or(6_312_728)
         };
 
-        let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): (
+        type VulkanMoEPipelineBundle = (
             Option<Arc<versorc_tiering::VramHotExpertArena>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
-        ) = if vrc_model.is_some()
-            && cfg.d_model % 64 == 0
-            && cfg.d_ff_exp % 64 == 0
-        {
-            if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-                let (arena, pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
-                    let budget = gpu_probe.as_ref().map(|b| b.tier0_budget_bytes as usize).unwrap_or(512 * 1024 * 1024);
-                    let total_model_experts = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
-                    let safe_slots = (budget / slot_size.max(1024)).min(total_model_experts).max(2);
-                    let vram_cap = safe_slots * slot_size;
-                    let arena = match versorc_tiering::VramHotExpertArena::new(Arc::clone(dgpu), vram_cap, slot_size) {
-                        Ok(arena) => {
-                            println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
+        );
+        let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): VulkanMoEPipelineBundle =
+            if vrc_model.is_some() && cfg.d_model % 64 == 0 && cfg.d_ff_exp % 64 == 0 {
+                if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
+                    let (arena, pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
+                        let budget = gpu_probe
+                            .as_ref()
+                            .map(|b| b.tier0_budget_bytes as usize)
+                            .unwrap_or(512 * 1024 * 1024);
+                        let total_model_experts =
+                            (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+                        let safe_slots = (budget / slot_size.max(1024))
+                            .min(total_model_experts)
+                            .max(2);
+                        let vram_cap = safe_slots * slot_size;
+                        let arena = match versorc_tiering::VramHotExpertArena::new(
+                            Arc::clone(dgpu),
+                            vram_cap,
+                            slot_size,
+                        ) {
+                            Ok(arena) => {
+                                println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
                                 vram_cap as f64 / 1_048_576.0,
                                 arena.total_slots,
                                 slot_size,
                                 dgpu.device_name
                             );
-                            Some(Arc::new(arena))
-                        }
-                        Err(e) => {
-                            eprintln!("\x1b[33m[WARN] VRAM arena allocation failed: {}\x1b[0m", e);
-                            None
-                        }
-                    };
+                                Some(Arc::new(arena))
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "\x1b[33m[WARN] VRAM arena allocation failed: {}\x1b[0m",
+                                    e
+                                );
+                                None
+                            }
+                        };
 
-                    let pipe = match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
-                        Ok(p) => {
-                            println!("\x1b[38;2;0;225;255m[GPU COMPUTE READY] Vulkan compute pipeline active on {} (Wave {})\x1b[0m",
+                        let pipe = match versorc_tiering::VulkanTriAttractorPipeline::create(
+                            Arc::clone(dgpu),
+                        ) {
+                            Ok(p) => {
+                                println!("\x1b[38;2;0;225;255m[GPU COMPUTE READY] Vulkan compute pipeline active on {} (Wave {})\x1b[0m",
                                 dgpu.device_name,
                                 p.wave_size
                             );
-                            Some(Arc::new(p))
-                        }
-                        Err(e) => {
-                            eprintln!("\x1b[33m[WARN] Vulkan compute pipeline creation failed: {}\x1b[0m", e);
-                            None
-                        }
-                    };
-
-                    let fused = if let Some(ref a) = arena {
-                        match versorc_tiering::VramFusedMoePipeline::create(Arc::clone(dgpu), a.buffer) {
-                            Ok(p) => {
-                                println!("\x1b[38;2;0;225;255m[FUSED MOE READY] VRAM fused multi-expert pipeline active on {}\x1b[0m", dgpu.device_name);
                                 Some(Arc::new(p))
                             }
                             Err(e) => {
-                                eprintln!("\x1b[33m[WARN] Fused MoE pipeline creation failed: {}\x1b[0m", e);
+                                eprintln!("\x1b[33m[WARN] Vulkan compute pipeline creation failed: {}\x1b[0m", e);
                                 None
                             }
+                        };
+
+                        let fused = if let Some(ref a) = arena {
+                            match versorc_tiering::VramFusedMoePipeline::create(
+                                Arc::clone(dgpu),
+                                a.buffer,
+                            ) {
+                                Ok(p) => {
+                                    println!("\x1b[38;2;0;225;255m[FUSED MOE READY] VRAM fused multi-expert pipeline active on {}\x1b[0m", dgpu.device_name);
+                                    Some(Arc::new(p))
+                                }
+                                Err(e) => {
+                                    eprintln!("\x1b[33m[WARN] Fused MoE pipeline creation failed: {}\x1b[0m", e);
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        (arena, pipe, fused)
+                    } else {
+                        (None, None, None)
+                    };
+
+                    let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
+                        match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu))
+                        {
+                            Ok(p) => Some(Arc::new(p)),
+                            Err(_) => None,
                         }
                     } else {
                         None
                     };
 
-                    (arena, pipe, fused)
+                    (arena, pipe, i_pipe, fused_pipe)
                 } else {
-                    (None, None, None)
-                };
-
-                let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
-                    match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
-                        Ok(p) => Some(Arc::new(p)),
-                        Err(_) => None,
-                    }
-                } else {
-                    None
-                };
-
-                (arena, pipe, i_pipe, fused_pipe)
+                    (None, None, None, None)
+                }
             } else {
                 (None, None, None, None)
-            }
-        } else {
-            (None, None, None, None)
-        };
+            };
 
         let tier_store = versorc_tiering::PhysicalTierStore::with_vram_and_backing(
             vram_arena,
@@ -1353,10 +1502,19 @@ impl DeepSeekModel {
                 for l in cfg.n_dense_layers..cfg.n_layers {
                     for e in 0..cfg.n_experts {
                         if let Some(entry) = vrc.moe_expert_entry(l, e) {
-                            let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                            let id = versorc_tiering::BlockId::new(
+                                l as u16,
+                                e as u16,
+                                versorc_tiering::BlockKind::RoutedExpert,
+                            );
                             let off = entry.cold_payload_offset;
                             let len = entry.cold_payload_bytes as usize;
-                            let slice = unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr().add(off as usize), len) };
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(
+                                    vrc.raw_mmap_ptr().add(off as usize),
+                                    len,
+                                )
+                            };
                             let digest = versorc_tiering::WeightDigest::of(&[slice]);
 
                             let desc = versorc_tiering::BlockDescriptor {
@@ -1372,7 +1530,8 @@ impl DeepSeekModel {
                             } else {
                                 versorc_tiering::MemoryTier::DramWarm
                             };
-                            let _ = store.ingest_block_with_nvme_offset(desc, slice, target_tier, off);
+                            let _ =
+                                store.ingest_block_with_nvme_offset(desc, slice, target_tier, off);
                             tier_governor.register_block(id, len as u64, target_tier);
                         }
                     }
@@ -1393,7 +1552,11 @@ impl DeepSeekModel {
                         let d_per = d.size_bytes / cfg.n_experts;
 
                         for e in 0..cfg.n_experts {
-                            let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                            let id = versorc_tiering::BlockId::new(
+                                l as u16,
+                                e as u16,
+                                versorc_tiering::BlockKind::RoutedExpert,
+                            );
                             let g_off = reader.data_offset + g.offset + (e * g_per) as u64;
                             let u_off = reader.data_offset + u.offset + (e * u_per) as u64;
                             let d_off = reader.data_offset + d.offset + (e * d_per) as u64;
@@ -1407,9 +1570,18 @@ impl DeepSeekModel {
                                 digest: versorc_tiering::WeightDigest([0; 32]),
                             };
                             let extents = vec![
-                                versorc_tiering::NvmeExtent { offset: g_off, len: g_per },
-                                versorc_tiering::NvmeExtent { offset: u_off, len: u_per },
-                                versorc_tiering::NvmeExtent { offset: d_off, len: d_per },
+                                versorc_tiering::NvmeExtent {
+                                    offset: g_off,
+                                    len: g_per,
+                                },
+                                versorc_tiering::NvmeExtent {
+                                    offset: u_off,
+                                    len: u_per,
+                                },
+                                versorc_tiering::NvmeExtent {
+                                    offset: d_off,
+                                    len: d_per,
+                                },
                             ];
 
                             let _ = store.register_nvme_cold_block(desc, extents);
@@ -1422,7 +1594,9 @@ impl DeepSeekModel {
         let mut max_exp_bytes = 0usize;
         for l in cfg.n_dense_layers..cfg.n_layers {
             let bytes = if let Some(ref vrc) = vrc_model {
-                vrc.moe_expert_entry(l, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048)
+                vrc.moe_expert_entry(l, 0)
+                    .map(|e| e.cold_payload_bytes as usize)
+                    .unwrap_or(4_866_048)
             } else {
                 Self::expert_bytes(&reader, l).unwrap_or(6_312_728)
             };
@@ -1437,20 +1611,23 @@ impl DeepSeekModel {
         let buf_trace_ids = vec![0u32; cfg_n_layers * cfg.top_k];
 
         let total_routed_experts = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
-        let all_experts_in_vram = tier_store
-            .as_ref()
-            .map_or(false, |s| s.vram_hot_blocks() >= total_routed_experts && total_routed_experts > 0);
+        let all_experts_in_vram = tier_store.as_ref().is_some_and(|s| {
+            s.vram_hot_blocks() >= total_routed_experts && total_routed_experts > 0
+        });
         let all_experts_resident = all_experts_in_vram
-            || vrc_model.as_ref().map_or(false, |v| v.raw_mmap_len() <= dram_cap);
+            || vrc_model
+                .as_ref()
+                .is_some_and(|v| v.raw_mmap_len() <= dram_cap);
 
-        let is_clifford3 = vrc_model.as_ref().map_or(false, |v| {
+        let is_clifford3 = vrc_model.as_ref().is_some_and(|v| {
             cfg.n_layers > cfg.n_dense_layers
                 && v.moe_expert_entry(cfg.n_dense_layers, 0)
-                    .map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
         });
         let versor_seed = versorc_core::vrc::VRC_CLIFFORD3_DEFAULT_SEED;
         let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
-        let versor_attn_ctx = build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
+        let versor_attn_ctx =
+            build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
         let versor_ff_exp = build_versor_if_clifford3(is_clifford3, cfg.d_ff_exp, versor_seed);
         let versor_ff_dense = build_versor_if_clifford3(is_clifford3, cfg.d_ff_dense, versor_seed);
         let versor_ff_shexp = build_versor_if_clifford3(
@@ -1480,7 +1657,11 @@ impl DeepSeekModel {
             recall_total: vec![0; cfg_n_layers],
             prefetch_calls: 0,
             dispatcher,
-            tier_governor: if all_experts_resident { None } else { Some(tier_governor) },
+            tier_governor: if all_experts_resident {
+                None
+            } else {
+                Some(tier_governor)
+            },
             tier_transitions: 0,
             tier_store,
             gpu_pipeline,
@@ -1515,10 +1696,7 @@ impl DeepSeekModel {
     }
 
     /// Attaches a remote distributed MoE dispatcher (powered by `versorc-libdis`).
-    pub fn with_remote_dispatcher(
-        mut self,
-        dispatcher: ParallelDistributedMoEDispatcher,
-    ) -> Self {
+    pub fn with_remote_dispatcher(mut self, dispatcher: ParallelDistributedMoEDispatcher) -> Self {
         self.dispatcher = Some(dispatcher);
         self
     }
@@ -1587,7 +1765,11 @@ impl DeepSeekModel {
     /// SLRU pool hit rate across all routed activations this session.
     pub fn pool_hit_rate(&self) -> f64 {
         let total = self.pool_hits + self.pool_fetches;
-        if total == 0 { 0.0 } else { self.pool_hits as f64 / total as f64 }
+        if total == 0 {
+            0.0
+        } else {
+            self.pool_hits as f64 / total as f64
+        }
     }
 
     /// Access to the physical multi-strata tier store (DRAM, ZRAM, NVMe Cold).
@@ -1617,7 +1799,8 @@ impl DeepSeekModel {
     pub fn warm_up(&mut self, expert_pool_bytes: usize) -> Result<WarmStats, String> {
         if let Some(ref vrc) = self.vrc_autonomous {
             let mut stats = WarmStats::default();
-            let slice = unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len()) };
+            let slice =
+                unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len()) };
             stats.critical_bytes = touch_pages(slice);
             stats.expert_bytes = stats.critical_bytes;
             return Ok(stats);
@@ -1701,7 +1884,11 @@ impl DeepSeekModel {
         }
         for &e in ids {
             if let Some(ref store) = self.tier_store {
-                let id = versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert);
+                let id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    e as u16,
+                    versorc_tiering::BlockKind::RoutedExpert,
+                );
                 store.prefetch_expert(id);
                 self.prefetch_calls += 1;
             } else if let Some(ref vrc) = self.vrc_model {
@@ -1766,10 +1953,13 @@ impl DeepSeekModel {
         };
         if let Some(shexp) = shexp_opt {
             let layer_clifford3 = self.is_clifford3
-                || self.vrc_autonomous
+                || self
+                    .vrc_autonomous
                     .as_ref()
                     .and_then(|v| v.layer_descriptor(l))
-                    .map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                    .is_some_and(|desc| {
+                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
+                    });
             if eval_packed_swiglu_vrc(
                 shexp,
                 n_ff,
@@ -1810,10 +2000,13 @@ impl DeepSeekModel {
         if let Some(shexp) = shexp_opt {
             let n_ff = self.cfg.d_ff_exp * self.cfg.n_shared.max(1);
             let layer_clifford3 = self.is_clifford3
-                || self.vrc_autonomous
+                || self
+                    .vrc_autonomous
                     .as_ref()
                     .and_then(|v| v.layer_descriptor(l))
-                    .map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                    .is_some_and(|desc| {
+                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
+                    });
             if eval_packed_swiglu_vrc(
                 shexp,
                 n_ff,
@@ -1861,11 +2054,13 @@ impl DeepSeekModel {
         use rayon::prelude::*;
         let t_dram_batch = std::time::Instant::now();
 
-        let is_clifford3 = dram_selected.first().map_or(false, |&(expert, _)| {
+        let is_clifford3 = dram_selected.first().is_some_and(|&(expert, _)| {
             if let Some(ref vrc) = vrc_autonomous {
-                vrc.moe_expert_entry(l, expert).map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                vrc.moe_expert_entry(l, expert)
+                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
             } else if let Some(ref vrc) = vrc_model {
-                vrc.moe_expert_entry(l, expert).map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                vrc.moe_expert_entry(l, expert)
+                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
             } else {
                 false
             }
@@ -1883,21 +2078,40 @@ impl DeepSeekModel {
             .par_iter()
             .map(|&(expert, w)| {
                 let mut local_out = vec![0.0f32; d];
-                let (g_len, u_len, d_len, format_type, bytes_opt) = if let Some(ref vrc) = vrc_autonomous {
-                    if let (Some(entry), Some(bytes)) = (vrc.moe_expert_entry(l, expert), vrc.moe_expert_bytes(l, expert)) {
-                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, entry.format_type, Some(bytes))
+                let (g_len, u_len, d_len, format_type, bytes_opt) =
+                    if let Some(ref vrc) = vrc_autonomous {
+                        if let (Some(entry), Some(bytes)) = (
+                            vrc.moe_expert_entry(l, expert),
+                            vrc.moe_expert_bytes(l, expert),
+                        ) {
+                            (
+                                entry.gate_bytes as usize,
+                                entry.up_bytes as usize,
+                                entry.down_bytes as usize,
+                                entry.format_type,
+                                Some(bytes),
+                            )
+                        } else {
+                            (0, 0, 0, 0, None)
+                        }
+                    } else if let Some(ref vrc) = vrc_model {
+                        if let (Some(entry), Some(bytes)) = (
+                            vrc.moe_expert_entry(l, expert),
+                            vrc.moe_expert_bytes(l, expert),
+                        ) {
+                            (
+                                entry.gate_bytes as usize,
+                                entry.up_bytes as usize,
+                                entry.down_bytes as usize,
+                                entry.format_type,
+                                Some(bytes),
+                            )
+                        } else {
+                            (0, 0, 0, 0, None)
+                        }
                     } else {
                         (0, 0, 0, 0, None)
-                    }
-                } else if let Some(ref vrc) = vrc_model {
-                    if let (Some(entry), Some(bytes)) = (vrc.moe_expert_entry(l, expert), vrc.moe_expert_bytes(l, expert)) {
-                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, entry.format_type, Some(bytes))
-                    } else {
-                        (0, 0, 0, 0, None)
-                    }
-                } else {
-                    (0, 0, 0, 0, None)
-                };
+                    };
 
                 if let Some(bytes) = bytes_opt {
                     if bytes.len() >= g_len + u_len + d_len {
@@ -1910,21 +2124,40 @@ impl DeepSeekModel {
                         let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
 
                         if format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3 {
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d_padded, &h_rot, &mut gate);
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d_padded, &h_rot, &mut up);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                                g_bytes, n_ff, d_padded, &h_rot, &mut gate,
+                            );
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                                u_bytes, n_ff, d_padded, &h_rot, &mut up,
+                            );
                             for i in 0..n_ff {
                                 act[i] = silu(gate[i]) * up[i];
                             }
                             let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, ff_padded, &act_rot, &mut local_out);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                                d_bytes,
+                                d,
+                                ff_padded,
+                                &act_rot,
+                                &mut local_out,
+                            );
                         } else {
-                            versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, h_sums, &mut gate);
+                            versorc_core::gguf::matvec_asym64(
+                                g_bytes, n_ff, d, h, h_sums, &mut gate,
+                            );
                             versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, h_sums, &mut up);
                             for i in 0..n_ff {
                                 act[i] = silu(gate[i]) * up[i];
                             }
                             let act_sums = versorc_core::gguf::block_sums(&act);
-                            versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut local_out);
+                            versorc_core::gguf::matvec_asym64(
+                                d_bytes,
+                                d,
+                                n_ff,
+                                &act,
+                                &act_sums,
+                                &mut local_out,
+                            );
                         }
                         for val in local_out.iter_mut() {
                             *val *= w;
@@ -1952,6 +2185,7 @@ impl DeepSeekModel {
         dram_accum
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_vram_experts(
         l: usize,
         h: &[f32],
@@ -1973,18 +2207,30 @@ impl DeepSeekModel {
             let mut d_len = 0u64;
 
             for &(expert, w) in vram_selected {
-                let id = versorc_tiering::BlockId::new(l as u16, expert as u16, versorc_tiering::BlockKind::RoutedExpert);
+                let id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    expert as u16,
+                    versorc_tiering::BlockKind::RoutedExpert,
+                );
                 if let Some((_vram_buf, vram_offset, _vram_len)) = store.get_vram_slot_info(&id) {
                     if g_len == 0 {
                         let (gl, ul, dl) = if let Some(ref vrc) = vrc_autonomous {
                             if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                                (entry.gate_bytes as u64, entry.up_bytes as u64, entry.down_bytes as u64)
+                                (
+                                    entry.gate_bytes as u64,
+                                    entry.up_bytes as u64,
+                                    entry.down_bytes as u64,
+                                )
                             } else {
                                 (0, 0, 0)
                             }
                         } else if let Some(ref vrc) = vrc_model {
                             if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                                (entry.gate_bytes as u64, entry.up_bytes as u64, entry.down_bytes as u64)
+                                (
+                                    entry.gate_bytes as u64,
+                                    entry.up_bytes as u64,
+                                    entry.down_bytes as u64,
+                                )
                             } else {
                                 (0, 0, 0)
                             }
@@ -2001,7 +2247,16 @@ impl DeepSeekModel {
 
             if !fused_items.is_empty() && g_len > 0 {
                 let t_vram = std::time::Instant::now();
-                match fused_pipe.execute_layer_fused(h, &fused_items, g_len, u_len, d_len, d, n_ff, vram_out) {
+                match fused_pipe.execute_layer_fused(
+                    h,
+                    &fused_items,
+                    g_len,
+                    u_len,
+                    d_len,
+                    d,
+                    n_ff,
+                    vram_out,
+                ) {
                     Ok(()) => {
                         let total_dur = t_vram.elapsed();
                         let per_exp = total_dur / fused_items.len() as u32;
@@ -2019,18 +2274,30 @@ impl DeepSeekModel {
 
         if let (Some(store), Some(gpu_pipe)) = (store_opt, gpu_pipeline) {
             for &(expert, w) in vram_selected {
-                let id = versorc_tiering::BlockId::new(l as u16, expert as u16, versorc_tiering::BlockKind::RoutedExpert);
+                let id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    expert as u16,
+                    versorc_tiering::BlockKind::RoutedExpert,
+                );
                 if let Some((vram_buf, vram_offset, _vram_len)) = store.get_vram_slot_info(&id) {
                     let t_vram = std::time::Instant::now();
                     let (g_len, u_len, d_len) = if let Some(ref vrc) = vrc_autonomous {
                         if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                            (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize)
+                            (
+                                entry.gate_bytes as usize,
+                                entry.up_bytes as usize,
+                                entry.down_bytes as usize,
+                            )
                         } else {
                             (0, 0, 0)
                         }
                     } else if let Some(ref vrc) = vrc_model {
                         if let Some(entry) = vrc.moe_expert_entry(l, expert) {
-                            (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize)
+                            (
+                                entry.gate_bytes as usize,
+                                entry.up_bytes as usize,
+                                entry.down_bytes as usize,
+                            )
                         } else {
                             (0, 0, 0)
                         }
@@ -2111,20 +2378,23 @@ impl DeepSeekModel {
 
         if self.vrc_autonomous.is_some() || self.vrc_model.is_some() {
             // Partition routed experts into VRAM and DRAM sets
-            let (vram_selected, dram_selected): (Vec<(usize, f32)>, Vec<(usize, f32)>) = if self.gpu_pipeline.is_some() && store_opt.is_some() {
-                let s = store_opt.as_ref().unwrap();
-                selected.iter().cloned().partition(|&(expert, _)| {
-                    let id = versorc_tiering::BlockId::new(l as u16, expert as u16, versorc_tiering::BlockKind::RoutedExpert);
-                    s.get_tier(&id) == Some(versorc_tiering::MemoryTier::VramHot)
-                })
-            } else {
-                (Vec::new(), selected.to_vec())
-            };
+            let (vram_selected, dram_selected) =
+                if let (Some(_), Some(s)) = (&self.gpu_pipeline, &store_opt) {
+                    selected.iter().cloned().partition(|&(expert, _)| {
+                        let id = versorc_tiering::BlockId::new(
+                            l as u16,
+                            expert as u16,
+                            versorc_tiering::BlockKind::RoutedExpert,
+                        );
+                        s.get_tier(&id) == Some(versorc_tiering::MemoryTier::VramHot)
+                    })
+                } else {
+                    (Vec::new(), selected.to_vec())
+                };
 
             let mut vram_out = vec![0.0f32; d];
-            let dram_out: Vec<f32>;
 
-            if !vram_selected.is_empty() && !dram_selected.is_empty() {
+            let dram_out: Vec<f32> = if !vram_selected.is_empty() && !dram_selected.is_empty() {
                 // Colibri Concurrency: Overlap GPU VRAM dispatches and CPU DRAM parallel kernels
                 let ((), res_dram) = rayon::join(
                     || {
@@ -2159,7 +2429,7 @@ impl DeepSeekModel {
                         )
                     },
                 );
-                dram_out = res_dram;
+                res_dram
             } else if !vram_selected.is_empty() {
                 Self::eval_vram_experts(
                     l,
@@ -2174,9 +2444,9 @@ impl DeepSeekModel {
                     d,
                     &mut vram_out,
                 );
-                dram_out = vec![0.0f32; d];
+                vec![0.0f32; d]
             } else {
-                dram_out = Self::eval_dram_experts_parallel(
+                Self::eval_dram_experts_parallel(
                     l,
                     h,
                     &h_sums,
@@ -2189,8 +2459,8 @@ impl DeepSeekModel {
                     self.versor_seed,
                     self.versor_d.as_ref(),
                     self.versor_ff_exp.as_ref(),
-                );
-            }
+                )
+            };
 
             for i in 0..d {
                 out[i] = vram_out[i] + dram_out[i];
@@ -2201,9 +2471,11 @@ impl DeepSeekModel {
         // Pure GGUF Fallback (for non-VRC legacy models)
         let mut exp_out = vec![0.0f32; d];
         for &(expert, w) in selected {
-            let (g_info, _) = self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
+            let (g_info, _) =
+                self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
             let (u_info, _) = self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
-            let (d_info, _) = self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
+            let (d_info, _) =
+                self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
 
             let is_vrc = g_info.tensor_type == versorc_core::vrc::VRC_EXPERT_FORMAT_ASYM64;
 
@@ -2215,7 +2487,11 @@ impl DeepSeekModel {
             let mut up = vec![0.0f32; n_ff];
 
             if let Some(ref store) = store_opt {
-                let id = versorc_tiering::BlockId::new(l as u16, expert as u16, versorc_tiering::BlockKind::RoutedExpert);
+                let id = versorc_tiering::BlockId::new(
+                    l as u16,
+                    expert as u16,
+                    versorc_tiering::BlockKind::RoutedExpert,
+                );
                 let _ = store.read_expert(id, &mut self.expert_scratch)?;
 
                 let g_bytes = &self.expert_scratch[0..g_len];
@@ -2230,7 +2506,14 @@ impl DeepSeekModel {
                         act[i] = silu(gate[i]) * up[i];
                     }
                     let act_sums = versorc_core::gguf::block_sums(&act);
-                    versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut exp_out);
+                    versorc_core::gguf::matvec_asym64(
+                        d_bytes,
+                        d,
+                        n_ff,
+                        &act,
+                        &act_sums,
+                        &mut exp_out,
+                    );
                 } else {
                     gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
                     gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
@@ -2242,9 +2525,12 @@ impl DeepSeekModel {
                     gguf_matvec_in_place(&d_info, d_bytes, &act, &mut exp_out, None)?;
                 }
             } else {
-                let (_, g_bytes) = self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
-                let (_, u_bytes) = self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
-                let (_, d_bytes) = self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
+                let (_, g_bytes) =
+                    self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
+                let (_, u_bytes) =
+                    self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
+                let (_, d_bytes) =
+                    self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
 
                 if is_vrc {
                     versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
@@ -2254,7 +2540,14 @@ impl DeepSeekModel {
                         act[i] = silu(gate[i]) * up[i];
                     }
                     let act_sums = versorc_core::gguf::block_sums(&act);
-                    versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut exp_out);
+                    versorc_core::gguf::matvec_asym64(
+                        d_bytes,
+                        d,
+                        n_ff,
+                        &act,
+                        &act_sums,
+                        &mut exp_out,
+                    );
                 } else {
                     gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
                     gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
@@ -2407,7 +2700,9 @@ impl DeepSeekModel {
         for l in 0..n_layers {
             // ---- attention
             if let Some(ref vrc) = self.vrc_autonomous {
-                let an_w = vrc.layer_attn_norm(l).ok_or("Missing layer attn_norm in vrc")?;
+                let an_w = vrc
+                    .layer_attn_norm(l)
+                    .ok_or("Missing layer attn_norm in vrc")?;
                 rms_norm(&x, an_w, self.cfg.eps, &mut normed);
 
                 let q_bytes = vrc.layer_attn_q(l).ok_or("Missing layer attn_q in vrc")?;
@@ -2415,18 +2710,60 @@ impl DeepSeekModel {
                 let v_bytes = vrc.layer_attn_v(l).ok_or("Missing layer attn_v in vrc")?;
 
                 let is_attn_clifford3 = self.is_clifford3
-                    || vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                    || vrc.layer_descriptor(l).is_some_and(|desc| {
+                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
+                    });
                 if is_attn_clifford3 {
-                    let normed_rot = clifford3_rotate_input(&normed, self.versor_d.as_ref(), self.versor_seed);
+                    let normed_rot =
+                        clifford3_rotate_input(&normed, self.versor_d.as_ref(), self.versor_seed);
                     let d_padded = d.div_ceil(128) * 128;
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(q_bytes, nh * hd, d_padded, &normed_rot, &mut q);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(k_bytes, nkv * hd, d_padded, &normed_rot, &mut k);
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(v_bytes, nkv * hd, d_padded, &normed_rot, &mut v);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                        q_bytes,
+                        nh * hd,
+                        d_padded,
+                        &normed_rot,
+                        &mut q,
+                    );
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                        k_bytes,
+                        nkv * hd,
+                        d_padded,
+                        &normed_rot,
+                        &mut k,
+                    );
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                        v_bytes,
+                        nkv * hd,
+                        d_padded,
+                        &normed_rot,
+                        &mut v,
+                    );
                 } else {
                     let normed_sums = versorc_core::gguf::block_sums(&normed);
-                    versorc_core::gguf::matvec_asym64(q_bytes, nh * hd, d, &normed, &normed_sums, &mut q);
-                    versorc_core::gguf::matvec_asym64(k_bytes, nkv * hd, d, &normed, &normed_sums, &mut k);
-                    versorc_core::gguf::matvec_asym64(v_bytes, nkv * hd, d, &normed, &normed_sums, &mut v);
+                    versorc_core::gguf::matvec_asym64(
+                        q_bytes,
+                        nh * hd,
+                        d,
+                        &normed,
+                        &normed_sums,
+                        &mut q,
+                    );
+                    versorc_core::gguf::matvec_asym64(
+                        k_bytes,
+                        nkv * hd,
+                        d,
+                        &normed,
+                        &normed_sums,
+                        &mut k,
+                    );
+                    versorc_core::gguf::matvec_asym64(
+                        v_bytes,
+                        nkv * hd,
+                        d,
+                        &normed,
+                        &normed_sums,
+                        &mut v,
+                    );
                 }
             } else {
                 let (_, an) = self.tensor(&format!("blk.{}.attn_norm.weight", l))?;
@@ -2468,13 +2805,21 @@ impl DeepSeekModel {
             vc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
 
             ctx.fill(0.0);
-            let scale = self.cfg.attention_scale.unwrap_or_else(|| 1.0 / (hd as f32).sqrt());
-            let attend_to = if std::env::var("VERSORC_DS_NOKV").is_ok() { pos } else { 0 };
+            let scale = self
+                .cfg
+                .attention_scale
+                .unwrap_or_else(|| 1.0 / (hd as f32).sqrt());
+            let attend_to = if std::env::var("VERSORC_DS_NOKV").is_ok() {
+                pos
+            } else {
+                0
+            };
             let gqa_ratio = (nh / nkv).max(1);
             for h in 0..nh {
                 let kvh = h / gqa_ratio;
                 let qb = h * hd;
-                for t in attend_to..=pos {
+                for (rel_t, score_slot) in scores[attend_to..=pos].iter_mut().enumerate() {
+                    let t = attend_to + rel_t;
                     let kb = t * kv_dim + kvh * hd;
                     #[cfg(target_arch = "x86_64")]
                     let s = if has_avx2_fma && hd == 128 {
@@ -2496,9 +2841,11 @@ impl DeepSeekModel {
                         }
                         sum
                     };
-                    scores[t] = s * scale;
+                    *score_slot = s * scale;
                 }
-                for s in scores.iter_mut().take(attend_to) { *s = f32::NEG_INFINITY; }
+                for s in scores.iter_mut().take(attend_to) {
+                    *s = f32::NEG_INFINITY;
+                }
                 let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0f32;
                 for s in scores.iter_mut() {
@@ -2506,14 +2853,19 @@ impl DeepSeekModel {
                     sum += *s;
                 }
                 let inv = 1.0 / sum;
-                for t in attend_to..=pos {
-                    let p = scores[t] * inv;
+                for (rel_t, &score) in scores[attend_to..=pos].iter().enumerate() {
+                    let t = attend_to + rel_t;
+                    let p = score * inv;
                     let vb = t * kv_dim + kvh * hd;
                     #[cfg(target_arch = "x86_64")]
                     if has_avx2_fma && hd == 128 {
-                        unsafe { saxpy_f32_128_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p) };
+                        unsafe {
+                            saxpy_f32_128_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p)
+                        };
                     } else if has_avx2_fma && hd == 64 {
-                        unsafe { saxpy_f32_64_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p) };
+                        unsafe {
+                            saxpy_f32_64_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p)
+                        };
                     } else {
                         for i in 0..hd {
                             ctx[qb + i] += p * vc[vb + i];
@@ -2527,16 +2879,33 @@ impl DeepSeekModel {
             }
 
             if let Some(ref vrc) = self.vrc_autonomous {
-                let out_bytes = vrc.layer_attn_out(l).ok_or("Missing layer attn_out in vrc")?;
+                let out_bytes = vrc
+                    .layer_attn_out(l)
+                    .ok_or("Missing layer attn_out in vrc")?;
                 let is_out_clifford3 = self.is_clifford3
-                    || vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                    || vrc.layer_descriptor(l).is_some_and(|desc| {
+                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
+                    });
                 if is_out_clifford3 {
-                    let ctx_rot = clifford3_rotate_input(&ctx, self.versor_attn_ctx.as_ref(), self.versor_seed);
+                    let ctx_rot = clifford3_rotate_input(
+                        &ctx,
+                        self.versor_attn_ctx.as_ref(),
+                        self.versor_seed,
+                    );
                     let ctx_padded = (nh * hd).div_ceil(128) * 128;
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(out_bytes, d, ctx_padded, &ctx_rot, &mut proj);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                        out_bytes, d, ctx_padded, &ctx_rot, &mut proj,
+                    );
                 } else {
                     let ctx_sums = versorc_core::gguf::block_sums(&ctx);
-                    versorc_core::gguf::matvec_asym64(out_bytes, d, nh * hd, &ctx, &ctx_sums, &mut proj);
+                    versorc_core::gguf::matvec_asym64(
+                        out_bytes,
+                        d,
+                        nh * hd,
+                        &ctx,
+                        &ctx_sums,
+                        &mut proj,
+                    );
                 }
             } else {
                 self.matvec(&format!("blk.{}.attn_output.weight", l), &ctx, &mut proj)?;
@@ -2547,7 +2916,9 @@ impl DeepSeekModel {
 
             // ---- FFN
             if let Some(ref vrc) = self.vrc_autonomous {
-                let fn_w = vrc.layer_ffn_norm(l).ok_or("Missing layer ffn_norm in vrc")?;
+                let fn_w = vrc
+                    .layer_ffn_norm(l)
+                    .ok_or("Missing layer ffn_norm in vrc")?;
                 rms_norm(&x, fn_w, self.cfg.eps, &mut normed);
             } else {
                 let (_, fnw) = self.tensor(&format!("blk.{}.ffn_norm.weight", l))?;
@@ -2577,12 +2948,21 @@ impl DeepSeekModel {
                     Err(_) => None,
                 };
                 if let Some(state) = draft_state {
-                    if let Ok((r_info, r_raw)) = self.tensor(&format!("blk.{}.ffn_gate_inp.weight", next)) {
+                    if let Ok((r_info, r_raw)) =
+                        self.tensor(&format!("blk.{}.ffn_gate_inp.weight", next))
+                    {
                         let rows_n = r_info.dims[1] as usize;
                         let router: &[f32] = unsafe {
                             std::slice::from_raw_parts(r_raw.as_ptr() as *const f32, rows_n * d)
                         };
-                        if let Ok(draft) = route_topk_with_norm(router, rows_n, d, &state, self.cfg.top_k, self.cfg.norm_topk_prob) {
+                        if let Ok(draft) = route_topk_with_norm(
+                            router,
+                            rows_n,
+                            d,
+                            &state,
+                            self.cfg.top_k,
+                            self.cfg.norm_topk_prob,
+                        ) {
                             let ids: Vec<usize> = draft.iter().map(|(e, _)| *e).collect();
                             self.prefetch_experts(next, &ids);
                             self.draft_pred[next] = ids;
@@ -2604,27 +2984,53 @@ impl DeepSeekModel {
 
                 let router_name = format!("blk.{}.ffn_gate_inp.weight", l);
                 let selected = if let Some(ref vrc) = self.vrc_autonomous {
-                    let r_bytes = vrc.moe_router_bytes(l).ok_or("Missing router in autonomous vrc")?;
+                    let r_bytes = vrc
+                        .moe_router_bytes(l)
+                        .ok_or("Missing router in autonomous vrc")?;
                     let rows_n = self.cfg.n_experts;
                     let router: &[f32] = unsafe {
                         std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, rows_n * d)
                     };
-                    route_topk_with_norm(router, rows_n, d, &normed, self.cfg.top_k, self.cfg.norm_topk_prob)?
+                    route_topk_with_norm(
+                        router,
+                        rows_n,
+                        d,
+                        &normed,
+                        self.cfg.top_k,
+                        self.cfg.norm_topk_prob,
+                    )?
                 } else if let Some(ref vrc) = self.vrc_model {
                     if let Some(r_bytes) = vrc.moe_router_bytes(l) {
                         if !r_bytes.is_empty() {
                             let rows_n = self.cfg.n_experts;
                             let router: &[f32] = unsafe {
-                                std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, rows_n * d)
+                                std::slice::from_raw_parts(
+                                    r_bytes.as_ptr() as *const f32,
+                                    rows_n * d,
+                                )
                             };
-                            route_topk_with_norm(router, rows_n, d, &normed, self.cfg.top_k, self.cfg.norm_topk_prob)?
+                            route_topk_with_norm(
+                                router,
+                                rows_n,
+                                d,
+                                &normed,
+                                self.cfg.top_k,
+                                self.cfg.norm_topk_prob,
+                            )?
                         } else {
                             let (r_info, r_raw) = self.tensor(&router_name)?;
                             let rows_n = r_info.dims[1] as usize;
                             let router: &[f32] = unsafe {
                                 std::slice::from_raw_parts(r_raw.as_ptr() as *const f32, rows_n * d)
                             };
-                            route_topk_with_norm(router, rows_n, d, &normed, self.cfg.top_k, self.cfg.norm_topk_prob)?
+                            route_topk_with_norm(
+                                router,
+                                rows_n,
+                                d,
+                                &normed,
+                                self.cfg.top_k,
+                                self.cfg.norm_topk_prob,
+                            )?
                         }
                     } else {
                         let (r_info, r_raw) = self.tensor(&router_name)?;
@@ -2632,7 +3038,14 @@ impl DeepSeekModel {
                         let router: &[f32] = unsafe {
                             std::slice::from_raw_parts(r_raw.as_ptr() as *const f32, rows_n * d)
                         };
-                        route_topk_with_norm(router, rows_n, d, &normed, self.cfg.top_k, self.cfg.norm_topk_prob)?
+                        route_topk_with_norm(
+                            router,
+                            rows_n,
+                            d,
+                            &normed,
+                            self.cfg.top_k,
+                            self.cfg.norm_topk_prob,
+                        )?
                     }
                 } else {
                     let (r_info, r_raw) = self.tensor(&router_name)?;
@@ -2640,14 +3053,24 @@ impl DeepSeekModel {
                     let router: &[f32] = unsafe {
                         std::slice::from_raw_parts(r_raw.as_ptr() as *const f32, rows_n * d)
                     };
-                    route_topk_with_norm(router, rows_n, d, &normed, self.cfg.top_k, self.cfg.norm_topk_prob)?
+                    route_topk_with_norm(
+                        router,
+                        rows_n,
+                        d,
+                        &normed,
+                        self.cfg.top_k,
+                        self.cfg.norm_topk_prob,
+                    )?
                 };
 
                 let ids: Vec<usize> = selected.iter().map(|(e, _)| *e).collect();
                 self.prev_routing[l] = ids.clone();
                 // Recall@k of the early draft against the exact selection.
                 if self.draft_pred[l].len() == ids.len() {
-                    let hits = self.draft_pred[l].iter().filter(|d| ids.contains(d)).count() as u64;
+                    let hits = self.draft_pred[l]
+                        .iter()
+                        .filter(|d| ids.contains(d))
+                        .count() as u64;
                     self.recall_hits[l] += hits;
                     self.recall_total[l] += ids.len() as u64;
                 }
@@ -2673,7 +3096,13 @@ impl DeepSeekModel {
                 if let Some(ref mut gov) = self.tier_governor {
                     let block_ids: Vec<versorc_tiering::BlockId> = ids
                         .iter()
-                        .map(|&e| versorc_tiering::BlockId::new(l as u16, e as u16, versorc_tiering::BlockKind::RoutedExpert))
+                        .map(|&e| {
+                            versorc_tiering::BlockId::new(
+                                l as u16,
+                                e as u16,
+                                versorc_tiering::BlockKind::RoutedExpert,
+                            )
+                        })
                         .collect();
                     let transitions = gov.advance_tick(&block_ids);
                     self.tier_transitions += transitions.len() as u64;
@@ -2719,12 +3148,21 @@ impl DeepSeekModel {
                     let disp_opt = self.dispatcher.take();
                     let (local_res, (remote_res, disp_restored)) = rayon::join(
                         || {
-                            self.routed_experts(l, normed_ref, &local_selected[..n_local], &mut y_moe)
+                            self.routed_experts(
+                                l,
+                                normed_ref,
+                                &local_selected[..n_local],
+                                &mut y_moe,
+                            )
                         },
                         move || {
                             let mut disp = disp_opt;
                             let res = if let Some(ref mut d_engine) = disp {
-                                d_engine.dispatch_remote(l, normed_ref, &remote_selected[..n_remote])
+                                d_engine.dispatch_remote(
+                                    l,
+                                    normed_ref,
+                                    &remote_selected[..n_remote],
+                                )
                             } else {
                                 Ok(0.0)
                             };
@@ -2736,7 +3174,11 @@ impl DeepSeekModel {
                     let failed_remote_w = remote_res?;
 
                     if let Some(ref disp) = self.dispatcher {
-                        versorc_libdis::saxpy_accumulate_dispatched(1.0, &disp.remote_lane[..d], &mut y_moe);
+                        versorc_libdis::saxpy_accumulate_dispatched(
+                            1.0,
+                            &disp.remote_lane[..d],
+                            &mut y_moe,
+                        );
                     }
 
                     if failed_remote_w > 0.0 && failed_remote_w < 1.0 {
@@ -2748,7 +3190,8 @@ impl DeepSeekModel {
                 }
 
                 for i in 0..d {
-                    x[i] += (y_shared[i] + self.cfg.routed_scale * y_moe[i]) * self.cfg.residual_scale;
+                    x[i] +=
+                        (y_shared[i] + self.cfg.routed_scale * y_moe[i]) * self.cfg.residual_scale;
                 }
 
                 self.expert_trace
@@ -2773,12 +3216,25 @@ impl DeepSeekModel {
             let embd_format = vrc.global_tensors.output_format;
             if embd_format == versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64 {
                 let normed_sums = versorc_core::gguf::block_sums(&normed);
-                versorc_core::gguf::matvec_asym64(out_bytes, n_vocab, d, &normed, &normed_sums, &mut self.logits);
+                versorc_core::gguf::matvec_asym64(
+                    out_bytes,
+                    n_vocab,
+                    d,
+                    &normed,
+                    &normed_sums,
+                    &mut self.logits,
+                );
             } else if embd_format == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16 {
                 let u16_slice = unsafe {
                     std::slice::from_raw_parts(out_bytes.as_ptr() as *const u16, n_vocab * d)
                 };
-                versorc_core::gguf::matvec_f16_f32_parallel(u16_slice, &normed, &mut self.logits, n_vocab, d);
+                versorc_core::gguf::matvec_f16_f32_parallel(
+                    u16_slice,
+                    &normed,
+                    &mut self.logits,
+                    n_vocab,
+                    d,
+                );
             } else {
                 return Err("Unsupported output.weight format in autonomous vrc".into());
             }
@@ -2935,14 +3391,11 @@ impl DeepSeekModel {
 
         // 1. Calculate common prefix with current KV-cache
         let max_common = target_prefill_len.min(self.kv_tokens.len());
-        let mut common_prefix = 0usize;
-        for i in 0..max_common {
-            if self.kv_tokens[i] == tokens[i] {
-                common_prefix += 1;
-            } else {
-                break;
-            }
-        }
+        let common_prefix = self.kv_tokens[..max_common]
+            .iter()
+            .zip(&tokens[..max_common])
+            .take_while(|(a, b)| a == b)
+            .count();
 
         // 2. Truncate kv_tokens to the common prefix
         self.kv_tokens.truncate(common_prefix);
@@ -2950,7 +3403,8 @@ impl DeepSeekModel {
         // 3. Populate recent_tokens with the most recent context up to common_prefix
         self.recent_tokens.clear();
         let history_start = common_prefix.saturating_sub(256);
-        self.recent_tokens.extend_from_slice(&tokens[history_start..common_prefix]);
+        self.recent_tokens
+            .extend_from_slice(&tokens[history_start..common_prefix]);
 
         // 4. Prefill only newly appended tokens
         let mut pos = common_prefix;
@@ -3017,7 +3471,10 @@ impl DeepSeekModel {
         constraint: Option<&mut crate::grammar::GrammarConstraint>,
     ) -> Result<(u32, bool), String> {
         if pos >= self.max_ctx {
-            return Err(format!("Position {} exceeds max context {}", pos, self.max_ctx));
+            return Err(format!(
+                "Position {} exceeds max context {}",
+                pos, self.max_ctx
+            ));
         }
         self.recent_tokens.push(token);
         if self.recent_tokens.len() > 256 {
@@ -3044,7 +3501,8 @@ impl DeepSeekModel {
         params: &crate::sampler::SamplingParams,
         rng_unit: f32,
     ) -> Result<u32, String> {
-        self.step_generate_constrained(token, pos, params, rng_unit, None).map(|(t, _)| t)
+        self.step_generate_constrained(token, pos, params, rng_unit, None)
+            .map(|(t, _)| t)
     }
 }
 
@@ -3057,17 +3515,12 @@ mod tests {
         let n_experts = 8;
         let d_model = 4;
         let router_rows = vec![
-            1.0, 0.0, 0.0, 0.0,
-            0.5, 0.5, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            -1.0, 0.0, 0.0, 0.0,
-            0.2, 0.2, 0.2, 0.2,
-            0.8, -0.2, 0.0, 0.0,
-            0.1, 0.0, 0.9, 0.0,
-            -0.5, -0.5, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.2,
+            0.2, 0.2, 0.2, 0.8, -0.2, 0.0, 0.0, 0.1, 0.0, 0.9, 0.0, -0.5, -0.5, 0.0, 0.0,
         ];
         let x = vec![1.0, 0.5, 0.0, 0.0];
-        let top2_raw = route_topk_with_norm(&router_rows, n_experts, d_model, &x, 2, false).unwrap();
+        let top2_raw =
+            route_topk_with_norm(&router_rows, n_experts, d_model, &x, 2, false).unwrap();
         assert_eq!(top2_raw.len(), 2);
         // Raw probabilities must sum to less than 1.0 (since 6 experts were excluded)
         let sum_raw: f32 = top2_raw.iter().map(|(_, p)| *p).sum();
@@ -3080,17 +3533,12 @@ mod tests {
         let n_experts = 8;
         let d_model = 4;
         let router_rows = vec![
-            1.0, 0.0, 0.0, 0.0,
-            0.5, 0.5, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            -1.0, 0.0, 0.0, 0.0,
-            0.2, 0.2, 0.2, 0.2,
-            0.8, -0.2, 0.0, 0.0,
-            0.1, 0.0, 0.9, 0.0,
-            -0.5, -0.5, 0.0, 0.0,
+            1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.2,
+            0.2, 0.2, 0.2, 0.8, -0.2, 0.0, 0.0, 0.1, 0.0, 0.9, 0.0, -0.5, -0.5, 0.0, 0.0,
         ];
         let x = vec![1.0, 0.5, 0.0, 0.0];
-        let top2_norm = route_topk_with_norm(&router_rows, n_experts, d_model, &x, 2, true).unwrap();
+        let top2_norm =
+            route_topk_with_norm(&router_rows, n_experts, d_model, &x, 2, true).unwrap();
         assert_eq!(top2_norm.len(), 2);
         // Renormalized probabilities must sum to 1.0
         let sum_norm: f32 = top2_norm.iter().map(|(_, p)| *p).sum();

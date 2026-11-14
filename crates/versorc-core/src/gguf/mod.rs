@@ -4,8 +4,8 @@
 // ============================================================================
 
 pub mod dequant;
-pub mod reader;
 pub mod matvec;
+pub mod reader;
 pub mod vrc_asym64;
 
 #[allow(non_camel_case_types)]
@@ -55,12 +55,14 @@ impl From<u32> for GgmlType {
 
 pub use dequant::{
     dequantize_block_q4_0, dequantize_block_q5_0, dequantize_block_q8_0,
-    dequantize_tensor_chunk_into, fp16_to_fp32, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ6K,
-    BlockQ8_0, BlockQ3K,
+    dequantize_tensor_chunk_into, fp16_to_fp32, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ5_0, BlockQ6K,
+    BlockQ8_0,
 };
-pub use matvec::{dot_row_q4_0, dot_row_q5_0, dot_row_q8_0, gguf_matvec_in_place, matvec_f16_f32_parallel};
 #[cfg(target_arch = "x86_64")]
 pub use matvec::dot_product_f16_f32_avx2;
+pub use matvec::{
+    dot_row_q4_0, dot_row_q5_0, dot_row_q8_0, gguf_matvec_in_place, matvec_f16_f32_parallel,
+};
 pub use reader::{GgufMetadataValue, GgufMmapTensorReader, GgufTensorInfo, GGUF_MAGIC};
 pub use vrc_asym64::{
     asym64_size, block_sums, dequantize_asym64, dot_row_asym64, f16_bits_to_f32, f32_to_f16_bits,

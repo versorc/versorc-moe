@@ -33,31 +33,35 @@ fn cpu_hot_stratum(block: &[u8], d: usize, n_hot: usize, x: &[f32]) -> Vec<f32> 
     };
     let nibble = |byte_base: usize, row: usize, c: usize| -> f32 {
         let b = block[byte_base + row * d_pairs + c / 2];
-        let v = if c % 2 == 0 { b & 0x0F } else { b >> 4 };
+        let v = if c.is_multiple_of(2) {
+            b & 0x0F
+        } else {
+            b >> 4
+        };
         let signed = if v >= 8 { v as i32 - 16 } else { v as i32 };
         signed as f32
     };
 
     let mut h = vec![0.0f32; n_hot];
-    for n in 0..n_hot {
+    for (n, h_slot) in h.iter_mut().enumerate() {
         let mut g = 0.0f32;
         let mut u = 0.0f32;
-        for c in 0..d {
-            g += nibble(gate_base, n, c) * x[c];
-            u += nibble(up_base, n, c) * x[c];
+        for (c, &xc) in x.iter().enumerate().take(d) {
+            g += nibble(gate_base, n, c) * xc;
+            u += nibble(up_base, n, c) * xc;
         }
         g *= scale(0, n);
         u *= scale(1, n);
-        h[n] = (g / (1.0 + (-g).exp())) * u;
+        *h_slot = (g / (1.0 + (-g).exp())) * u;
     }
 
     let mut y = vec![0.0f32; d];
-    for j in 0..d {
+    for (j, y_slot) in y.iter_mut().enumerate() {
         let mut acc = 0.0f32;
-        for i in 0..n_hot {
-            acc += h[i] * nibble(down_base, i, j) * scale(2, i);
+        for (i, &hi) in h.iter().enumerate().take(n_hot) {
+            acc += hi * nibble(down_base, i, j) * scale(2, i);
         }
-        y[j] = acc;
+        *y_slot = acc;
     }
     y
 }
@@ -94,7 +98,11 @@ fn int4_compute_shader_dispatches_on_gpu_and_matches_cpu() {
     let block = model.hot_block_bytes(0).expect("layer 0 hot block");
 
     let layout = u32::from_le_bytes(block[12..16].try_into().unwrap());
-    assert_eq!(layout, 2, "this test targets HOT_LAYOUT_INT4 (2), got {}", layout);
+    assert_eq!(
+        layout, 2,
+        "this test targets HOT_LAYOUT_INT4 (2), got {}",
+        layout
+    );
     let n_hot = u32::from_le_bytes(block[4..8].try_into().unwrap()) as usize;
     assert!(n_hot > 0, "container has no hot neurons");
 
@@ -163,7 +171,11 @@ fn fp16_pipeline_sanity_on_this_host() {
     };
     let nib = |byte_base: usize, row: usize, c: usize| -> f32 {
         let b = block[byte_base + row * d_pairs + c / 2];
-        let v = if c % 2 == 0 { b & 0x0F } else { b >> 4 };
+        let v = if c.is_multiple_of(2) {
+            b & 0x0F
+        } else {
+            b >> 4
+        };
         (if v >= 8 { v as i32 - 16 } else { v as i32 }) as f32
     };
 
@@ -199,7 +211,10 @@ fn fp16_pipeline_sanity_on_this_host() {
         Ok(()) => println!("[FP16] dispatch ok, y[0]={:.6}", y[0]),
         Err(e) => {
             eprintln!("FP16_DISPATCH_FAILED: {}", e);
-            panic!("the pre-existing FP16 pipeline cannot dispatch on this host: {}", e);
+            panic!(
+                "the pre-existing FP16 pipeline cannot dispatch on this host: {}",
+                e
+            );
         }
     }
 }
@@ -259,8 +274,7 @@ fn test_int4_all_layers_dispatch_and_repeat() {
 
     // Verify all layers and test repeatability across 3 iterations
     for iter in 0..3 {
-        for l in 0..total_layers {
-            let (blk, n_hot) = layer_blocks[l];
+        for (l, &(blk, n_hot)) in layer_blocks.iter().enumerate().take(total_layers) {
             let mut y_gpu = vec![0.0f32; d];
             exec.execute_layer(l, &x, &mut y_gpu)
                 .unwrap_or_else(|e| panic!("Iter {} Layer {} failed: {}", iter, l, e));

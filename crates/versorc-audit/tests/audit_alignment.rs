@@ -6,16 +6,17 @@ const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc";
 
 #[test]
 fn hot_block_payload_starts_on_a_cache_line() {
-    assert_eq!(HOT_HEADER_BYTES, 64, "header must occupy one full cache line");
+    assert_eq!(
+        HOT_HEADER_BYTES, 64,
+        "header must occupy one full cache line"
+    );
 
     if !std::path::Path::new(VRC).exists() {
         eprintln!("SKIP: {} missing", VRC);
         return;
     }
     let engine = VrcRuntimeEngine::open(VRC).expect("open v4 container");
-    let raw = engine
-        .hot_block(0)
-        .expect("layer 0 hot block present");
+    let raw = engine.hot_block(0).expect("layer 0 hot block present");
     assert_eq!(
         u32::from_le_bytes(raw[0..4].try_into().unwrap()),
         HOT_BLOCK_MAGIC
@@ -54,8 +55,8 @@ fn straddling_base_costs_measurable_bandwidth() {
         for r in 0..rows {
             let off = base + r * row_bytes;
             let row = &buf[off..off + row_bytes];
-            for chunk in row.chunks_exact(8) {
-                acc = acc.wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
+            for chunk in row.as_chunks::<8>().0 {
+                acc = acc.wrapping_add(u64::from_le_bytes(*chunk));
             }
         }
         acc

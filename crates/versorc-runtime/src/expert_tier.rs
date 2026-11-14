@@ -176,7 +176,10 @@ pub fn route_topk(
         ));
     }
     if k == 0 || k > n_experts {
-        return Err(format!("top-k {} out of range for {} experts", k, n_experts));
+        return Err(format!(
+            "top-k {} out of range for {} experts",
+            k, n_experts
+        ));
     }
 
     let mut logits: Vec<(usize, f32)> = (0..n_experts)
@@ -196,10 +199,13 @@ pub fn route_topk(
 
     // Softmax over ALL experts (qwen3moe / qwen3next semantics), then top-k, then
     // renormalise the selected weights to sum to 1.0.
-    let max = logits.iter().map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max);
+    let max = logits
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<(usize, f32)> = logits.iter().map(|(e, v)| (*e, (v - max).exp())).collect();
     let total: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if !(total > 0.0) || !total.is_finite() {
+    if !total.is_finite() || total <= 0.0 {
         return Err("router softmax is degenerate".to_string());
     }
     for p in probs.iter_mut() {
@@ -212,7 +218,7 @@ pub fn route_topk(
     });
     probs.truncate(k);
     let kept: f32 = probs.iter().map(|(_, p)| *p).sum();
-    if !(kept > 0.0) || !kept.is_finite() {
+    if !kept.is_finite() || kept <= 0.0 {
         return Err("selected router weights are degenerate".to_string());
     }
     for p in probs.iter_mut() {

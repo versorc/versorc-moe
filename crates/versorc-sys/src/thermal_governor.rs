@@ -89,7 +89,8 @@ type PfnNvmlDeviceGetHandleByIndex = unsafe extern "C" fn(u32, *mut *mut c_void)
 type PfnNvmlDeviceGetTemperature = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> NvmlReturn;
 type PfnNvmlDeviceGetPowerUsage = unsafe extern "C" fn(*mut c_void, *mut u32) -> NvmlReturn;
 type PfnNvmlDeviceGetPerformanceState = unsafe extern "C" fn(*mut c_void, *mut u32) -> NvmlReturn;
-type PfnNvmlDeviceGetUtilizationRates = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> NvmlReturn;
+type PfnNvmlDeviceGetUtilizationRates =
+    unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> NvmlReturn;
 
 struct NvmlDriver {
     _lib: *mut c_void,
@@ -139,6 +140,20 @@ pub struct ThermalHardwareGovernor {
 
     // Anti-dI/dt P-State keep-alive tracker
     last_gpu_pulse: Instant,
+}
+
+type HwmonSensorPaths = (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<PathBuf>,
+);
+
+impl Default for ThermalHardwareGovernor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ThermalHardwareGovernor {
@@ -203,13 +218,7 @@ impl ThermalHardwareGovernor {
     }
 
     /// Discovers sysfs hwmon sensors across Linux drivers
-    fn discover_hwmon_sensors() -> (
-        Option<PathBuf>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-        Option<PathBuf>,
-    ) {
+    fn discover_hwmon_sensors() -> HwmonSensorPaths {
         let mut cpu_temp = None;
         let mut igpu_temp = None;
         let mut igpu_power = None;
@@ -260,12 +269,10 @@ impl ThermalHardwareGovernor {
                             }
                         }
                         // Generic ACPI thermal fallback
-                        "acpitz" => {
-                            if cpu_temp.is_none() {
-                                let t1 = p.join("temp1_input");
-                                if t1.exists() {
-                                    cpu_temp = Some(t1);
-                                }
+                        "acpitz" if cpu_temp.is_none() => {
+                            let t1 = p.join("temp1_input");
+                            if t1.exists() {
+                                cpu_temp = Some(t1);
                             }
                         }
                         _ => {}
@@ -282,38 +289,28 @@ impl ThermalHardwareGovernor {
         #[cfg(target_os = "linux")]
         unsafe {
             // Try libnvidia-ml.so.1 first, then libnvidia-ml.so
-            let mut lib = libc::dlopen(b"libnvidia-ml.so.1\0".as_ptr() as *const _, libc::RTLD_LAZY);
+            let mut lib = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_LAZY);
             if lib.is_null() {
-                lib = libc::dlopen(b"libnvidia-ml.so\0".as_ptr() as *const _, libc::RTLD_LAZY);
+                lib = libc::dlopen(c"libnvidia-ml.so".as_ptr(), libc::RTLD_LAZY);
             }
             if lib.is_null() {
                 return None;
             }
 
             let fn_init: PfnNvmlInit =
-                std::mem::transmute(libc::dlsym(lib, b"nvmlInit_v2\0".as_ptr() as *const _));
-            let fn_get_handle: PfnNvmlDeviceGetHandleByIndex = std::mem::transmute(libc::dlsym(
-                lib,
-                b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr() as *const _,
-            ));
-            let fn_get_temp: PfnNvmlDeviceGetTemperature = std::mem::transmute(libc::dlsym(
-                lib,
-                b"nvmlDeviceGetTemperature\0".as_ptr() as *const _,
-            ));
-            let fn_get_power: PfnNvmlDeviceGetPowerUsage = std::mem::transmute(libc::dlsym(
-                lib,
-                b"nvmlDeviceGetPowerUsage\0".as_ptr() as *const _,
-            ));
-            let fn_get_pstate: PfnNvmlDeviceGetPerformanceState = std::mem::transmute(libc::dlsym(
-                lib,
-                b"nvmlDeviceGetPerformanceState\0".as_ptr() as *const _,
-            ));
-            let fn_get_util: PfnNvmlDeviceGetUtilizationRates = std::mem::transmute(libc::dlsym(
-                lib,
-                b"nvmlDeviceGetUtilizationRates\0".as_ptr() as *const _,
-            ));
+                std::mem::transmute(libc::dlsym(lib, c"nvmlInit_v2".as_ptr()));
+            let fn_get_handle: PfnNvmlDeviceGetHandleByIndex =
+                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetHandleByIndex_v2".as_ptr()));
+            let fn_get_temp: PfnNvmlDeviceGetTemperature =
+                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetTemperature".as_ptr()));
+            let fn_get_power: PfnNvmlDeviceGetPowerUsage =
+                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetPowerUsage".as_ptr()));
+            let fn_get_pstate: PfnNvmlDeviceGetPerformanceState =
+                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetPerformanceState".as_ptr()));
+            let fn_get_util: PfnNvmlDeviceGetUtilizationRates =
+                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetUtilizationRates".as_ptr()));
             let fn_shutdown: PfnNvmlShutdown =
-                std::mem::transmute(libc::dlsym(lib, b"nvmlShutdown\0".as_ptr() as *const _));
+                std::mem::transmute(libc::dlsym(lib, c"nvmlShutdown".as_ptr()));
 
             if fn_init() != NVML_SUCCESS {
                 libc::dlclose(lib);
@@ -503,11 +500,11 @@ impl ThermalHardwareGovernor {
         };
 
         // Enforce dwell time to avoid rapid device toggling
-        if candidate != self.current_target {
-            if now.duration_since(self.target_switch_time) >= self.min_dwell_duration {
-                self.current_target = candidate;
-                self.target_switch_time = now;
-            }
+        if candidate != self.current_target
+            && now.duration_since(self.target_switch_time) >= self.min_dwell_duration
+        {
+            self.current_target = candidate;
+            self.target_switch_time = now;
         }
 
         self.current_target
@@ -520,7 +517,7 @@ impl ThermalHardwareGovernor {
     #[inline(always)]
     pub fn sample_cadenced(&mut self, token_idx: usize, token_stride: usize) -> ThermalTelemetry {
         let stride = token_stride.max(1);
-        if token_idx % stride == 0 {
+        if token_idx.is_multiple_of(stride) {
             self.sample_telemetry()
         } else {
             self.cached_telemetry
@@ -563,11 +560,17 @@ impl ThermalHardwareGovernor {
         let mut out = String::with_capacity(512);
 
         out.push_str("=== VERSORC SILICON THERMAL & TOPOLOGY STATUS ===\n");
-        out.push_str(&format!("  * CPU Package Temp:     {:.1} °C\n", t.cpu_temp_c));
+        out.push_str(&format!(
+            "  * CPU Package Temp:     {:.1} °C\n",
+            t.cpu_temp_c
+        ));
 
         if let Some(igpu_t) = t.igpu_temp_c {
             let igpu_p = t.igpu_power_w.unwrap_or(0.0);
-            out.push_str(&format!("  * AMD Radeon 680M iGPU: {:.1} °C (Power: {:.2} W)\n", igpu_t, igpu_p));
+            out.push_str(&format!(
+                "  * AMD Radeon 680M iGPU: {:.1} °C (Power: {:.2} W)\n",
+                igpu_t, igpu_p
+            ));
         }
 
         if let Some(dgpu_t) = t.dgpu_temp_c {
@@ -583,15 +586,28 @@ impl ThermalHardwareGovernor {
         }
 
         if let (Some(cfan), Some(gfan)) = (t.cpu_fan_rpm, t.gpu_fan_rpm) {
-            out.push_str(&format!("  * Cooling Fan RPMs:     CPU: {} RPM | GPU: {} RPM\n", cfan, gfan));
+            out.push_str(&format!(
+                "  * Cooling Fan RPMs:     CPU: {} RPM | GPU: {} RPM\n",
+                cfan, gfan
+            ));
         }
 
-        out.push_str(&format!("  * Thermal Headroom:     {:.1} °C\n", t.thermal_headroom_c));
+        out.push_str(&format!(
+            "  * Thermal Headroom:     {:.1} °C\n",
+            t.thermal_headroom_c
+        ));
         out.push_str(&format!(
             "  * Heatpipe Cross-Risk:  {}\n",
-            if t.cross_throttling_risk { "ACTIVE (Throttling imminent!)" } else { "None (Optimal)" }
+            if t.cross_throttling_risk {
+                "ACTIVE (Throttling imminent!)"
+            } else {
+                "None (Optimal)"
+            }
         ));
-        out.push_str(&format!("  * Recommended Target:   {}\n", t.recommended_target));
+        out.push_str(&format!(
+            "  * Recommended Target:   {}\n",
+            t.recommended_target
+        ));
         out.push_str("==================================================");
 
         out
@@ -610,6 +626,12 @@ pub struct AtomicThermalState {
     pub dgpu_power_mw: AtomicU32,
     pub target: AtomicU8,
     pub cross_risk: AtomicBool,
+}
+
+impl Default for AtomicThermalState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AtomicThermalState {
@@ -665,11 +687,22 @@ impl BackgroundThermalMonitor {
                 let mut gov = ThermalHardwareGovernor::new();
                 while !stop_clone.load(Ordering::Relaxed) {
                     let t = gov.sample_telemetry();
-                    state_clone.cpu_temp_milli.store((t.cpu_temp_c * 1000.0) as u32, Ordering::Relaxed);
-                    state_clone.dgpu_temp_c.store(t.dgpu_temp_c.unwrap_or(0.0) as u32, Ordering::Relaxed);
-                    state_clone.dgpu_power_mw.store((t.dgpu_power_w.unwrap_or(0.0) * 1000.0) as u32, Ordering::Relaxed);
-                    state_clone.target.store(t.recommended_target as u8, Ordering::Relaxed);
-                    state_clone.cross_risk.store(t.cross_throttling_risk, Ordering::Relaxed);
+                    state_clone
+                        .cpu_temp_milli
+                        .store((t.cpu_temp_c * 1000.0) as u32, Ordering::Relaxed);
+                    state_clone
+                        .dgpu_temp_c
+                        .store(t.dgpu_temp_c.unwrap_or(0.0) as u32, Ordering::Relaxed);
+                    state_clone.dgpu_power_mw.store(
+                        (t.dgpu_power_w.unwrap_or(0.0) * 1000.0) as u32,
+                        Ordering::Relaxed,
+                    );
+                    state_clone
+                        .target
+                        .store(t.recommended_target as u8, Ordering::Relaxed);
+                    state_clone
+                        .cross_risk
+                        .store(t.cross_throttling_risk, Ordering::Relaxed);
                     std::thread::sleep(poll_interval);
                 }
             })
@@ -757,7 +790,11 @@ mod tests {
         let state = monitor.state();
         std::thread::sleep(Duration::from_millis(50));
         let target = state.get_target_fast();
-        assert!(target == ExecutionTarget::CpuAvx2 || target == ExecutionTarget::AmdIgpu || target == ExecutionTarget::NvidiaDgpu);
+        assert!(
+            target == ExecutionTarget::CpuAvx2
+                || target == ExecutionTarget::AmdIgpu
+                || target == ExecutionTarget::NvidiaDgpu
+        );
         assert!(state.get_cpu_temp_c() > 10.0);
     }
 

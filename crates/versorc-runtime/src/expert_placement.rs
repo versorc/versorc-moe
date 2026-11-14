@@ -195,7 +195,7 @@ impl PlacementEngine {
     pub fn begin_token(&mut self) -> u64 {
         self.tokens_seen += 1;
         const AGING_TOKENS: u64 = 64;
-        if self.tokens_seen % AGING_TOKENS == 0 {
+        if self.tokens_seen.is_multiple_of(AGING_TOKENS) {
             for v in self.freq.iter_mut() {
                 *v >>= 1;
             }
@@ -255,7 +255,9 @@ impl PlacementEngine {
                 let promoted = self
                     .stats
                     .get(&key)
-                    .map(|s| s.tier == ExpertTier::Hot && s.hits_in_window >= self.cfg.promote_min_hits)
+                    .map(|s| {
+                        s.tier == ExpertTier::Hot && s.hits_in_window >= self.cfg.promote_min_hits
+                    })
                     .unwrap_or(false);
                 if promoted && self.strata.get(&key) != Some(&Segment::Protected) {
                     self.strata.insert(key, Segment::Protected);
@@ -298,7 +300,12 @@ impl PlacementEngine {
         let mut ordered: Vec<(usize, ExpertKey)> = selected
             .iter()
             .enumerate()
-            .filter(|(_, (k, _))| self.stats.get(k).map(|s| s.tier != ExpertTier::Hot).unwrap_or(false))
+            .filter(|(_, (k, _))| {
+                self.stats
+                    .get(k)
+                    .map(|s| s.tier != ExpertTier::Hot)
+                    .unwrap_or(false)
+            })
             .map(|(i, (k, _))| (i, *k))
             .collect();
         ordered.sort_by_key(|(i, _)| *i); // router order: strongest expert first
@@ -381,7 +388,6 @@ impl PlacementEngine {
             .sum::<usize>();
 
         plan
-
     }
 
     pub fn segment(&self, key: ExpertKey) -> Option<Segment> {
@@ -430,7 +436,11 @@ mod slru_tests {
             e.plan_and_record(token, &[(core, 0.5)]);
             let _ = t;
         }
-        assert_eq!(e.segment(core), Some(Segment::Protected), "core expert not promoted");
+        assert_eq!(
+            e.segment(core),
+            Some(Segment::Protected),
+            "core expert not promoted"
+        );
         // 200 first-touch outliers, all distinct
         for x in 0..2usize {
             for i in 0..64usize {
@@ -443,7 +453,11 @@ mod slru_tests {
             Some(Segment::Protected),
             "burst evicted a protected expert"
         );
-        assert_eq!(e.tier(core), Some(ExpertTier::Hot), "core expert was evicted");
+        assert_eq!(
+            e.tier(core),
+            Some(ExpertTier::Hot),
+            "core expert was evicted"
+        );
     }
 
     /// Under pressure SLRU must keep at least as many hot experts resident as LRU.
@@ -452,7 +466,7 @@ mod slru_tests {
         let mut metrics = Vec::new();
         for policy in [Policy::Lru, Policy::Slru] {
             let mut e = engine(policy, 10_000); // 10 slots
-            // power-law traffic: experts 0..4 get most hits, 4..64 rare
+                                                // power-law traffic: experts 0..4 get most hits, 4..64 rare
             for t in 0..400u64 {
                 let token = e.begin_token();
                 let pick = (t % 5) as usize;

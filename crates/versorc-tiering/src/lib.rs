@@ -20,9 +20,7 @@ pub mod vram_fused_moe;
 pub mod vram_kv_cache;
 pub mod vulkan_dense;
 
-pub use vram_full_model::{
-    FullModelGpuConfig, LayerDenseOffsets, VramFullModelPipeline,
-};
+pub use vram_full_model::{FullModelGpuConfig, LayerDenseOffsets, VramFullModelPipeline};
 pub use vram_fused_moe::VramFusedMoePipeline;
 
 pub use arena::{
@@ -46,12 +44,12 @@ pub use id::{
 };
 pub use quota::{CommunityQuota, QuotaLease};
 pub use slot_pool::{L1ResidentExpertScratch, SlotScratchpadPool};
+#[cfg(target_os = "linux")]
+pub use store::IoUringNvmeDirectReader;
 pub use store::{
     GgufDirectBackingReader, InMemoryBackingReader, NvmeBackingReader, NvmeExtent,
     PhysicalLocation, PhysicalTierStore, StrataTelemetry,
 };
-#[cfg(target_os = "linux")]
-pub use store::IoUringNvmeDirectReader;
 pub use thread_gov::{
     active_thermal_pace_check, build_non_starving_compute_pool, init_hardware_safety_global_pool,
     probe_host_cpu_temperature_celsius,
@@ -71,14 +69,12 @@ pub use vram_ash::{
     GpuDeviceContext, GpuMemoryArchitecture, IntegratedGpuBudget, UmaExternalHostArena,
     UmaMemoryCapabilities, VramDenseBackboneArena, VramHotExpertArena, VulkanHardwareTopology,
 };
-pub use vulkan_dense::{
-    RmsNormPushConstants, RopePushConstants, SiluMulPushConstants,
-    VulkanDensePrimitivesPipeline, DENSE_SCRATCH_BYTES,
-};
+pub use vram_dense_layer::{VecAddPushConstants, VramDenseTransformerLayer, DENSE_LAYER_VEC_CAP};
 pub use vram_kv_cache::{
     AttentionSdpaPushConstants, KvCacheStorePushConstants, VramKvCacheAttentionPipeline,
     ATTN_SCRATCH_BYTES,
 };
-pub use vram_dense_layer::{
-    VecAddPushConstants, VramDenseTransformerLayer, DENSE_LAYER_VEC_CAP,
+pub use vulkan_dense::{
+    RmsNormPushConstants, RopePushConstants, SiluMulPushConstants, VulkanDensePrimitivesPipeline,
+    DENSE_SCRATCH_BYTES,
 };

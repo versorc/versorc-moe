@@ -10,7 +10,7 @@
 /// Descriptor for a contiguous hardware memory burst.
 /// Packed into 8 bytes (8 descriptors fit per 64-byte cache line).
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryBurstRange {
     /// Starting 64-byte block index in memory
     pub block_start: u32,
@@ -18,16 +18,6 @@ pub struct MemoryBurstRange {
     pub block_count: u16,
     /// Bitmask of requested active blocks within this burst (bit 0 = block_start)
     pub valid_mask: u16,
-}
-
-impl Default for MemoryBurstRange {
-    fn default() -> Self {
-        Self {
-            block_start: 0,
-            block_count: 0,
-            valid_mask: 0,
-        }
-    }
 }
 
 /// 64-byte aligned buffer holding up to 64 collapsed burst descriptors.
@@ -133,9 +123,11 @@ pub fn coalesce_sparse_reads_into_buffer(
     sorted_indices: &[u32],
     theta: u32,
 ) -> CoalescedBurstBuffer {
-    let mut buffer = CoalescedBurstBuffer::default();
-    buffer.total_blocks_requested = sorted_indices.len();
-    
+    let mut buffer = CoalescedBurstBuffer {
+        total_blocks_requested: sorted_indices.len(),
+        ..Default::default()
+    };
+
     let count = collapse_sparse_reads(sorted_indices, theta, 16, &mut buffer.bursts);
     buffer.burst_count = count;
 
@@ -208,7 +200,7 @@ mod tests {
         // Blocks 10, 12, 13 with gap of 1 (block 11) between 10 and 12
         let indices = [10, 12, 13];
         let mut bursts = [MemoryBurstRange::default(); 16];
-        
+
         // With theta = 0, cannot absorb gap of 1 -> 2 bursts
         let count_t0 = collapse_sparse_reads(&indices, 0, 16, &mut bursts);
         assert_eq!(count_t0, 2);

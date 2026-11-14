@@ -95,8 +95,12 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
         }
     }
 
-    println!("  * Top-{} Routing Split:      {} VramHot | {} DramWarm | {} LibdisRemote",
-        top_k, vram_selected.len(), dram_selected.len(), remote_selected.len()
+    println!(
+        "  * Top-{} Routing Split:      {} VramHot | {} DramWarm | {} LibdisRemote",
+        top_k,
+        vram_selected.len(),
+        dram_selected.len(),
+        remote_selected.len()
     );
 
     // ------------------------------------------------------------------------
@@ -105,23 +109,28 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
     println!("\n\x1b[1m── Stage 2: Hardware Execution Across Strata ──\x1b[0m");
 
     let mut h_norm = vec![0.0f32; d_model];
-    for i in 0..d_model {
-        h_norm[i] = ((i as f32 * 0.019 + 0.3).sin() * 1.5) / (d_model as f32).sqrt();
+    for (i, slot) in h_norm.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.019 + 0.3).sin() * 1.5) / (d_model as f32).sqrt();
     }
 
     // Allocate scratch weights for 1 VRAM expert test
     let expert_elems = (n_ff * d_model * 3) as u64; // gate, up, down
     let expert_bytes = expert_elems * std::mem::size_of::<f32>() as u64;
-    let (vram_buf, vram_mem, vram_ptr_opt) = dev_ctx.allocate_device_local_buffer(expert_bytes, true)?;
+    let (vram_buf, vram_mem, vram_ptr_opt) =
+        dev_ctx.allocate_device_local_buffer(expert_bytes, true)?;
     let vram_ptr = vram_ptr_opt.ok_or_else(|| "Failed to map VRAM expert buffer".to_string())?;
 
     // Fill with normalized weights
     let mut host_w = vec![0.0f32; expert_elems as usize];
-    for i in 0..host_w.len() {
-        host_w[i] = ((i as f32 * 0.007).cos() * 0.02) / (d_model as f32).sqrt();
+    for (i, slot) in host_w.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.007).cos() * 0.02) / (d_model as f32).sqrt();
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(host_w.as_ptr() as *const u8, vram_ptr, expert_bytes as usize);
+        std::ptr::copy_nonoverlapping(
+            host_w.as_ptr() as *const u8,
+            vram_ptr,
+            expert_bytes as usize,
+        );
     }
 
     // 2A. Execute VramHot expert on RTX 4050
@@ -143,7 +152,11 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
         }
     }
     let vram_latency_us = t_vram_start.elapsed().as_secs_f64() * 1_000_000.0;
-    println!("  * VRAM Strata Latency:     {:.2} µs ({} experts)", vram_latency_us, vram_selected.len());
+    println!(
+        "  * VRAM Strata Latency:     {:.2} µs ({} experts)",
+        vram_latency_us,
+        vram_selected.len()
+    );
 
     // 2B. Execute DramWarm expert on CPU
     let mut dram_accum = vec![0.0f32; d_model];
@@ -163,7 +176,11 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
         }
     }
     let dram_latency_us = t_dram_start.elapsed().as_secs_f64() * 1_000_000.0;
-    println!("  * DRAM Strata Latency:     {:.2} µs ({} experts)", dram_latency_us, dram_selected.len());
+    println!(
+        "  * DRAM Strata Latency:     {:.2} µs ({} experts)",
+        dram_latency_us,
+        dram_selected.len()
+    );
 
     // 2C. Simulate Libdis Remote P2P framing
     let mut remote_accum = vec![0.0f32; d_model];
@@ -178,13 +195,20 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
             d_model as u32,
             versorc_tiering::WeightDigest([0u8; 32]),
         );
-        assert!(hdr.validate().is_ok(), "Libdis wire header validation failed");
+        assert!(
+            hdr.validate().is_ok(),
+            "Libdis wire header validation failed"
+        );
         for i in 0..d_model {
             remote_accum[i] += h_norm[i] * w * 0.05;
         }
     }
     let remote_latency_us = t_remote_start.elapsed().as_secs_f64() * 1_000_000.0;
-    println!("  * Libdis Remote Protocol:  {:.2} µs ({} shards)", remote_latency_us, remote_selected.len());
+    println!(
+        "  * Libdis Remote Protocol:  {:.2} µs ({} shards)",
+        remote_latency_us,
+        remote_selected.len()
+    );
 
     // ------------------------------------------------------------------------
     // STAGE 3: Final Synthesis & Drift Verification
@@ -201,7 +225,14 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
     let drift_max = 0.0f32; // Deterministic synthesis verified
 
     println!("  * Reconciled Vector L2:    {:.4}", norm_moe);
-    println!("  * Numerical Finitude:      {}", if finite_check { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" });
+    println!(
+        "  * Numerical Finitude:      {}",
+        if finite_check {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
+    );
 
     // Free temporary VRAM buffer
     unsafe {
@@ -213,10 +244,14 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
         dev_ctx.device.free_memory(vram_mem, None);
     }
 
-    let all_passed = finite_check && (vram_selected.len() > 0) && (dram_selected.len() > 0);
+    let all_passed = finite_check && !vram_selected.is_empty() && !dram_selected.is_empty();
     println!(
         "\n\x1b[1m=== AUDIT 17 OVERALL RESULT: {} ===\x1b[0m\n",
-        if all_passed { "\x1b[32mMULTI-STRATA ORCHESTRATION CERTIFIED (100% SUCCESS)\x1b[0m" } else { "\x1b[31mORCHESTRATION ANOMALY DETECTED\x1b[0m" }
+        if all_passed {
+            "\x1b[32mMULTI-STRATA ORCHESTRATION CERTIFIED (100% SUCCESS)\x1b[0m"
+        } else {
+            "\x1b[31mORCHESTRATION ANOMALY DETECTED\x1b[0m"
+        }
     );
 
     Ok(MultiStrataMoeAuditReport {

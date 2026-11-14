@@ -60,20 +60,26 @@ pub struct VulkanHardwareTopology {
 /// Probes all Vulkan GPUs on the host without hardcoded assumptions.
 pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTopology, String> {
     let entry = unsafe {
-        Entry::load().map_err(|e| format!("failed to dynamically load Vulkan driver (libvulkan.so.1): {}", e))?
+        Entry::load().map_err(|e| {
+            format!(
+                "failed to dynamically load Vulkan driver (libvulkan.so.1): {}",
+                e
+            )
+        })?
     };
 
-    let app_info = vk::ApplicationInfo::default()
-        .api_version(vk::make_api_version(0, 1, 3, 0));
+    let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
     let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
 
     let instance = unsafe {
-        entry.create_instance(&create_info, None)
+        entry
+            .create_instance(&create_info, None)
             .map_err(|e| format!("vkCreateInstance failed: {}", e))?
     };
 
     let pdevices = unsafe {
-        instance.enumerate_physical_devices()
+        instance
+            .enumerate_physical_devices()
             .map_err(|e| format!("failed to enumerate physical devices: {}", e))?
     };
 
@@ -92,11 +98,11 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
 
         for i in 0..mem_props.memory_heap_count as usize {
             let heap = mem_props.memory_heaps[i];
-            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                if heap.size >= total_device_local {
-                    total_device_local = heap.size;
-                    device_local_heap_idx = i;
-                }
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                && heap.size >= total_device_local
+            {
+                total_device_local = heap.size;
+                device_local_heap_idx = i;
             }
         }
 
@@ -104,7 +110,8 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
         let mut heap_budget = total_device_local;
         let mut heap_usage = 0u64;
         let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut mem_props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+        let mut mem_props2 =
+            vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
         unsafe {
             instance.get_physical_device_memory_properties2(pdev, &mut mem_props2);
         }
@@ -147,15 +154,13 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
                     });
                 }
             }
-            vk::PhysicalDeviceType::INTEGRATED_GPU => {
-                if topo.integrated.is_none() {
-                    topo.integrated = Some(IntegratedGpuBudget {
-                        device_name: name,
-                        shared_uma_bytes: total_device_local,
-                        tier_uma_budget_bytes: (total_device_local as f64 * ratio) as u64,
-                        architecture: GpuMemoryArchitecture::UnifiedMemory,
-                    });
-                }
+            vk::PhysicalDeviceType::INTEGRATED_GPU if topo.integrated.is_none() => {
+                topo.integrated = Some(IntegratedGpuBudget {
+                    device_name: name,
+                    shared_uma_bytes: total_device_local,
+                    tier_uma_budget_bytes: (total_device_local as f64 * ratio) as u64,
+                    architecture: GpuMemoryArchitecture::UnifiedMemory,
+                });
             }
             _ => {}
         }
@@ -174,7 +179,8 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
 pub fn probe_discrete_gpu_vram(reservation_ratio: f64) -> Result<DiscreteGpuBudget, String> {
     let topo = probe_vulkan_topology(reservation_ratio)?;
     topo.discrete.ok_or_else(|| {
-        "Guardrail G-04: No physical device with VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU found".to_string()
+        "Guardrail G-04: No physical device with VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU found"
+            .to_string()
     })
 }
 
@@ -194,11 +200,13 @@ pub fn probe_uma_zero_copy_capabilities() -> Result<UmaMemoryCapabilities, Strin
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
     let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
     let instance = unsafe {
-        entry.create_instance(&create_info, None)
+        entry
+            .create_instance(&create_info, None)
             .map_err(|e| format!("vkCreateInstance failed: {}", e))?
     };
     let pdevices = unsafe {
-        instance.enumerate_physical_devices()
+        instance
+            .enumerate_physical_devices()
             .map_err(|e| format!("failed to enumerate physical devices: {}", e))?
     };
 
@@ -214,14 +222,19 @@ pub fn probe_uma_zero_copy_capabilities() -> Result<UmaMemoryCapabilities, Strin
             let mem_props = unsafe { instance.get_physical_device_memory_properties(pdev) };
             for i in 0..mem_props.memory_type_count as usize {
                 let mt = mem_props.memory_types[i];
-                let is_host_visible = mt.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-                let is_coherent = mt.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+                let is_host_visible = mt
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+                let is_coherent = mt
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT);
 
                 if is_host_visible && is_coherent {
                     caps.is_zero_copy_coherent = true;
                     caps.requires_explicit_flush = false;
                     let heap = mem_props.memory_heaps[mt.heap_index as usize];
-                    caps.host_visible_coherent_bytes = caps.host_visible_coherent_bytes.max(heap.size);
+                    caps.host_visible_coherent_bytes =
+                        caps.host_visible_coherent_bytes.max(heap.size);
                 }
             }
         }
@@ -230,7 +243,9 @@ pub fn probe_uma_zero_copy_capabilities() -> Result<UmaMemoryCapabilities, Strin
     unsafe { instance.destroy_instance(None) };
 
     if !caps.is_zero_copy_coherent {
-        return Err("No zero-copy host-visible coherent memory heap found on integrated GPU".into());
+        return Err(
+            "No zero-copy host-visible coherent memory heap found on integrated GPU".into(),
+        );
     }
 
     Ok(caps)
@@ -242,7 +257,10 @@ pub fn verify_cpu_igpu_gemv_numerical_parity(
     _d_ff_exp: usize,
 ) -> Result<f32, String> {
     let dual = DualGpuVulkanContext::init(0.75)?;
-    let igpu = dual.igpu.as_ref().ok_or("No integrated GPU discovered on this system")?;
+    let igpu = dual
+        .igpu
+        .as_ref()
+        .ok_or("No integrated GPU discovered on this system")?;
     let pipe = crate::tri_attractor::VulkanTriAttractorPipeline::create(Arc::clone(igpu))?;
 
     let x: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.0013).sin()).collect();
@@ -272,17 +290,18 @@ pub fn verify_cpu_igpu_gemv_numerical_parity(
 // Security Directives Enforced: SEC-01 through SEC-06
 // ============================================================================
 
+use crate::arena::ThpDramArena;
+use parking_lot::RwLock;
 use std::os::raw::c_char;
 use std::sync::Arc;
-use parking_lot::RwLock;
-use crate::arena::ThpDramArena;
 
 static VULKAN_ENTRY: std::sync::OnceLock<Result<Entry, String>> = std::sync::OnceLock::new();
 
 pub fn get_vulkan_entry() -> Result<&'static Entry, String> {
     VULKAN_ENTRY
         .get_or_init(|| unsafe {
-            Entry::load().map_err(|e| format!("failed to load Vulkan library (libvulkan.so.1): {}", e))
+            Entry::load()
+                .map_err(|e| format!("failed to load Vulkan library (libvulkan.so.1): {}", e))
         })
         .as_ref()
         .map_err(|e| e.clone())
@@ -327,30 +346,37 @@ impl GpuDeviceContext {
     /// Queries the real-time device-local heap budget and usage via VK_EXT_memory_budget.
     pub fn query_heap_budget(&self) -> (u64, u64) {
         let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut mem_props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+        let mut mem_props2 =
+            vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
         unsafe {
-            self.instance_holder.instance.get_physical_device_memory_properties2(self.physical_device, &mut mem_props2);
+            self.instance_holder
+                .instance
+                .get_physical_device_memory_properties2(self.physical_device, &mut mem_props2);
         }
         for i in 0..self.memory_properties.memory_heap_count as usize {
-            if self.memory_properties.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                if i < 16 && budget_props.heap_budget[i] > 0 {
-                    return (budget_props.heap_budget[i], budget_props.heap_usage[i]);
-                }
+            if self.memory_properties.memory_heaps[i]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                && i < 16
+                && budget_props.heap_budget[i] > 0
+            {
+                return (budget_props.heap_budget[i], budget_props.heap_usage[i]);
             }
         }
         (self.total_device_local_bytes, 0)
     }
 
     /// Finds a compatible memory type index satisfying both `type_filter` and required `properties`.
-    pub fn find_memory_type(&self, type_filter: u32, properties: vk::MemoryPropertyFlags) -> Option<u32> {
-        for i in 0..self.memory_properties.memory_type_count {
-            if (type_filter & (1 << i)) != 0
-                && (self.memory_properties.memory_types[i as usize].property_flags & properties) == properties
-            {
-                return Some(i);
-            }
-        }
-        None
+    pub fn find_memory_type(
+        &self,
+        type_filter: u32,
+        properties: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        (0..self.memory_properties.memory_type_count).find(|&i| {
+            (type_filter & (1 << i)) != 0
+                && (self.memory_properties.memory_types[i as usize].property_flags & properties)
+                    == properties
+        })
     }
 
     /// Allocates device-local VRAM buffer with optional PCIe Resizable BAR (ReBAR) host mapping.
@@ -387,7 +413,9 @@ impl GpuDeviceContext {
             } else {
                 let idx = self
                     .find_memory_type(mem_reqs.memory_type_bits, staged_flags)
-                    .ok_or_else(|| "Failed to find DEVICE_LOCAL memory type for buffer".to_string())?;
+                    .ok_or_else(|| {
+                        "Failed to find DEVICE_LOCAL memory type for buffer".to_string()
+                    })?;
                 (idx, false)
             }
         } else {
@@ -451,11 +479,14 @@ impl GpuDeviceContext {
         let cached_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT
             | vk::MemoryPropertyFlags::HOST_CACHED;
-        let host_flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let host_flags =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let mem_type_idx = self
             .find_memory_type(mem_reqs.memory_type_bits, cached_flags)
             .or_else(|| self.find_memory_type(mem_reqs.memory_type_bits, host_flags))
-            .ok_or_else(|| "Failed to find HOST_VISIBLE memory type for staging buffer".to_string())?;
+            .ok_or_else(|| {
+                "Failed to find HOST_VISIBLE memory type for staging buffer".to_string()
+            })?;
 
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_reqs.size)
@@ -464,7 +495,12 @@ impl GpuDeviceContext {
         let memory = unsafe {
             self.device
                 .allocate_memory(&alloc_info, None)
-                .map_err(|e| format!("vkAllocateMemory failed for staging {} B: {}", mem_reqs.size, e))?
+                .map_err(|e| {
+                    format!(
+                        "vkAllocateMemory failed for staging {} B: {}",
+                        mem_reqs.size, e
+                    )
+                })?
         };
 
         unsafe {
@@ -490,7 +526,7 @@ impl GpuDeviceContext {
         size: usize,
     ) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         let align = self.min_imported_host_pointer_alignment.max(4096);
-        if (host_ptr as usize) % align != 0 {
+        if !(host_ptr as usize).is_multiple_of(align) {
             return Err(format!(
                 "Security Guard SEC-02: host_ptr 0x{:X} violates page alignment (required {} B)",
                 host_ptr as usize, align
@@ -532,7 +568,10 @@ impl GpuDeviceContext {
             )
         };
         if res != vk::Result::SUCCESS {
-            return Err(format!("vkGetMemoryHostPointerPropertiesEXT failed: {:?}", res));
+            return Err(format!(
+                "vkGetMemoryHostPointerPropertiesEXT failed: {:?}",
+                res
+            ));
         }
 
         let combined_type_bits = mem_reqs.memory_type_bits & host_ptr_properties.memory_type_bits;
@@ -612,9 +651,9 @@ impl DualGpuVulkanContext {
         let entry = get_vulkan_entry()?;
 
         let app_info = vk::ApplicationInfo::default()
-            .application_name(unsafe { CStr::from_bytes_with_nul_unchecked(b"VersorC-MoE\0") })
+            .application_name(c"VersorC-MoE")
             .application_version(vk::make_api_version(0, 1, 0, 0))
-            .engine_name(unsafe { CStr::from_bytes_with_nul_unchecked(b"OmniStrata\0") })
+            .engine_name(c"OmniStrata")
             .engine_version(vk::make_api_version(0, 1, 0, 0))
             .api_version(vk::make_api_version(0, 1, 3, 0));
 
@@ -639,12 +678,20 @@ impl DualGpuVulkanContext {
         let mut igpu_opt: Option<Arc<GpuDeviceContext>> = None;
 
         for pdev in pdevices {
-            let props = unsafe { instance_holder.instance.get_physical_device_properties(pdev) };
+            let props = unsafe {
+                instance_holder
+                    .instance
+                    .get_physical_device_properties(pdev)
+            };
             let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                 .to_string_lossy()
                 .into_owned();
 
-            let queue_props = unsafe { instance_holder.instance.get_physical_device_queue_family_properties(pdev) };
+            let queue_props = unsafe {
+                instance_holder
+                    .instance
+                    .get_physical_device_queue_family_properties(pdev)
+            };
             let mut compute_family_idx = None;
 
             for (idx, qp) in queue_props.iter().enumerate() {
@@ -659,16 +706,20 @@ impl DualGpuVulkanContext {
                 None => continue,
             };
 
-            let mem_props = unsafe { instance_holder.instance.get_physical_device_memory_properties(pdev) };
+            let mem_props = unsafe {
+                instance_holder
+                    .instance
+                    .get_physical_device_memory_properties(pdev)
+            };
             let mut total_device_local: u64 = 0;
             let mut device_local_heap_idx = 0usize;
             for i in 0..mem_props.memory_heap_count as usize {
                 let heap = mem_props.memory_heaps[i];
-                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                    if heap.size >= total_device_local {
-                        total_device_local = heap.size;
-                        device_local_heap_idx = i;
-                    }
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                    && heap.size >= total_device_local
+                {
+                    total_device_local = heap.size;
+                    device_local_heap_idx = i;
                 }
             }
 
@@ -676,9 +727,12 @@ impl DualGpuVulkanContext {
             let mut heap_budget = total_device_local;
             let mut heap_usage = 0u64;
             let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-            let mut mem_props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+            let mut mem_props2 =
+                vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
             unsafe {
-                instance_holder.instance.get_physical_device_memory_properties2(pdev, &mut mem_props2);
+                instance_holder
+                    .instance
+                    .get_physical_device_memory_properties2(pdev, &mut mem_props2);
             }
             if device_local_heap_idx < 16 && budget_props.heap_budget[device_local_heap_idx] > 0 {
                 heap_budget = budget_props.heap_budget[device_local_heap_idx];
@@ -719,13 +773,14 @@ impl DualGpuVulkanContext {
             let q_infos = [q_info];
 
             // Security Directives: SEC-02 robust buffer access & timeline semaphores
-            let mut features12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut features12 =
+                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
 
             let mut ext_names_raw: Vec<*const c_char> = Vec::new();
             if supports_ext_host {
-                ext_names_raw.push(b"VK_EXT_external_memory_host\0".as_ptr() as *const c_char);
-                ext_names_raw.push(b"VK_KHR_external_memory\0".as_ptr() as *const c_char);
+                ext_names_raw.push(c"VK_EXT_external_memory_host".as_ptr());
+                ext_names_raw.push(c"VK_KHR_external_memory".as_ptr());
             }
 
             let device_create_info = vk::DeviceCreateInfo::default()
@@ -734,10 +789,17 @@ impl DualGpuVulkanContext {
                 .enabled_extension_names(&ext_names_raw)
                 .push_next(&mut features12);
 
-            let device = match unsafe { instance_holder.instance.create_device(pdev, &device_create_info, None) } {
+            let device = match unsafe {
+                instance_holder
+                    .instance
+                    .create_device(pdev, &device_create_info, None)
+            } {
                 Ok(dev) => dev,
                 Err(e) => {
-                    eprintln!("Warning: could not create logical device on '{}': {}", name, e);
+                    eprintln!(
+                        "Warning: could not create logical device on '{}': {}",
+                        name, e
+                    );
                     continue;
                 }
             };
@@ -746,7 +808,8 @@ impl DualGpuVulkanContext {
 
             let ext_memory_host = if supports_ext_host {
                 Some(ash::ext::external_memory_host::Device::new(
-                    &instance_holder.instance, &device,
+                    &instance_holder.instance,
+                    &device,
                 ))
             } else {
                 None
@@ -776,10 +839,8 @@ impl DualGpuVulkanContext {
                         dgpu_opt = Some(ctx);
                     }
                 }
-                vk::PhysicalDeviceType::INTEGRATED_GPU => {
-                    if igpu_opt.is_none() {
-                        igpu_opt = Some(ctx);
-                    }
+                vk::PhysicalDeviceType::INTEGRATED_GPU if igpu_opt.is_none() => {
+                    igpu_opt = Some(ctx);
                 }
                 _ => {}
             }
@@ -827,7 +888,10 @@ impl UmaExternalHostArena {
     /// Creates a new UMA external host arena backed by 2 MiB Transparent HugePages.
     /// If an iGPU context supporting host memory import is provided, imports the entire
     /// region with zero memory copying.
-    pub fn new(capacity_bytes: usize, igpu_ctx: Option<Arc<GpuDeviceContext>>) -> Result<Self, String> {
+    pub fn new(
+        capacity_bytes: usize,
+        igpu_ctx: Option<Arc<GpuDeviceContext>>,
+    ) -> Result<Self, String> {
         let arena = Arc::new(RwLock::new(ThpDramArena::new(capacity_bytes)?));
         let actual_cap = arena.read().capacity();
         let raw_ptr = arena.read().raw_ptr();
@@ -1001,7 +1065,17 @@ impl VramHotExpertArena {
             Err("Large arena uses pure DEVICE_LOCAL + staging".to_string())
         };
 
-        let (buffer, memory, mapped_ptr, staging_buf, staging_mem, staging_ptr, transfer_pool, transfer_cmd, transfer_fence) = match alloc_res {
+        let (
+            buffer,
+            memory,
+            mapped_ptr,
+            staging_buf,
+            staging_mem,
+            staging_ptr,
+            transfer_pool,
+            transfer_cmd,
+            transfer_fence,
+        ) = match alloc_res {
             Ok((buf, mem, Some(ptr))) => {
                 // ReBAR host-mapped fast path
                 (buf, mem, Some(ptr), None, None, None, None, None, None)
@@ -1010,10 +1084,16 @@ impl VramHotExpertArena {
                 // Pure DEVICE_LOCAL VRAM allocation (allows pinning all experts up to ~5.5 GB)
                 let (buf, mem, _) = device
                     .allocate_device_local_buffer(actual_cap as u64, false)
-                    .map_err(|e| format!("allocate pure DEVICE_LOCAL VRAM failed for {} B: {}", actual_cap, e))?;
+                    .map_err(|e| {
+                        format!(
+                            "allocate pure DEVICE_LOCAL VRAM failed for {} B: {}",
+                            actual_cap, e
+                        )
+                    })?;
 
                 // Staging buffer of 1 slot size for DMA transfers
-                let (s_buf, s_mem, s_ptr_opt) = device.allocate_host_visible_staging_buffer(slot_size_bytes as u64)?;
+                let (s_buf, s_mem, s_ptr_opt) =
+                    device.allocate_host_visible_staging_buffer(slot_size_bytes as u64)?;
                 let s_ptr = s_ptr_opt.ok_or_else(|| "Failed to map staging buffer".to_string())?;
 
                 let pool_info = vk::CommandPoolCreateInfo::default()
@@ -1043,7 +1123,17 @@ impl VramHotExpertArena {
                         .map_err(|e| format!("create staging fence failed: {}", e))?
                 };
 
-                (buf, mem, None, Some(s_buf), Some(s_mem), Some(s_ptr), Some(pool), Some(cmd), Some(fence))
+                (
+                    buf,
+                    mem,
+                    None,
+                    Some(s_buf),
+                    Some(s_mem),
+                    Some(s_ptr),
+                    Some(pool),
+                    Some(cmd),
+                    Some(fence),
+                )
             }
         };
 

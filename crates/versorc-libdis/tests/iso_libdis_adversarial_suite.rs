@@ -13,11 +13,10 @@
 use std::io::{self, Cursor};
 
 use versorc_libdis::{
-    dot_block_q4_k_universal64, dot_int4_signed_row_dispatched,
-    dot_int4_signed_row_universal64, dot_row_q4_k_dispatched, read_forward_request_auth,
-    saxpy_accumulate_dispatched, saxpy_int4_signed_dispatched,
-    saxpy_int4_signed_universal64, send_forward_request_auth, MoeWireHeader,
-    MAX_WIRE_D_MODEL, MAX_WIRE_EXPERTS, MAX_WIRE_LAYERS, MOE_WIRE_MAGIC,
+    dot_block_q4_k_universal64, dot_int4_signed_row_dispatched, dot_int4_signed_row_universal64,
+    dot_row_q4_k_dispatched, read_forward_request_auth, saxpy_accumulate_dispatched,
+    saxpy_int4_signed_dispatched, saxpy_int4_signed_universal64, send_forward_request_auth,
+    MoeWireHeader, MAX_WIRE_D_MODEL, MAX_WIRE_EXPERTS, MAX_WIRE_LAYERS, MOE_WIRE_MAGIC,
     MSG_COMPUTE_REQ,
 };
 
@@ -30,21 +29,15 @@ fn test_cwe_306_unauthenticated_request_rejected() {
     let mut stream_buf = Vec::new();
 
     // 1. Rogue client signs with mismatched key
-    send_forward_request_auth(
-        &mut stream_buf,
-        1,
-        0,
-        5,
-        0.5,
-        &x,
-        Some(&key_rogue),
-    )
-    .expect("send");
+    send_forward_request_auth(&mut stream_buf, 1, 0, 5, 0.5, &x, Some(&key_rogue)).expect("send");
 
     let mut cursor = Cursor::new(stream_buf);
     let mut out_x = Vec::new();
     let res = read_forward_request_auth(&mut cursor, &mut out_x, Some(&key_server));
-    assert!(res.is_err(), "Server must reject request signed with rogue key");
+    assert!(
+        res.is_err(),
+        "Server must reject request signed with rogue key"
+    );
     assert_eq!(
         res.unwrap_err().kind(),
         io::ErrorKind::PermissionDenied,
@@ -74,16 +67,7 @@ fn test_cwe_306_unauthenticated_request_rejected() {
 
     // 3. Legitimate client signs with matching key
     let mut legit_buf = Vec::new();
-    send_forward_request_auth(
-        &mut legit_buf,
-        3,
-        0,
-        5,
-        0.5,
-        &x,
-        Some(&key_server),
-    )
-    .expect("send");
+    send_forward_request_auth(&mut legit_buf, 3, 0, 5, 0.5, &x, Some(&key_server)).expect("send");
 
     let mut cursor_legit = Cursor::new(legit_buf);
     let mut out_x3 = Vec::new();
@@ -109,7 +93,10 @@ fn test_cwe_789_oom_d_model_overflow_rejected() {
     };
     let bytes = bad_header.to_bytes();
     let res = MoeWireHeader::from_bytes(&bytes);
-    assert!(res.is_err(), "Header with d_model > MAX_WIRE_D_MODEL must be rejected");
+    assert!(
+        res.is_err(),
+        "Header with d_model > MAX_WIRE_D_MODEL must be rejected"
+    );
 }
 
 #[test]
@@ -167,8 +154,8 @@ fn test_iso_42001_reduction_determinism() {
     let mut partials = Vec::with_capacity(n_partials);
     for p in 0..n_partials {
         let mut v = vec![0.0f32; d];
-        for i in 0..d {
-            v[i] = (((p * 37 + i * 13) % 100) as f32 - 50.0) * 0.01;
+        for (i, slot) in v.iter_mut().enumerate() {
+            *slot = (((p * 37 + i * 13) % 100) as f32 - 50.0) * 0.01;
         }
         partials.push((p, v));
     }
@@ -216,8 +203,8 @@ fn test_vrc_int4_and_block_q4_k_numerical_parity() {
     let n = 512;
     let mut packed = vec![0u8; n / 2];
     let mut x = vec![0.0f32; n];
-    for i in 0..n {
-        x[i] = ((i as f32) * 0.11).sin() * 1.5;
+    for (i, slot) in x.iter_mut().enumerate() {
+        *slot = ((i as f32) * 0.11).sin() * 1.5;
     }
     for (i, b) in packed.iter_mut().enumerate() {
         let q0 = ((i * 5) % 15) as u8;
@@ -263,8 +250,8 @@ fn test_vrc_int4_and_block_q4_k_numerical_parity() {
         block[16 + j] = ((j * 23 + 1) & 0xFF) as u8;
     }
     let mut x_256 = vec![0.0f32; 256];
-    for i in 0..256 {
-        x_256[i] = ((i as f32) * 0.07).cos();
+    for (i, slot) in x_256.iter_mut().enumerate() {
+        *slot = ((i as f32) * 0.07).cos();
     }
     let q4_swar = dot_block_q4_k_universal64(&block, &x_256);
     let q4_disp = dot_row_q4_k_dispatched(&block, &x_256);

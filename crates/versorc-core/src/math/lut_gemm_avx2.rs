@@ -29,14 +29,14 @@ impl SubvectorLut {
         let x0 = if !subvec.is_empty() { subvec[0] } else { 0.0 };
         let x1 = if subvec.len() > 1 { subvec[1] } else { 0.0 };
 
-        for i in 0..MADDNESS_LUT_ENTRIES {
+        for (i, slot) in entries.iter_mut().enumerate() {
             let q0 = (i & 0x03) as f32;
             let q1 = ((i >> 2) & 0x03) as f32;
             let w0 = q0 - 1.5;
             let w1 = q1 - 1.5;
             let dot = x0 * w0 + x1 * w1;
             let quantized = (dot * scale).clamp(-127.0, 127.0) as i8;
-            entries[i] = quantized;
+            *slot = quantized;
         }
         Self { entries }
     }
@@ -84,13 +84,17 @@ pub fn maddness_lut_gemm_block_avx2(
 
 /// MADDNESS AVX2 micro-kernel for BCSR blocks: zero floating-point multiplications (0 MACs).
 /// Evaluates 64 nibbles (32 bytes) in parallel using VPSHUFB and accumulates in i16.
+///
+/// # Safety
+///
+/// Requires `avx2` and `packed_bytes_ptr` 32-byte aligned and valid for 32 readable bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn maddness_lut_gemm_block_avx2_fixed(
-    lut_duplicated_ymm: __m256i,      // 16-byte LUT replicated across lo128 and hi128
-    packed_bytes_ptr: *const __m256i,  // 64 packed nibbles (32 bytes aligned to 32B)
-    acc_i16_lo: &mut __m256i,         // SIMD accumulator (16 lower i16 lanes)
-    acc_i16_hi: &mut __m256i,         // SIMD accumulator (16 upper i16 lanes)
+    lut_duplicated_ymm: __m256i, // 16-byte LUT replicated across lo128 and hi128
+    packed_bytes_ptr: *const __m256i, // 64 packed nibbles (32 bytes aligned to 32B)
+    acc_i16_lo: &mut __m256i,    // SIMD accumulator (16 lower i16 lanes)
+    acc_i16_hi: &mut __m256i,    // SIMD accumulator (16 upper i16 lanes)
 ) {
     let raw_bytes = _mm256_load_si256(packed_bytes_ptr);
     let mask_low = _mm256_set1_epi8(0x0F);
@@ -119,6 +123,10 @@ pub unsafe fn maddness_lut_gemm_block_avx2_fixed(
 
 /// SIMD AVX2 implementation of MADDNESS using VPSHUFB (0 Multiplications)
 /// Complete 32-element reduction without losing high halves.
+///
+/// # Safety
+///
+/// Requires `avx2` and valid non-aliasing pointers (`lut_ptr`: 16 `i8`, `indices_*_ptr`: 32 `u8`, `accum_ptr`: 32 `i32`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn maddness_lut_gemm_block_avx2_intrinsic(
@@ -258,12 +266,13 @@ mod tests {
         let mut idx_high = [0u8; 32];
         for i in 0..32 {
             idx_low[i] = (i % 16) as u8;
-            idx_high[i] = ((15 - (i % 16))) as u8;
+            idx_high[i] = (15 - (i % 16)) as u8;
         }
 
         let mut scalar_acc = [-500i32; 32];
         for i in 0..32 {
-            scalar_acc[i] += lut.entries[idx_low[i] as usize] as i32 + lut.entries[idx_high[i] as usize] as i32;
+            scalar_acc[i] +=
+                lut.entries[idx_low[i] as usize] as i32 + lut.entries[idx_high[i] as usize] as i32;
         }
 
         let mut simd_acc = [-500i32; 32];
@@ -289,7 +298,10 @@ mod tests {
             assert!(
                 diff < 1e-6,
                 "Nibble 0x{:X} parity mismatch: exact={}, expected={}, diff={}",
-                nib, exact, expected, diff
+                nib,
+                exact,
+                expected,
+                diff
             );
         }
     }

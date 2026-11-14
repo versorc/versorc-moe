@@ -161,7 +161,11 @@ impl MoeShape {
     /// Reads the MoE block shape from a GGUF header. Returns `None` for dense models.
     pub fn from_reader(reader: &GgufMmapTensorReader) -> Option<MoeShape> {
         let arch = reader.get_architecture()?;
-        let meta = |k: &str| reader.get_u32_meta(&format!("{}.{}", arch, k)).map(|v| v as usize);
+        let meta = |k: &str| {
+            reader
+                .get_u32_meta(&format!("{}.{}", arch, k))
+                .map(|v| v as usize)
+        };
         let n_experts = meta("expert_count")?;
         if n_experts == 0 {
             return None;
@@ -253,6 +257,7 @@ pub fn accumulate_expert(
 }
 
 /// Zero-allocation expert execution using pre-allocated workspace slices.
+#[allow(clippy::too_many_arguments)]
 pub fn accumulate_expert_scratch(
     reader: &GgufMmapTensorReader,
     shape: &MoeShape,
@@ -285,7 +290,13 @@ pub fn accumulate_expert_scratch(
         ));
     }
 
-    debug_assert!(gate.len() >= n_ff && up.len() >= n_ff && act.len() >= n_ff && out.len() >= d && acc.len() >= d);
+    debug_assert!(
+        gate.len() >= n_ff
+            && up.len() >= n_ff
+            && act.len() >= n_ff
+            && out.len() >= d
+            && acc.len() >= d
+    );
 
     let gate_slice = &mut gate[..n_ff];
     let up_slice = &mut up[..n_ff];
@@ -322,7 +333,9 @@ fn accumulate_shared_expert(
             .get(&n)
             .ok_or_else(|| format!("{}: not found", n))?
             .clone();
-        let raw = reader.get_tensor_data(&n).ok_or_else(|| format!("{}: no mmap data", n))?;
+        let raw = reader
+            .get_tensor_data(&n)
+            .ok_or_else(|| format!("{}: no mmap data", n))?;
         Ok((info, raw))
     };
     let (g_info, g_raw) = get("gate")?;
@@ -352,12 +365,21 @@ fn accumulate_shared_expert(
 ///
 /// Only the `top_k` selected experts are ever touched, so the weight traffic per token
 /// is `top_k * 3 * d_model * d_ff_expert` values instead of `n_experts` times that.
-pub fn moe_ffn(reader: &GgufMmapTensorReader, shape: &MoeShape, layer: usize, x: &[f32]) -> Result<MoeLayerResult, String> {
+pub fn moe_ffn(
+    reader: &GgufMmapTensorReader,
+    shape: &MoeShape,
+    layer: usize,
+    x: &[f32],
+) -> Result<MoeLayerResult, String> {
     if layer >= shape.n_layers {
         return Err(format!("layer {} >= {}", layer, shape.n_layers));
     }
     if x.len() != shape.d_model {
-        return Err(format!("x has {} values, expected {}", x.len(), shape.d_model));
+        return Err(format!(
+            "x has {} values, expected {}",
+            x.len(),
+            shape.d_model
+        ));
     }
 
     let router_name = format!("blk.{}.ffn_gate_inp.weight", layer);
@@ -410,7 +432,10 @@ pub fn moe_ffn(reader: &GgufMmapTensorReader, shape: &MoeShape, layer: usize, x:
 
 /// Applies `MADV_RANDOM` to every expert bank of every layer, returning the number of
 /// ranges accepted by the kernel.
-pub fn madvise_expert_banks(reader: &GgufMmapTensorReader, shape: &MoeShape) -> Result<usize, String> {
+pub fn madvise_expert_banks(
+    reader: &GgufMmapTensorReader,
+    shape: &MoeShape,
+) -> Result<usize, String> {
     let mut ok = 0usize;
     for layer in 0..shape.n_layers {
         for which in ["gate", "up", "down"] {

@@ -1420,8 +1420,6 @@ dependencies = [
 name = "versorc-sys"
 version = "0.0.1"
 dependencies = [
- "chrono",
- "ctrlc",
  "libc",
  "sysinfo",
 ]

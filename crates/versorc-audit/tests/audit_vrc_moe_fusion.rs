@@ -66,16 +66,29 @@ fn test_vrc_moe_runtime_fusion_and_execution() {
 
     // Verify PhysicalTierStore has registered blocks with single 4096B extents
     if let Some(ref store) = model.tier_store {
-        println!("  * PhysicalTierStore active: NVMe Cold registered blocks: {}", store.nvme_cold_blocks());
-        assert!(store.nvme_cold_blocks() > 0, "store must have cold blocks registered");
+        println!(
+            "  * PhysicalTierStore active: NVMe Cold registered blocks: {}",
+            store.nvme_cold_blocks()
+        );
+        assert!(
+            store.nvme_cold_blocks() > 0,
+            "store must have cold blocks registered"
+        );
     }
 
     // Run 1 token forward step
     let token_id = model.tokenizer.bos_id.unwrap_or(1);
     model.forward(token_id, 0).expect("forward pass on token 0");
 
-    assert!(model.logits.iter().all(|v| v.is_finite()), "logits must be finite");
-    let max_logit = model.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "logits must be finite"
+    );
+    let max_logit = model
+        .logits
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
     println!("  * Step 0 Forward complete: max logit = {:.4}", max_logit);
     assert!(max_logit > 0.0, "max logit must be positive and non-zero");
 
@@ -84,7 +97,8 @@ fn test_vrc_moe_runtime_fusion_and_execution() {
     let prompt = "The capital of France is";
     let stats = model.generate(prompt, 6).expect("generate 6 tokens");
     println!("  * Generated text: {:?}", stats.text);
-    println!("  * Performance:    {:.2} tok/s ({} tokens in {:.3}s)",
+    println!(
+        "  * Performance:    {:.2} tok/s ({} tokens in {:.3}s)",
         stats.tokens as f64 / stats.seconds.max(1e-6),
         stats.tokens,
         stats.seconds

@@ -20,6 +20,12 @@
 /// Archived theta-gap read coalescer (see the registry entry below).
 pub mod access_collapse;
 
+/// Archived DualRotor 1-bit/2-bit Clifford plane prototype (superseded by Clifford3 DyadicWalshVersor + 3-bit codebook).
+pub mod clifford;
+
+/// Archived Hull-Dobell NCO/PUF deterministic phase router (zero inference callers).
+pub mod nco_router;
+
 /// One retired subsystem: name, status, location, re-enable path, measured verdict.
 pub struct Retired {
     /// Human name of the subsystem.
@@ -53,9 +59,9 @@ pub const RETIRED: &[Retired] = &[
     Retired {
         name: "Clifford DualRotor (1-bit XOR+POPCNT value path)",
         status: "Legacy",
-        location: "src/clifford/mod.rs, audit crucible kernels::dual_rotor",
-        reenable: "call directly from a research binary; no runtime path",
-        verdict: "Value cosine 0.7936, amplitude 0.6105; as router, recall @20 % ~ chance",
+        location: "crates/versorc-core/src/archive_legacy/clifford.rs, audit crucible kernels::dual_rotor",
+        reenable: "call directly from a research binary or versorc-audit; no runtime path",
+        verdict: "Value cosine 0.7936, amplitude 0.6105; superseded by Clifford3 DyadicWalshVersor + 3-bit Lloyd-Max",
     },
     Retired {
         name: "E8 sign codebook (self-styled 'E8 lattice')",
@@ -73,8 +79,8 @@ pub const RETIRED: &[Retired] = &[
     },
     Retired {
         name: "Access-collapse coalescing (theta-gap bursts)",
-        status: "Gated (feature `experimental_collapse`)",
-        location: "crates/versorc-runtime/src/access_collapse.rs",
+        status: "Gated (feature `experimental_collapse` + archived core module)",
+        location: "crates/versorc-core/src/archive_legacy/access_collapse.rs",
         reenable: "cargo build -p versorc-runtime --features experimental_collapse",
         verdict: "no caller in the dense path; the 100 % INT4 container issues no sparse reads",
     },
@@ -84,6 +90,20 @@ pub const RETIRED: &[Retired] = &[
         location: "versorc-compiler tiering_solver.rs",
         reenable: "compile with --hot-ratio < 1.0",
         verdict: "superseded: full-FFN INT4 removes the need to rank neurons at all",
+    },
+    Retired {
+        name: "PufNcoRouter (Hull-Dobell phase accumulator)",
+        status: "Legacy",
+        location: "crates/versorc-core/src/archive_legacy/nco_router.rs",
+        reenable: "use versorc_core::archive_legacy::nco_router::PufNcoRouter",
+        verdict: "no inference callers; superseded by VrcClusterRouter and Dense INT4 / Clifford3 routing",
+    },
+    Retired {
+        name: "versorc-sys experimental prototypes & duplicate kernels",
+        status: "Legacy",
+        location: "archive_legacy/versorc-sys/{src,bin}",
+        reenable: "moved outside crates/versorc-sys/src so `--all-features` builds cleanly without stubs",
+        verdict: "18 experimental modules and 25 non-production binaries had zero workspace callers; 7 duplicate modules removed",
     },
 ];
 
@@ -124,11 +144,13 @@ mod tests {
         // Every subsystem moved out of the runtime must have a registry row, and
         // the code must still be compiled and callable from its new home.
         assert!(RETIRED.iter().any(|r| r.name.contains("Access-collapse")));
-        assert!(RETIRED.iter().any(|r| r.name.contains("AsyncExecutionCoordinator")));
+        assert!(RETIRED
+            .iter()
+            .any(|r| r.name.contains("AsyncExecutionCoordinator")));
 
         let mut bursts = [access_collapse::MemoryBurstRange::default(); 8];
         let n = access_collapse::collapse_sparse_reads(&[1, 2, 3, 10, 11], 2, 16, &mut bursts);
-        assert!(n >= 1 && n <= 5, "coalescer returned {} bursts", n);
+        assert!((1..=5).contains(&n), "coalescer returned {} bursts", n);
         assert!(bursts[..n].iter().any(|b| b.block_count >= 2));
     }
 
@@ -136,7 +158,11 @@ mod tests {
     fn registry_renders_every_entry() {
         let text = render_registry();
         for r in RETIRED {
-            assert!(text.contains(r.name), "missing {} in rendered registry", r.name);
+            assert!(
+                text.contains(r.name),
+                "missing {} in rendered registry",
+                r.name
+            );
         }
     }
 }

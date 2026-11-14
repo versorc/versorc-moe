@@ -49,11 +49,22 @@ fn every_gguf_reports_a_consistent_topology() {
         // Consistency: the claim must match the tensors actually present.
         if cfg.is_moe() {
             moe_seen += 1;
-            assert!(!banks.is_empty(), "{} claims {} experts but has no bank",
-                    path.display(), cfg.n_experts);
-            assert!(cfg.expert_used >= 1 && cfg.expert_used <= cfg.n_experts,
-                    "top-k {} outside 1..={}", cfg.expert_used, cfg.n_experts);
-            assert!(cfg.d_ff_expert > 0, "MoE without expert_feed_forward_length");
+            assert!(
+                !banks.is_empty(),
+                "{} claims {} experts but has no bank",
+                path.display(),
+                cfg.n_experts
+            );
+            assert!(
+                cfg.expert_used >= 1 && cfg.expert_used <= cfg.n_experts,
+                "top-k {} outside 1..={}",
+                cfg.expert_used,
+                cfg.n_experts
+            );
+            assert!(
+                cfg.d_ff_expert > 0,
+                "MoE without expert_feed_forward_length"
+            );
             use versorc_core::gguf::{expert_kind, ExpertKind};
             for (name, (in_dims, out_dims, ne)) in &banks {
                 assert_eq!(*ne, cfg.n_experts, "{}: expert count mismatch", name);
@@ -71,17 +82,26 @@ fn every_gguf_reports_a_consistent_topology() {
                 }
             }
             // 3 matrices (gate/up/down) per MoE layer
-            assert!(banks.len() >= 3, "expected >=3 expert banks, found {}", banks.len());
+            assert!(
+                banks.len() >= 3,
+                "expected >=3 expert banks, found {}",
+                banks.len()
+            );
         } else {
-            assert!(banks.is_empty(), "{} carries expert banks but reports no experts",
-                    path.display());
+            assert!(
+                banks.is_empty(),
+                "{} carries expert banks but reports no experts",
+                path.display()
+            );
             assert_eq!(cfg.n_experts, 0);
         }
     }
 
     if moe_seen == 0 {
-        println!("NOT_RUN: no MoE GGUF present on this host; MoE path exercised only by \
+        println!(
+            "NOT_RUN: no MoE GGUF present on this host; MoE path exercised only by \
                   the consistency branch above. Add a model with blk.N.ffn_*_exps.weight \
-                  to run the positive case.");
+                  to run the positive case."
+        );
     }
 }

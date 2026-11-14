@@ -124,18 +124,20 @@ impl ProportionalBudgetPolicy {
         // 1. Host Physical Memory Budget (Invariant I-1: Shared between DRAM and ZRAM)
         let total_host_budget = (host_mem_available as f64 * self.alpha_dram) as usize;
 
-        let (dram_warm_bytes, zram_cool_physical_bytes) = if let Some(dram_override) = explicit_dram_override {
-            let clamped_dram = dram_override.min(total_host_budget.saturating_sub(256 * 1024 * 1024));
-            let remaining = total_host_budget.saturating_sub(clamped_dram);
-            (clamped_dram, remaining)
-        } else {
-            // Golden Ratio geometric split:
-            // dram + (dram * zram_ratio / lz4_ratio) = total_host_budget
-            let divisor = 1.0 + (self.zram_ratio / lz4_compression_ratio);
-            let dram = (total_host_budget as f64 / divisor) as usize;
-            let zram_phys = total_host_budget.saturating_sub(dram);
-            (dram, zram_phys)
-        };
+        let (dram_warm_bytes, zram_cool_physical_bytes) =
+            if let Some(dram_override) = explicit_dram_override {
+                let clamped_dram =
+                    dram_override.min(total_host_budget.saturating_sub(256 * 1024 * 1024));
+                let remaining = total_host_budget.saturating_sub(clamped_dram);
+                (clamped_dram, remaining)
+            } else {
+                // Golden Ratio geometric split:
+                // dram + (dram * zram_ratio / lz4_ratio) = total_host_budget
+                let divisor = 1.0 + (self.zram_ratio / lz4_compression_ratio);
+                let dram = (total_host_budget as f64 / divisor) as usize;
+                let zram_phys = total_host_budget.saturating_sub(dram);
+                (dram, zram_phys)
+            };
 
         let zram_cool_uncompressed_bytes =
             (zram_cool_physical_bytes as f64 * lz4_compression_ratio) as usize;
@@ -216,7 +218,8 @@ mod tests {
         let slot_size = 2 * 1024 * 1024;
 
         let override_dram = 3 * 1024 * 1024 * 1024; // 3 GiB override
-        let budget = policy.calculate_strata_budgets(avail_ram, vram_budget, Some(override_dram), slot_size);
+        let budget =
+            policy.calculate_strata_budgets(avail_ram, vram_budget, Some(override_dram), slot_size);
 
         assert_eq!(budget.dram_warm_bytes, override_dram);
         let total_phys = budget.dram_warm_bytes + budget.zram_cool_physical_bytes;

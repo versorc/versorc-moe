@@ -98,12 +98,12 @@ pub struct GqaAttentionLayer {
     k_norm_name: String,
 
     // Pre-allocated execution scratchpads (Zero Allocations in forward)
-    raw_q_buf: Vec<f32>,   // Holds up to 2 * q_dim when gated Q is active
-    q_buf: Vec<f32>,       // [n_heads * head_dim]
-    k_buf: Vec<f32>,       // [n_kv_heads * head_dim]
-    v_buf: Vec<f32>,       // [n_kv_heads * head_dim]
-    attn_out_buf: Vec<f32>,// [n_heads * head_dim]
-    scores_buf: Vec<f32>,  // [max_seq_len]
+    raw_q_buf: Vec<f32>,    // Holds up to 2 * q_dim when gated Q is active
+    q_buf: Vec<f32>,        // [n_heads * head_dim]
+    k_buf: Vec<f32>,        // [n_kv_heads * head_dim]
+    v_buf: Vec<f32>,        // [n_kv_heads * head_dim]
+    attn_out_buf: Vec<f32>, // [n_heads * head_dim]
+    scores_buf: Vec<f32>,   // [max_seq_len]
 }
 
 impl GqaAttentionLayer {
@@ -147,29 +147,63 @@ impl GqaAttentionLayer {
         let scale = 1.0 / (d_head as f32).sqrt();
 
         // 1. In-place GGUF MatVec for Q, K, V projections from mmapped weights
-        let q_info = reader.tensors.get(&self.q_name).ok_or("Missing attn_q tensor")?;
-        let q_data = reader.get_tensor_data(&self.q_name).ok_or("Missing attn_q data")?;
-        let q_bias = reader.get_tensor_data(&format!("blk.{}.attn_q.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
+        let q_info = reader
+            .tensors
+            .get(&self.q_name)
+            .ok_or("Missing attn_q tensor")?;
+        let q_data = reader
+            .get_tensor_data(&self.q_name)
+            .ok_or("Missing attn_q data")?;
+        let q_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_q.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
 
-        let out_q_len = if q_info.dims.len() >= 2 { q_info.dims[1] as usize } else { q_dim };
+        let out_q_len = if q_info.dims.len() >= 2 {
+            q_info.dims[1] as usize
+        } else {
+            q_dim
+        };
         let target_raw_len = out_q_len.min(self.raw_q_buf.len());
         let __t_qkv = std::time::Instant::now();
-        gguf_matvec_in_place(q_info, q_data, norm_input, &mut self.raw_q_buf[..target_raw_len], q_bias)?;
+        gguf_matvec_in_place(
+            q_info,
+            q_data,
+            norm_input,
+            &mut self.raw_q_buf[..target_raw_len],
+            q_bias,
+        )?;
 
         let has_gate = out_q_len >= 2 * q_dim;
         self.q_buf.copy_from_slice(&self.raw_q_buf[..q_dim]);
 
-        let k_info = reader.tensors.get(&self.k_name).ok_or("Missing attn_k tensor")?;
-        let k_data = reader.get_tensor_data(&self.k_name).ok_or("Missing attn_k data")?;
-        let k_bias = reader.get_tensor_data(&format!("blk.{}.attn_k.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
+        let k_info = reader
+            .tensors
+            .get(&self.k_name)
+            .ok_or("Missing attn_k tensor")?;
+        let k_data = reader
+            .get_tensor_data(&self.k_name)
+            .ok_or("Missing attn_k data")?;
+        let k_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_k.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
         gguf_matvec_in_place(k_info, k_data, norm_input, &mut self.k_buf, k_bias)?;
 
-        let v_info = reader.tensors.get(&self.v_name).ok_or("Missing attn_v tensor")?;
-        let v_data = reader.get_tensor_data(&self.v_name).ok_or("Missing attn_v data")?;
-        let v_bias = reader.get_tensor_data(&format!("blk.{}.attn_v.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
+        let v_info = reader
+            .tensors
+            .get(&self.v_name)
+            .ok_or("Missing attn_v tensor")?;
+        let v_data = reader
+            .get_tensor_data(&self.v_name)
+            .ok_or("Missing attn_v data")?;
+        let v_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_v.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
         gguf_matvec_in_place(v_info, v_data, norm_input, &mut self.v_buf, v_bias)?;
         self.spans.qkv_us += __t_qkv.elapsed().as_secs_f64() * 1e6;
         let __t_core = std::time::Instant::now();
@@ -184,8 +218,11 @@ impl GqaAttentionLayer {
                 if qn_weights.len() >= q_total_dim {
                     let sum_sq: f32 = self.q_buf[..q_total_dim].iter().map(|&x| x * x).sum();
                     let norm_scale = 1.0 / (sum_sq / q_total_dim as f32 + 1e-6).sqrt();
-                    for i in 0..q_total_dim {
-                        self.q_buf[i] = self.q_buf[i] * norm_scale * qn_weights[i];
+                    for (dst, &w) in self.q_buf[..q_total_dim]
+                        .iter_mut()
+                        .zip(&qn_weights[..q_total_dim])
+                    {
+                        *dst = *dst * norm_scale * w;
                     }
                 } else {
                     let norm_dim = qn_weights.len().min(d_head);
@@ -210,8 +247,11 @@ impl GqaAttentionLayer {
                 if kn_weights.len() >= k_total_dim {
                     let sum_sq: f32 = self.k_buf[..k_total_dim].iter().map(|&x| x * x).sum();
                     let norm_scale = 1.0 / (sum_sq / k_total_dim as f32 + 1e-6).sqrt();
-                    for i in 0..k_total_dim {
-                        self.k_buf[i] = self.k_buf[i] * norm_scale * kn_weights[i];
+                    for (dst, &w) in self.k_buf[..k_total_dim]
+                        .iter_mut()
+                        .zip(&kn_weights[..k_total_dim])
+                    {
+                        *dst = *dst * norm_scale * w;
                     }
                 } else {
                     let norm_dim = kn_weights.len().min(d_head);
@@ -286,16 +326,20 @@ impl GqaAttentionLayer {
         // 5. Gated Attention sigmoid gating (when Q was fused with gate)
         if has_gate {
             let gate_slice = &self.raw_q_buf[q_dim..2 * q_dim];
-            for i in 0..q_dim {
-                let g = gate_slice[i];
+            for (out, &g) in self.attn_out_buf[..q_dim].iter_mut().zip(gate_slice) {
                 let sig = 1.0 / (1.0 + (-g).exp());
-                self.attn_out_buf[i] *= sig;
+                *out *= sig;
             }
         }
 
         // 6. Output projection W_O * attn_out_buf -> output_residual
-        let o_info = reader.tensors.get(&self.o_name).ok_or("Missing attn_output tensor")?;
-        let o_data = reader.get_tensor_data(&self.o_name).ok_or("Missing attn_output data")?;
+        let o_info = reader
+            .tensors
+            .get(&self.o_name)
+            .ok_or("Missing attn_output tensor")?;
+        let o_data = reader
+            .get_tensor_data(&self.o_name)
+            .ok_or("Missing attn_output data")?;
         self.spans.core_us += __t_core.elapsed().as_secs_f64() * 1e6;
         let __t_out = std::time::Instant::now();
         gguf_matvec_in_place(o_info, o_data, &self.attn_out_buf, output_residual, None)?;
@@ -306,6 +350,7 @@ impl GqaAttentionLayer {
 
     /// Evaluates batched multi-head GQA forward pass for `batch_size` tokens starting at `start_pos`.
     /// Dequantizes Q, K, V, and O weight matrices ONLY ONCE across the entire batch.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_batch(
         &mut self,
         norm_batch: &[f32],
@@ -330,23 +375,68 @@ impl GqaAttentionLayer {
         let mut attn_out_batch = vec![0.0f32; batch_size * q_dim];
 
         // 1. Batched GEMM for Q, K, V projections
-        let q_info = reader.tensors.get(&self.q_name).ok_or("Missing attn_q tensor")?;
-        let q_data = reader.get_tensor_data(&self.q_name).ok_or("Missing attn_q data")?;
-        let q_bias = reader.get_tensor_data(&format!("blk.{}.attn_q.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
-        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(q_info, q_data, norm_batch, &mut q_batch, batch_size, q_bias)?;
+        let q_info = reader
+            .tensors
+            .get(&self.q_name)
+            .ok_or("Missing attn_q tensor")?;
+        let q_data = reader
+            .get_tensor_data(&self.q_name)
+            .ok_or("Missing attn_q data")?;
+        let q_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_q.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
+        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(
+            q_info,
+            q_data,
+            norm_batch,
+            &mut q_batch,
+            batch_size,
+            q_bias,
+        )?;
 
-        let k_info = reader.tensors.get(&self.k_name).ok_or("Missing attn_k tensor")?;
-        let k_data = reader.get_tensor_data(&self.k_name).ok_or("Missing attn_k data")?;
-        let k_bias = reader.get_tensor_data(&format!("blk.{}.attn_k.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
-        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(k_info, k_data, norm_batch, &mut k_batch, batch_size, k_bias)?;
+        let k_info = reader
+            .tensors
+            .get(&self.k_name)
+            .ok_or("Missing attn_k tensor")?;
+        let k_data = reader
+            .get_tensor_data(&self.k_name)
+            .ok_or("Missing attn_k data")?;
+        let k_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_k.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
+        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(
+            k_info,
+            k_data,
+            norm_batch,
+            &mut k_batch,
+            batch_size,
+            k_bias,
+        )?;
 
-        let v_info = reader.tensors.get(&self.v_name).ok_or("Missing attn_v tensor")?;
-        let v_data = reader.get_tensor_data(&self.v_name).ok_or("Missing attn_v data")?;
-        let v_bias = reader.get_tensor_data(&format!("blk.{}.attn_v.bias", self.layer_idx))
-            .map(|raw| unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4) });
-        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(v_info, v_data, norm_batch, &mut v_batch, batch_size, v_bias)?;
+        let v_info = reader
+            .tensors
+            .get(&self.v_name)
+            .ok_or("Missing attn_v tensor")?;
+        let v_data = reader
+            .get_tensor_data(&self.v_name)
+            .ok_or("Missing attn_v data")?;
+        let v_bias = reader
+            .get_tensor_data(&format!("blk.{}.attn_v.bias", self.layer_idx))
+            .map(|raw| unsafe {
+                std::slice::from_raw_parts(raw.as_ptr() as *const f32, raw.len() / 4)
+            });
+        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(
+            v_info,
+            v_data,
+            norm_batch,
+            &mut v_batch,
+            batch_size,
+            v_bias,
+        )?;
 
         // 2. Causal RoPE, KV-Cache append, and GQA Softmax in L1 Cache
         for b in 0..batch_size {
@@ -361,7 +451,12 @@ impl GqaAttentionLayer {
             }
             for h in 0..n_kv_heads {
                 rope.apply_rope_in_place(&mut k_tok[h * d_head..(h + 1) * d_head], pos);
-                kv_cache.append_kv(h, &k_tok[h * d_head..(h + 1) * d_head], &v_tok[h * d_head..(h + 1) * d_head], pos);
+                kv_cache.append_kv(
+                    h,
+                    &k_tok[h * d_head..(h + 1) * d_head],
+                    &v_tok[h * d_head..(h + 1) * d_head],
+                    pos,
+                );
             }
 
             let seq_len = kv_cache.seq_len;
@@ -400,9 +495,21 @@ impl GqaAttentionLayer {
         }
 
         // 3. Batched Output Projection W_O
-        let o_info = reader.tensors.get(&self.o_name).ok_or("Missing attn_output tensor")?;
-        let o_data = reader.get_tensor_data(&self.o_name).ok_or("Missing attn_output data")?;
-        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(o_info, o_data, &attn_out_batch, output_batch, batch_size, None)?;
+        let o_info = reader
+            .tensors
+            .get(&self.o_name)
+            .ok_or("Missing attn_output tensor")?;
+        let o_data = reader
+            .get_tensor_data(&self.o_name)
+            .ok_or("Missing attn_output data")?;
+        versorc_core::gguf::matvec::gguf_gemm_batched_in_place(
+            o_info,
+            o_data,
+            &attn_out_batch,
+            output_batch,
+            batch_size,
+            None,
+        )?;
 
         Ok(())
     }
@@ -419,14 +526,21 @@ mod tests {
         let norm_before: f32 = v.iter().map(|&x| x * x).sum();
         rope.apply_rope_in_place(&mut v, 5);
         let norm_after: f32 = v.iter().map(|&x| x * x).sum();
-        assert!((norm_before - norm_after).abs() < 1e-4, "RoPE must preserve vector Euclidean norm");
+        assert!(
+            (norm_before - norm_after).abs() < 1e-4,
+            "RoPE must preserve vector Euclidean norm"
+        );
     }
 
     #[test]
     fn test_real_qwen1_5b_gqa_layer() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        let target_path = if std::path::Path::new(path).exists() { path } else { fallback_path };
+        let target_path = if std::path::Path::new(path).exists() {
+            path
+        } else {
+            fallback_path
+        };
 
         if let Ok(reader) = GgufMmapTensorReader::open(target_path) {
             let config = GqaConfig {
@@ -439,16 +553,24 @@ mod tests {
             };
             let mut layer = GqaAttentionLayer::new(0, config.clone());
             let rope = RoPeTable::new(config.head_dim, config.max_seq_len, config.rope_theta);
-            let mut kv_layer = KvLayerCache::new(config.n_kv_heads, config.head_dim, config.max_seq_len, 4);
+            let mut kv_layer =
+                KvLayerCache::new(config.n_kv_heads, config.head_dim, config.max_seq_len, 4);
 
             let input = vec![0.02f32; 1536];
             let mut out = vec![0.0f32; 1536];
 
             let res = layer.forward(&input, 0, &rope, &mut kv_layer, &reader, &mut out);
-            assert!(res.is_ok(), "GQA forward layer must succeed: {:?}", res.err());
+            assert!(
+                res.is_ok(),
+                "GQA forward layer must succeed: {:?}",
+                res.err()
+            );
             assert_eq!(kv_layer.seq_len, 1);
             let sum: f32 = out.iter().map(|&x| x.abs()).sum();
-            assert!(sum > 0.0, "Output residual must contain valid non-zero values");
+            assert!(
+                sum > 0.0,
+                "Output residual must contain valid non-zero values"
+            );
         }
     }
 }

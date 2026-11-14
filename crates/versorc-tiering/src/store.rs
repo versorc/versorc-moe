@@ -81,7 +81,9 @@ pub struct GgufDirectBackingReader {
 }
 
 impl GgufDirectBackingReader {
-    /// Safety: caller guarantees `ptr` points to a valid readable byte range of length `len`
+    /// # Safety
+    ///
+    /// Caller guarantees `ptr` points to a valid readable byte range of length `len`
     /// that remains mapped for the lifetime of this reader.
     pub unsafe fn from_raw_mmap(ptr: *const u8, len: usize) -> Self {
         Self {
@@ -154,11 +156,9 @@ impl IoUringNvmeDirectReader {
             ));
         }
 
-        let file_len = std::fs::metadata(&path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
-        let ring = IoUring::new(queue_depth.max(16).min(1024))
+        let ring = IoUring::new(queue_depth.clamp(16, 1024))
             .map_err(|e| format!("io_uring_queue_init failed: {}", e))?;
 
         Ok(Self {
@@ -202,8 +202,8 @@ impl IoUringNvmeDirectReader {
             let mut completed = 0;
             let mut err = None;
             {
-                let mut cq = ring.completion();
-                while let Some(cqe) = cq.next() {
+                let cq = ring.completion();
+                for cqe in cq {
                     if cqe.result() < 0 {
                         err = Some(format!(
                             "io_uring batch read error: errno {}",
@@ -342,7 +342,11 @@ impl ArenaSlotTable {
         }
 
         // First-fit search in reclaimed regions
-        if let Some(idx) = self.free_regions.iter().position(|&(_, r_len)| r_len >= len) {
+        if let Some(idx) = self
+            .free_regions
+            .iter()
+            .position(|&(_, r_len)| r_len >= len)
+        {
             let (off, r_len) = self.free_regions.swap_remove(idx);
             if r_len > len {
                 self.free_regions.push((off + len, r_len - len));
@@ -471,9 +475,7 @@ impl PhysicalTierStore {
             AtomicU64::new(0), // P2P: unmeasured
         ]);
 
-        let lfu_cache = Cache::builder()
-            .max_capacity(u64::MAX / 2)
-            .build();
+        let lfu_cache = Cache::builder().max_capacity(u64::MAX / 2).build();
 
         Ok(Self {
             vram_arena,
@@ -557,9 +559,17 @@ impl PhysicalTierStore {
 
         // 2. Cascade-evict oldest DRAM blocks if needed
         let effective_dram_cap = self.dynamic_dram_capacity_bytes.load(Ordering::Relaxed);
-        let cap = if effective_dram_cap > 0 { effective_dram_cap } else { self.dram_capacity_bytes };
+        let cap = if effective_dram_cap > 0 {
+            effective_dram_cap
+        } else {
+            self.dram_capacity_bytes
+        };
         let effective_zram_cap = self.dynamic_zram_capacity_bytes.load(Ordering::Relaxed);
-        let zram_cap = if effective_zram_cap > 0 { effective_zram_cap } else { self.zram_capacity_bytes };
+        let zram_cap = if effective_zram_cap > 0 {
+            effective_zram_cap
+        } else {
+            self.zram_capacity_bytes
+        };
 
         while self.dram_bytes_used.load(Ordering::Relaxed) + raw_len > cap {
             let evict_id_opt = { self.dram_fifo.write().pop_front() };
@@ -570,7 +580,7 @@ impl PhysicalTierStore {
                 if zram_cap == 0 || self.zram_bytes_used.load(Ordering::Relaxed) >= zram_cap {
                     let _ = self.demote_block(evict_id, MemoryTier::NvmeCold);
                 } else {
-                    if let Err(_) = self.force_evict_to_zram(evict_id) {
+                    if self.force_evict_to_zram(evict_id).is_err() {
                         let _ = self.demote_block(evict_id, MemoryTier::NvmeCold);
                     }
                 }
@@ -603,7 +613,8 @@ impl PhysicalTierStore {
             if let Some(ref vram) = self.vram_arena {
                 let current_slots = self.vram_slots.read().len();
                 if current_slots < vram.total_slots {
-                    let slot_idx = (self.vram_next_slot.fetch_add(1, Ordering::Relaxed) as usize) % vram.total_slots;
+                    let slot_idx = (self.vram_next_slot.fetch_add(1, Ordering::Relaxed) as usize)
+                        % vram.total_slots;
                     if let Ok(()) = vram.write_slot(slot_idx, raw) {
                         self.vram_slots.write().insert(id, slot_idx as u32);
                         self.secondary_store.write().insert(
@@ -642,10 +653,9 @@ impl PhysicalTierStore {
         if let Some(first) = extents.first() {
             self.nvme_offsets.write().insert(desc.id, first.offset);
         }
-        self.secondary_store.write().insert(
-            desc.id,
-            PhysicalLocation::NvmeMmap { extents },
-        );
+        self.secondary_store
+            .write()
+            .insert(desc.id, PhysicalLocation::NvmeMmap { extents });
         Ok(())
     }
 
@@ -694,7 +704,8 @@ impl PhysicalTierStore {
         match target_tier {
             MemoryTier::VramHot => {
                 if let Some(ref vram) = self.vram_arena {
-                    let slot_idx = (self.vram_next_slot.fetch_add(1, Ordering::Relaxed) as usize) % vram.total_slots;
+                    let slot_idx = (self.vram_next_slot.fetch_add(1, Ordering::Relaxed) as usize)
+                        % vram.total_slots;
                     vram.write_slot(slot_idx, raw_bytes)?;
                     self.vram_slots.write().insert(desc.id, slot_idx as u32);
                     self.secondary_store.write().insert(
@@ -720,14 +731,35 @@ impl PhysicalTierStore {
                     let mut fifo = self.zram_fifo.write();
 
                     // Cascade to NVMe if ZRAM capacity would be breached
-                    while self.zram_bytes_used.load(Ordering::Relaxed) + comp_len > self.zram_capacity_bytes && !fifo.is_empty() {
+                    while self.zram_bytes_used.load(Ordering::Relaxed) + comp_len
+                        > self.zram_capacity_bytes
+                        && !fifo.is_empty()
+                    {
                         if let Some(ev_id) = fifo.pop_front() {
-                            if let Some(PhysicalLocation::ZramCompressed { compressed: ev_c, raw_len: ev_r }) = sec.remove(&ev_id) {
-                                self.zram_bytes_used.fetch_sub(ev_c.len(), Ordering::Relaxed);
-                                let exts = self.nvme_extents.read().get(&ev_id).cloned().unwrap_or_else(|| {
-                                    let off = self.nvme_offsets.read().get(&ev_id).copied().unwrap_or(0);
-                                    vec![NvmeExtent { offset: off, len: ev_r }]
-                                });
+                            if let Some(PhysicalLocation::ZramCompressed {
+                                compressed: ev_c,
+                                raw_len: ev_r,
+                            }) = sec.remove(&ev_id)
+                            {
+                                self.zram_bytes_used
+                                    .fetch_sub(ev_c.len(), Ordering::Relaxed);
+                                let exts = self
+                                    .nvme_extents
+                                    .read()
+                                    .get(&ev_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        let off = self
+                                            .nvme_offsets
+                                            .read()
+                                            .get(&ev_id)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        vec![NvmeExtent {
+                                            offset: off,
+                                            len: ev_r,
+                                        }]
+                                    });
                                 if let Some(ref b) = self.nvme_backing {
                                     for ext in &exts {
                                         b.advise_evict_nvme_range(ext.offset, ext.len);
@@ -751,10 +783,9 @@ impl PhysicalTierStore {
                 }
             }
             MemoryTier::NvmeCold | MemoryTier::RemotePeer => {
-                self.secondary_store.write().insert(
-                    desc.id,
-                    PhysicalLocation::NvmeMmap { extents },
-                );
+                self.secondary_store
+                    .write()
+                    .insert(desc.id, PhysicalLocation::NvmeMmap { extents });
             }
         }
         Ok(())
@@ -876,7 +907,10 @@ impl PhysicalTierStore {
                         ));
                     }
                 }
-                PhysicalLocation::ZramCompressed { compressed, raw_len } => {
+                PhysicalLocation::ZramCompressed {
+                    compressed,
+                    raw_len,
+                } => {
                     let decompressed_len = raw_len;
                     if out_buffer.len() < decompressed_len {
                         return Err(format!(
@@ -914,8 +948,10 @@ impl PhysicalTierStore {
 
                     // Adjust zram usage and clean zram_fifo
                     self.zram_fifo.write().retain(|&x| x != id);
-                    self.zram_bytes_used.fetch_sub(compressed.len(), Ordering::Relaxed);
-                    self.bytes_decompressed_lz4.fetch_add(decompressed_len as u64, Ordering::Relaxed);
+                    self.zram_bytes_used
+                        .fetch_sub(compressed.len(), Ordering::Relaxed);
+                    self.bytes_decompressed_lz4
+                        .fetch_add(decompressed_len as u64, Ordering::Relaxed);
                     self.hits_zram_cool.fetch_add(1, Ordering::Relaxed);
                     self.record_tier_latency(MemoryTier::ZramCool, t0.elapsed());
                     return Ok(decompressed_len);
@@ -937,7 +973,11 @@ impl PhysicalTierStore {
                     }
                     let mut cursor = 0;
                     for ext in &extents {
-                        backing.read_nvme_range(ext.offset, ext.len, &mut out_buffer[cursor..cursor + ext.len])?;
+                        backing.read_nvme_range(
+                            ext.offset,
+                            ext.len,
+                            &mut out_buffer[cursor..cursor + ext.len],
+                        )?;
                         cursor += ext.len;
                     }
 
@@ -957,7 +997,8 @@ impl PhysicalTierStore {
                     // Re-admit promoted block into Tier 0 (VRAM) or Tier 1 (DRAM THP Arena)
                     self.promote_or_admit(id, &out_buffer[..total_len]);
 
-                    self.bytes_read_nvme.fetch_add(total_len as u64, Ordering::Relaxed);
+                    self.bytes_read_nvme
+                        .fetch_add(total_len as u64, Ordering::Relaxed);
                     self.hits_nvme_cold.fetch_add(1, Ordering::Relaxed);
                     self.record_tier_latency(MemoryTier::NvmeCold, t0.elapsed());
                     return Ok(total_len);
@@ -991,7 +1032,10 @@ impl PhysicalTierStore {
                         self.record_tier_latency(MemoryTier::DramWarm, t0.elapsed());
                         return Ok(len);
                     }
-                    return Err(format!("No backing reader available for DramMmap block {:?}", id));
+                    return Err(format!(
+                        "No backing reader available for DramMmap block {:?}",
+                        id
+                    ));
                 }
             }
         }
@@ -1009,11 +1053,16 @@ impl PhysicalTierStore {
                 }
                 let mut cursor = 0;
                 for ext in &extents {
-                    backing.read_nvme_range(ext.offset, ext.len, &mut out_buffer[cursor..cursor + ext.len])?;
+                    backing.read_nvme_range(
+                        ext.offset,
+                        ext.len,
+                        &mut out_buffer[cursor..cursor + ext.len],
+                    )?;
                     cursor += ext.len;
                 }
                 self.promote_or_admit(id, &out_buffer[..total_len]);
-                self.bytes_read_nvme.fetch_add(total_len as u64, Ordering::Relaxed);
+                self.bytes_read_nvme
+                    .fetch_add(total_len as u64, Ordering::Relaxed);
                 self.hits_nvme_cold.fetch_add(1, Ordering::Relaxed);
                 self.record_tier_latency(MemoryTier::NvmeCold, t0.elapsed());
                 return Ok(total_len);
@@ -1032,7 +1081,9 @@ impl PhysicalTierStore {
         if let Some(loc) = sec.get(id) {
             return match loc {
                 PhysicalLocation::VramSlot { .. } => Some(MemoryTier::VramHot),
-                PhysicalLocation::DramThp { .. } | PhysicalLocation::DramMmap { .. } => Some(MemoryTier::DramWarm),
+                PhysicalLocation::DramThp { .. } | PhysicalLocation::DramMmap { .. } => {
+                    Some(MemoryTier::DramWarm)
+                }
                 PhysicalLocation::ZramCompressed { .. } => Some(MemoryTier::ZramCool),
                 PhysicalLocation::NvmeMmap { .. } => Some(MemoryTier::NvmeCold),
             };
@@ -1084,12 +1135,19 @@ impl PhysicalTierStore {
 
     /// Explicitly forces eviction of a resident block from Tier 1 (DRAM) into Tier 2 (LZ4 compressed RAM).
     pub fn force_evict_to_zram(&self, id: BlockId) -> Result<(), String> {
-        let raw_bytes_vec: Option<Vec<u8>> = if let Some(&(offset, len)) = self.slot_table.read().active_slots.get(&id) {
-            let arena = self.dram_arena.read();
-            arena.slice(offset, len).ok().map(|s| s.to_vec())
-        } else {
-            self.lfu_cache.get(&id).and_then(|a| if a.is_empty() { None } else { Some((*a).clone()) })
-        };
+        let raw_bytes_vec: Option<Vec<u8>> =
+            if let Some(&(offset, len)) = self.slot_table.read().active_slots.get(&id) {
+                let arena = self.dram_arena.read();
+                arena.slice(offset, len).ok().map(|s| s.to_vec())
+            } else {
+                self.lfu_cache.get(&id).and_then(|a| {
+                    if a.is_empty() {
+                        None
+                    } else {
+                        Some((*a).clone())
+                    }
+                })
+            };
 
         if let Some(arc) = raw_bytes_vec {
             let compressed = lz4_flex::compress_prepend_size(&arc);
@@ -1098,9 +1156,11 @@ impl PhysicalTierStore {
 
             self.lfu_cache.invalidate(&id);
             if let Some((slot_offset, slot_len)) = self.slot_table.write().release(&id) {
-                self.dram_arena
-                    .read()
-                    .apply_cooling_advice(slot_offset, slot_len, MemoryTier::ZramCool);
+                self.dram_arena.read().apply_cooling_advice(
+                    slot_offset,
+                    slot_len,
+                    MemoryTier::ZramCool,
+                );
             }
             self.dram_bytes_used.fetch_sub(raw_len, Ordering::Relaxed);
 
@@ -1108,27 +1168,41 @@ impl PhysicalTierStore {
                 let mut sec = self.secondary_store.write();
                 let mut fifo = self.zram_fifo.write();
 
-                while self.zram_bytes_used.load(Ordering::Relaxed) + comp_len > self.zram_capacity_bytes && !fifo.is_empty() {
+                while self.zram_bytes_used.load(Ordering::Relaxed) + comp_len
+                    > self.zram_capacity_bytes
+                    && !fifo.is_empty()
+                {
                     if let Some(evict_id) = fifo.pop_front() {
                         if let Some(PhysicalLocation::ZramCompressed {
                             compressed: ev_comp,
                             raw_len: ev_raw,
                         }) = sec.remove(&evict_id)
                         {
-                            self.zram_bytes_used.fetch_sub(ev_comp.len(), Ordering::Relaxed);
-                            let exts = self.nvme_extents.read().get(&evict_id).cloned().unwrap_or_else(|| {
-                                let nvme_off = self.nvme_offsets.read().get(&evict_id).copied().unwrap_or(0);
-                                vec![NvmeExtent { offset: nvme_off, len: ev_raw }]
-                            });
+                            self.zram_bytes_used
+                                .fetch_sub(ev_comp.len(), Ordering::Relaxed);
+                            let exts = self
+                                .nvme_extents
+                                .read()
+                                .get(&evict_id)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    let nvme_off = self
+                                        .nvme_offsets
+                                        .read()
+                                        .get(&evict_id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    vec![NvmeExtent {
+                                        offset: nvme_off,
+                                        len: ev_raw,
+                                    }]
+                                });
                             if let Some(ref b) = self.nvme_backing {
                                 for ext in &exts {
                                     b.advise_evict_nvme_range(ext.offset, ext.len);
                                 }
                             }
-                            sec.insert(
-                                evict_id,
-                                PhysicalLocation::NvmeMmap { extents: exts },
-                            );
+                            sec.insert(evict_id, PhysicalLocation::NvmeMmap { extents: exts });
                             self.demotions_to_nvme.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -1160,18 +1234,24 @@ impl PhysicalTierStore {
         match target {
             MemoryTier::DramWarm => Ok(()),
             MemoryTier::ZramCool => {
-                if let Err(_) = self.force_evict_to_zram(id) {
+                if self.force_evict_to_zram(id).is_err() {
                     return self.demote_block(id, MemoryTier::NvmeCold);
                 }
                 Ok(())
             }
             MemoryTier::NvmeCold => {
-                let slot_len = self.slot_table.write().release(&id).map(|(_, len)| len).unwrap_or(0);
+                let slot_len = self
+                    .slot_table
+                    .write()
+                    .release(&id)
+                    .map(|(_, len)| len)
+                    .unwrap_or(0);
                 let arc_len = self.lfu_cache.get(&id).map(|a| a.len()).unwrap_or(0);
                 self.lfu_cache.invalidate(&id);
                 let raw_len_sub = if slot_len > 0 { slot_len } else { arc_len };
                 if raw_len_sub > 0 {
-                    self.dram_bytes_used.fetch_sub(raw_len_sub, Ordering::Relaxed);
+                    self.dram_bytes_used
+                        .fetch_sub(raw_len_sub, Ordering::Relaxed);
                 }
 
                 let raw_len = self
@@ -1180,10 +1260,18 @@ impl PhysicalTierStore {
                     .get(&id)
                     .map(|d| d.total_bytes() as usize)
                     .unwrap_or(raw_len_sub);
-                let exts = self.nvme_extents.read().get(&id).cloned().unwrap_or_else(|| {
-                    let nvme_off = self.nvme_offsets.read().get(&id).copied().unwrap_or(0);
-                    vec![NvmeExtent { offset: nvme_off, len: raw_len }]
-                });
+                let exts = self
+                    .nvme_extents
+                    .read()
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let nvme_off = self.nvme_offsets.read().get(&id).copied().unwrap_or(0);
+                        vec![NvmeExtent {
+                            offset: nvme_off,
+                            len: raw_len,
+                        }]
+                    });
 
                 if let Some(ref backing) = self.nvme_backing {
                     for ext in &exts {
@@ -1194,15 +1282,15 @@ impl PhysicalTierStore {
                 if let Some(PhysicalLocation::ZramCompressed { compressed, .. }) =
                     self.secondary_store.write().remove(&id)
                 {
-                    self.zram_bytes_used.fetch_sub(compressed.len(), Ordering::Relaxed);
+                    self.zram_bytes_used
+                        .fetch_sub(compressed.len(), Ordering::Relaxed);
                     let mut fifo = self.zram_fifo.write();
                     fifo.retain(|&x| x != id);
                 }
 
-                self.secondary_store.write().insert(
-                    id,
-                    PhysicalLocation::NvmeMmap { extents: exts },
-                );
+                self.secondary_store
+                    .write()
+                    .insert(id, PhysicalLocation::NvmeMmap { extents: exts });
                 self.demotions_to_nvme.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -1228,7 +1316,12 @@ impl PhysicalTierStore {
         backing: &InMemoryBackingReader,
         id: BlockId,
     ) -> Result<(), String> {
-        let off = self.nvme_offsets.read().get(&id).copied().ok_or("no offset")?;
+        let off = self
+            .nvme_offsets
+            .read()
+            .get(&id)
+            .copied()
+            .ok_or("no offset")?;
         let mut lock = backing.data.write();
         if (off as usize) < lock.len() {
             lock[off as usize] ^= 0xFF;
@@ -1286,7 +1379,10 @@ impl PhysicalTierStore {
 
     /// Total capacity in bytes of Tier 0 VRAM hot arena.
     pub fn vram_capacity_bytes(&self) -> usize {
-        self.vram_arena.as_ref().map(|v| v.capacity_bytes).unwrap_or(0)
+        self.vram_arena
+            .as_ref()
+            .map(|v| v.capacity_bytes)
+            .unwrap_or(0)
     }
 
     /// Number of blocks currently demoted to Tier 3 NVMe disk backing.
@@ -1337,7 +1433,8 @@ impl PhysicalTierStore {
 
     /// Controls whether native GPU compute shader execution is active for VRAM-resident experts.
     pub fn set_gpu_compute_shader_ready(&self, ready: bool) {
-        self.gpu_compute_shader_ready.store(ready, Ordering::Relaxed);
+        self.gpu_compute_shader_ready
+            .store(ready, Ordering::Relaxed);
     }
 
     /// Returns whether native GPU compute shader execution is active.
@@ -1348,10 +1445,12 @@ impl PhysicalTierStore {
     /// Updates dynamic capacities with hysteresis from ProportionalBudgetPolicy.
     pub fn update_dynamic_capacities(&self, dram_bytes: usize, zram_bytes: usize) {
         if dram_bytes > 0 {
-            self.dynamic_dram_capacity_bytes.store(dram_bytes, Ordering::Relaxed);
+            self.dynamic_dram_capacity_bytes
+                .store(dram_bytes, Ordering::Relaxed);
         }
         if zram_bytes > 0 {
-            self.dynamic_zram_capacity_bytes.store(zram_bytes, Ordering::Relaxed);
+            self.dynamic_zram_capacity_bytes
+                .store(zram_bytes, Ordering::Relaxed);
         }
     }
 

@@ -51,7 +51,9 @@ pub fn run_puf_resonance_audit(num_pairs: usize) -> Result<PufResonanceAuditRepo
         }
 
         let norm_u = u.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
-        for x in u.iter_mut() { *x /= norm_u; }
+        for x in u.iter_mut() {
+            *x /= norm_u;
+        }
 
         let dot_zu: f32 = z.iter().zip(u.iter()).map(|(&a, &b)| a * b).sum();
         let mut u_perp = vec![0.0f32; d_model];
@@ -59,7 +61,9 @@ pub fn run_puf_resonance_audit(num_pairs: usize) -> Result<PufResonanceAuditRepo
             u_perp[j] = z[j] - dot_zu * u[j];
         }
         let norm_perp = u_perp.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
-        for x in u_perp.iter_mut() { *x /= norm_perp; }
+        for x in u_perp.iter_mut() {
+            *x /= norm_perp;
+        }
 
         let mut v = vec![0.0f32; d_model];
         for j in 0..d_model {
@@ -78,24 +82,37 @@ pub fn run_puf_resonance_audit(num_pairs: usize) -> Result<PufResonanceAuditRepo
 
     // 2. Compare Integer Seed Signatures vs Geometric Centroid Signatures
     let mut activation = vec![0.0f32; d_model];
-    for j in 0..d_model {
-        activation[j] = ((j + 1) as f32 * 0.137).sin();
+    for (j, slot) in activation.iter_mut().enumerate() {
+        *slot = ((j + 1) as f32 * 0.137).sin();
     }
-    let norm_act = activation.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
-    for x in activation.iter_mut() { *x /= norm_act; }
+    let norm_act = activation
+        .iter()
+        .map(|&x| x * x)
+        .sum::<f32>()
+        .sqrt()
+        .max(1e-8);
+    for x in activation.iter_mut() {
+        *x /= norm_act;
+    }
     let puf_query = puf.synthesize_from_f32(&activation, 0.0);
 
     // Create an orthogonal vector to activation for spanning centroids
     let mut perp = vec![0.0f32; d_model];
-    for j in 0..d_model {
-        perp[j] = ((j + 3) as f32 * 0.293).cos();
+    for (j, slot) in perp.iter_mut().enumerate() {
+        *slot = ((j + 3) as f32 * 0.293).cos();
     }
-    let dot_pa: f32 = perp.iter().zip(activation.iter()).map(|(&a, &b)| a * b).sum();
+    let dot_pa: f32 = perp
+        .iter()
+        .zip(activation.iter())
+        .map(|(&a, &b)| a * b)
+        .sum();
     for j in 0..d_model {
         perp[j] -= dot_pa * activation[j];
     }
     let norm_perp = perp.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
-    for x in perp.iter_mut() { *x /= norm_perp; }
+    for x in perp.iter_mut() {
+        *x /= norm_perp;
+    }
 
     for i in 0..n {
         let theta = (i as f32 / n as f32) * PI;
@@ -126,7 +143,11 @@ pub fn run_puf_resonance_audit(num_pairs: usize) -> Result<PufResonanceAuditRepo
         // Bidirectional / Asymmetric: |f - 128| (deviation from orthogonality equator)
         let r_bi = (f_cent as i32 - 128).unsigned_abs() as f32;
 
-        let dot_prod: f32 = activation.iter().zip(centroid.iter()).map(|(&a, &b)| a * b).sum();
+        let dot_prod: f32 = activation
+            .iter()
+            .zip(centroid.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
         let true_energy = dot_prod.abs();
 
         energies.push(true_energy);
@@ -136,29 +157,49 @@ pub fn run_puf_resonance_audit(num_pairs: usize) -> Result<PufResonanceAuditRepo
 
     // Standard deviation of frictions
     let mean_f_int = integer_seed_frictions.iter().sum::<f32>() / n as f32;
-    let var_int = integer_seed_frictions.iter().map(|&x| (x - mean_f_int).powi(2)).sum::<f32>() / n as f32;
+    let var_int = integer_seed_frictions
+        .iter()
+        .map(|&x| (x - mean_f_int).powi(2))
+        .sum::<f32>()
+        / n as f32;
     let std_int = var_int.sqrt();
 
     let mean_f_cent = centroid_frictions.iter().sum::<f32>() / n as f32;
-    let var_cent = centroid_frictions.iter().map(|&x| (x - mean_f_cent).powi(2)).sum::<f32>() / n as f32;
+    let var_cent = centroid_frictions
+        .iter()
+        .map(|&x| (x - mean_f_cent).powi(2))
+        .sum::<f32>()
+        / n as f32;
     let std_cent = var_cent.sqrt();
 
     // Spearman rank correlation between bidirectional resonance and true energy
-    let mut pairs: Vec<(f32, f32)> = bidir_resonances.iter().cloned().zip(energies.iter().cloned()).collect();
+    let mut pairs: Vec<(f32, f32)> = bidir_resonances
+        .iter()
+        .cloned()
+        .zip(energies.iter().cloned())
+        .collect();
     pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut rank_r = vec![0.0f32; n];
     for (idx, _) in pairs.iter().enumerate() {
         rank_r[idx] = idx as f32;
     }
 
-    let mut indexed_e: Vec<(usize, f32)> = pairs.iter().enumerate().map(|(idx, p)| (idx, p.1)).collect();
+    let mut indexed_e: Vec<(usize, f32)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (idx, p.1))
+        .collect();
     indexed_e.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut rank_e = vec![0.0f32; n];
     for (rank, &(orig_idx, _)) in indexed_e.iter().enumerate() {
         rank_e[orig_idx] = rank as f32;
     }
 
-    let d_sq_sum: f32 = rank_r.iter().zip(rank_e.iter()).map(|(&r, &e)| (r - e).powi(2)).sum();
+    let d_sq_sum: f32 = rank_r
+        .iter()
+        .zip(rank_e.iter())
+        .map(|(&r, &e)| (r - e).powi(2))
+        .sum();
     let spearman = 1.0 - (6.0 * d_sq_sum) / (n as f32 * (n as f32 * n as f32 - 1.0));
 
     let mean_bi_capture = bidir_resonances.iter().sum::<f32>() / n as f32;

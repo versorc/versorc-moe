@@ -6,7 +6,10 @@ const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]
 fn slru_native_pool_telemetry() {
-    if !Path::new(G).exists() { eprintln!("SKIP"); return; }
+    if !Path::new(G).exists() {
+        eprintln!("SKIP");
+        return;
+    }
     for prompt in ["def add(a, b):", "The capital of France is"] {
         let mut m = DeepSeekModel::open(G, 256, true).expect("open");
         let st = m.generate(prompt, 16).expect("gen");
@@ -18,6 +21,9 @@ fn slru_native_pool_telemetry() {
         );
         println!("  text {:?}", st.text);
         assert!(!st.text.trim().is_empty());
-        assert!(m.pool_hits + m.pool_fetches > 0, "pool never recorded an activation");
+        assert!(
+            m.pool_hits + m.pool_fetches > 0,
+            "pool never recorded an activation"
+        );
     }
 }

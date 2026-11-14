@@ -64,9 +64,9 @@ impl E8LatticeCodebook {
         if sum_f % 2 != 0 {
             let mut max_err_idx = 0;
             let mut max_err = errors[0];
-            for i in 1..E8_DIMENSION {
-                if errors[i] > max_err {
-                    max_err = errors[i];
+            for (i, &err) in errors.iter().enumerate().skip(1) {
+                if err > max_err {
+                    max_err = err;
                     max_err_idx = i;
                 }
             }
@@ -118,7 +118,11 @@ impl E8LatticeCodebook {
 
     /// Quantizes a continuous R^8 vector to a 16-bit E8 lattice code
     pub fn encode_e8(&self, x: &[f32; E8_DIMENSION], global_scale: f32) -> u16 {
-        let inv_scale = if global_scale > 1e-6 { 1.0 / global_scale } else { 1.0 };
+        let inv_scale = if global_scale > 1e-6 {
+            1.0 / global_scale
+        } else {
+            1.0
+        };
         let mut scaled_x = [0.0f32; E8_DIMENSION];
         for i in 0..E8_DIMENSION {
             scaled_x[i] = x[i] * inv_scale;
@@ -132,8 +136,8 @@ impl E8LatticeCodebook {
         for c in 0..E8_NUM_CENTROIDS {
             let offset = c * E8_DIMENSION;
             let mut dist = 0.0f32;
-            for d in 0..E8_DIMENSION {
-                let diff = e8_pt[d] - (self.table[offset + d] as f32);
+            for (d, &pt_val) in e8_pt.iter().enumerate() {
+                let diff = pt_val - (self.table[offset + d] as f32);
                 dist += diff * diff;
             }
             if dist < best_dist {
@@ -154,15 +158,20 @@ impl E8LatticeCodebook {
         let offset = centroid_idx * E8_DIMENSION;
 
         let mut output = [0.0f32; E8_DIMENSION];
-        for d in 0..E8_DIMENSION {
-            output[d] = (self.table[offset + d] as f32) * sub_scale;
+        for (d, slot) in output.iter_mut().enumerate() {
+            *slot = (self.table[offset + d] as f32) * sub_scale;
         }
 
         output
     }
 
     /// Fast batch decompression of a 256-weight block (32 16-bit codes)
-    pub fn decode_block_256(&self, codes: &[u16; 32], global_scale: f32, out_block: &mut [f32; 256]) {
+    pub fn decode_block_256(
+        &self,
+        codes: &[u16; 32],
+        global_scale: f32,
+        out_block: &mut [f32; 256],
+    ) {
         for (i, &code) in codes.iter().enumerate() {
             let vec8 = self.decode_e8(code, global_scale);
             let out_idx = i * 8;
@@ -225,13 +234,13 @@ impl E8LatticeCodebook {
         let mut min_abs_idx = 0;
         let mut min_abs = e8_pt[0].abs();
 
-        for d in 0..7 {
-            if e8_pt[d] < 0.0 {
+        for (d, &val) in e8_pt.iter().enumerate().take(7) {
+            if val < 0.0 {
                 idx |= 1 << d;
                 parity ^= 1;
             }
-            if e8_pt[d].abs() < min_abs {
-                min_abs = e8_pt[d].abs();
+            if val.abs() < min_abs {
+                min_abs = val.abs();
                 min_abs_idx = d;
             }
         }
@@ -327,13 +336,21 @@ mod tests {
 
         for i in 0..E8_DIMENSION {
             let err = (x[i] - reconstructed[i]).abs();
-            assert!(err < 1.0, "Reconstruction error too high at index {}: original={}, reconstructed={}", i, x[i], reconstructed[i]);
+            assert!(
+                err < 1.0,
+                "Reconstruction error too high at index {}: original={}, reconstructed={}",
+                i,
+                x[i],
+                reconstructed[i]
+            );
         }
     }
 
     #[test]
     fn test_e8_quantization_realistic_weights() {
-        let x = [0.012f32, -0.008, 0.015, -0.003, 0.007, -0.011, 0.002, -0.006];
+        let x = [
+            0.012f32, -0.008, 0.015, -0.003, 0.007, -0.011, 0.002, -0.006,
+        ];
         let rms = (x.iter().map(|&v| v * v).sum::<f32>() / 8.0).sqrt();
         let scale = rms * 2.0;
         let nibbles = E8LatticeCodebook::project_and_encode_to_nibbles(&x, scale);
@@ -349,6 +366,10 @@ mod tests {
     fn test_l1d_codebook_cache_alignment() {
         let codebook = E8LatticeCodebook::new();
         let ptr = codebook.table.as_ptr() as usize;
-        assert_eq!(ptr % 64, 0, "E8LatticeCodebook table must be aligned to 64-byte L1d cache line");
+        assert_eq!(
+            ptr % 64,
+            0,
+            "E8LatticeCodebook table must be aligned to 64-byte L1d cache line"
+        );
     }
 }

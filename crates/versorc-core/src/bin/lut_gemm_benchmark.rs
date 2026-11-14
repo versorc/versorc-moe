@@ -6,8 +6,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 use versorc_core::math::{
-    E8LatticeCodebook, LshSignRouter, SubvectorLut,
-    maddness_lut_gemm_block_avx2, E8_CODEBOOK_SIZE,
+    maddness_lut_gemm_block_avx2, E8LatticeCodebook, LshSignRouter, SubvectorLut, E8_CODEBOOK_SIZE,
 };
 
 fn main() {
@@ -44,9 +43,18 @@ fn main() {
 
     let active_ratio = (last_selected_count as f64) / (NUM_CLUSTERS as f64) * 100.0;
     println!("    - Total Clusters per Layer:       {}", NUM_CLUSTERS);
-    println!("    - Active Filtered Clusters:       {} ({:.1}% activation)", last_selected_count, active_ratio);
-    println!("    - LSH Routing Latency:            {:.2} ns / layer (1-cycle POPCNT)", lsh_latency_ns);
-    println!("    - FFN Computation Bypassed:       {:.1}% bypassed", 100.0 - active_ratio);
+    println!(
+        "    - Active Filtered Clusters:       {} ({:.1}% activation)",
+        last_selected_count, active_ratio
+    );
+    println!(
+        "    - LSH Routing Latency:            {:.2} ns / layer (1-cycle POPCNT)",
+        lsh_latency_ns
+    );
+    println!(
+        "    - FFN Computation Bypassed:       {:.1}% bypassed",
+        100.0 - active_ratio
+    );
     println!("    [PASS] LSH filtering isolates active neurons in <1 us.\n");
 
     // ========================================================================
@@ -57,11 +65,24 @@ fn main() {
     println!("-------------------------------------------------------------------------------");
     let e8_codebook = E8LatticeCodebook::new();
     let table_ptr = e8_codebook.table.as_ptr() as usize;
-    let is_aligned = table_ptr % 64 == 0;
+    let is_aligned = table_ptr.is_multiple_of(64);
 
-    println!("    - E8P Codebook Size:              {} bytes (1.00 KiB exact)", E8_CODEBOOK_SIZE);
-    println!("    - Memory Alignment:               {} bytes ({})", 64, if is_aligned { "ALIGNED TO L1d LINE" } else { "NOT ALIGNED" });
-    println!("    - L1d Cache Footprint (Zen 4):    3.1% of available 32 KB (zero cache thrashing)");
+    println!(
+        "    - E8P Codebook Size:              {} bytes (1.00 KiB exact)",
+        E8_CODEBOOK_SIZE
+    );
+    println!(
+        "    - Memory Alignment:               {} bytes ({})",
+        64,
+        if is_aligned {
+            "ALIGNED TO L1d LINE"
+        } else {
+            "NOT ALIGNED"
+        }
+    );
+    println!(
+        "    - L1d Cache Footprint (Zen 4):    3.1% of available 32 KB (zero cache thrashing)"
+    );
     println!("    - Weight Compression Rate:        2.00 bits / weight (4x lower than INT8)\n");
 
     // ========================================================================
@@ -78,10 +99,22 @@ fn main() {
     let dense_fp16_mb = (CPU_LAYERS * (3 * D_MODEL * D_FF * 2)) as f64 / (1024.0 * 1024.0);
     let dense_int4_mb = (CPU_LAYERS * (3 * D_MODEL * D_FF / 2)) as f64 / (1024.0 * 1024.0);
 
-    println!("    - Original Dense Traffic (FP16):  {:.2} MB / token", dense_fp16_mb);
-    println!("    - Traditional Dense INT4 Traffic: {:.2} MB / token", dense_int4_mb);
-    println!("    - Discretized Traffic (LSH + E8): {:.2} MB / token (Target: 60-80 MB)", total_mb_ddr5);
-    println!("    - Total DDR5 Bus Reduction:       {:.1}%\n", (1.0 - (total_mb_ddr5 / dense_int4_mb)) * 100.0);
+    println!(
+        "    - Original Dense Traffic (FP16):  {:.2} MB / token",
+        dense_fp16_mb
+    );
+    println!(
+        "    - Traditional Dense INT4 Traffic: {:.2} MB / token",
+        dense_int4_mb
+    );
+    println!(
+        "    - Discretized Traffic (LSH + E8): {:.2} MB / token (Target: 60-80 MB)",
+        total_mb_ddr5
+    );
+    println!(
+        "    - Total DDR5 Bus Reduction:       {:.1}%\n",
+        (1.0 - (total_mb_ddr5 / dense_int4_mb)) * 100.0
+    );
     println!("    [PASS] DDR5 memory traffic stays within 60-80 MB/token budget.\n");
 
     // ========================================================================
@@ -98,7 +131,12 @@ fn main() {
     let mut accumulators = [0i32; 32];
 
     for _ in 0..100 {
-        maddness_lut_gemm_block_avx2(&lut, &weight_indices_low, &weight_indices_high, &mut accumulators);
+        maddness_lut_gemm_block_avx2(
+            &lut,
+            &weight_indices_low,
+            &weight_indices_high,
+            &mut accumulators,
+        );
     }
 
     const BENCH_TOKENS: usize = 100;
@@ -110,7 +148,12 @@ fn main() {
     for _ in 0..BENCH_TOKENS {
         for _l in 0..CPU_LAYERS {
             for _b in 0..blocks_per_layer {
-                maddness_lut_gemm_block_avx2(&lut, &weight_indices_low, &weight_indices_high, &mut output_accumulators);
+                maddness_lut_gemm_block_avx2(
+                    &lut,
+                    &weight_indices_low,
+                    &weight_indices_high,
+                    &mut output_accumulators,
+                );
             }
         }
     }
@@ -121,9 +164,18 @@ fn main() {
     let tokens_per_sec = 1000.0 / ms_per_token;
 
     println!("    - Evaluated Tokens on CPU:        {}", BENCH_TOKENS);
-    println!("    - Total Execution Time:           {:.2} ms", gemm_total_ms);
-    println!("    - Latency per Token (17 Layers):  {:.2} ms / token", ms_per_token);
-    println!("    - Inference Throughput:           {:.1} tok/s (Target: 25-45+ tok/s)", tokens_per_sec);
+    println!(
+        "    - Total Execution Time:           {:.2} ms",
+        gemm_total_ms
+    );
+    println!(
+        "    - Latency per Token (17 Layers):  {:.2} ms / token",
+        ms_per_token
+    );
+    println!(
+        "    - Inference Throughput:           {:.1} tok/s (Target: 25-45+ tok/s)",
+        tokens_per_sec
+    );
     println!("    - ALU Multiplication Instructions: 0 (100% VPSHUFB + integer additions)");
     println!("    [PASS] Inference throughput within target performance window.\n");
 
@@ -169,7 +221,10 @@ fn main() {
     let cov = (sum_prod / n) - (mean_exact * mean_approx);
     let correlation = cov / ((var_exact * var_approx).sqrt().max(1e-9));
 
-    println!("    - Pearson Correlation:            {:.4} (> 0.98 required)", correlation);
+    println!(
+        "    - Pearson Correlation:            {:.4} (> 0.98 required)",
+        correlation
+    );
     println!("    - Maximum Absolute Error:         {:.4}", max_abs_diff);
     println!("    - Numerical Stability:            PASS (continuous monotonic alignment)");
     println!("    [PASS] LUT approximation preserves mathematical fidelity.\n");

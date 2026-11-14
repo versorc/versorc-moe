@@ -107,7 +107,9 @@ impl ClusterWeightData {
             let mut low = [0u8; 32];
             let mut high = [0u8; 32];
             for i in 0..32 {
-                prng = prng.wrapping_mul(6364136223846793005).wrapping_add((b * 32 + i) as u64 + 1);
+                prng = prng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((b * 32 + i) as u64 + 1);
                 low[i] = ((prng >> 16) & 0x0F) as u8;
                 high[i] = ((prng >> 24) & 0x0F) as u8;
             }
@@ -139,13 +141,16 @@ pub struct JaggedSlicedFfnEngine {
 
 impl JaggedSlicedFfnEngine {
     pub fn new(num_layers: usize, d_model: usize, d_ff: usize) -> Self {
-        let num_clusters = (d_ff + 255) / 256;
+        let num_clusters = d_ff.div_ceil(256);
         let blocks_per_cluster = (256 / 32) * (d_model / 8);
         let mut layer_clusters = Vec::with_capacity(num_layers);
         for _l in 0..num_layers {
             let mut clusters = Vec::with_capacity(num_clusters);
             for cid in 0..num_clusters {
-                clusters.push(ClusterWeightData::new_deterministic(cid, blocks_per_cluster));
+                clusters.push(ClusterWeightData::new_deterministic(
+                    cid,
+                    blocks_per_cluster,
+                ));
             }
             layer_clusters.push(clusters);
         }
@@ -203,7 +208,11 @@ impl JaggedSlicedFfnEngine {
         let u8_ptr = ptr as *const u8;
 
         // Assert 64-byte alignment to prevent L1d split-line penalties
-        assert_eq!((u8_ptr as usize) % 64, 0, "mmap address is not 64-byte aligned!");
+        assert_eq!(
+            (u8_ptr as usize) % 64,
+            0,
+            "mmap address is not 64-byte aligned!"
+        );
 
         // Advise kernel Linux: Transparent HugePages (2 MB) and asynchronous prefault
         unsafe {
@@ -213,7 +222,9 @@ impl JaggedSlicedFfnEngine {
 
         let magic = unsafe { std::slice::from_raw_parts(u8_ptr, 4) };
         if magic != b"VRCC" && magic != b"NRTR" {
-            unsafe { libc::munmap(ptr, len); }
+            unsafe {
+                libc::munmap(ptr, len);
+            }
             return Err("Invalid .vrc magic header".to_string());
         }
 
@@ -232,7 +243,7 @@ impl JaggedSlicedFfnEngine {
         let bcsr_bytes_per_cluster = cluster_size * (d_model / 8) * 2;
 
         for l in 0..num_layers {
-            curr_offset += num_clusters * 8;  // Skip LSH hashes
+            curr_offset += num_clusters * 8; // Skip LSH hashes
             curr_offset += num_clusters * 16; // Skip Poincaré coordinates
             if version >= 2 {
                 if curr_offset + d_ff * 4 <= len {
@@ -284,7 +295,12 @@ impl JaggedSlicedFfnEngine {
     }
 
     /// Sets explicit cluster weights for a layer and cluster.
-    pub fn set_cluster_weights(&mut self, layer: usize, cluster_id: usize, weights: ClusterWeightData) {
+    pub fn set_cluster_weights(
+        &mut self,
+        layer: usize,
+        cluster_id: usize,
+        weights: ClusterWeightData,
+    ) {
         if layer < self.layer_clusters.len() && cluster_id < self.layer_clusters[layer].len() {
             self.layer_clusters[layer][cluster_id] = weights;
         }
@@ -353,18 +369,20 @@ impl JaggedSlicedFfnEngine {
             if let Some(cluster) = clusters.get(cid) {
                 for g in 0..num_groups {
                     let mut accumulator = [0i32; 32];
-                    for s in 0..num_e8_blocks {
+                    for (s, lut_s) in luts.iter().enumerate().take(num_e8_blocks) {
                         let block_idx = g * num_e8_blocks + s;
-                        if block_idx < cluster.indices_low.len() && block_idx < cluster.indices_high.len() {
+                        if block_idx < cluster.indices_low.len()
+                            && block_idx < cluster.indices_high.len()
+                        {
                             let low = &cluster.indices_low[block_idx];
                             let high = &cluster.indices_high[block_idx];
-                            maddness_lut_gemm_block_avx2(&luts[s], low, high, &mut accumulator);
+                            maddness_lut_gemm_block_avx2(lut_s, low, high, &mut accumulator);
                         }
                     }
 
-                    for lane in 0..32 {
+                    for (lane, &acc_val_i32) in accumulator.iter().enumerate() {
                         let out_idx = (cid * 256 + g * 32 + lane) % self.d_model;
-                        let acc_val = (accumulator[lane] as f32) * 0.0005;
+                        let acc_val = (acc_val_i32 as f32) * 0.0005;
                         x_out[out_idx] += acc_val;
                     }
                 }
@@ -394,13 +412,25 @@ impl JaggedSlicedFfnEngine {
             return Err(format!("Layer index {} out of range", layer_idx));
         }
         if y_raw.len() < self.d_ff {
-            return Err(format!("Input y_raw too short: expected {}, got {}", self.d_ff, y_raw.len()));
+            return Err(format!(
+                "Input y_raw too short: expected {}, got {}",
+                self.d_ff,
+                y_raw.len()
+            ));
         }
         if out_z.len() < self.d_model {
-            return Err(format!("Output buffer out_z too short: expected {}, got {}", self.d_model, out_z.len()));
+            return Err(format!(
+                "Output buffer out_z too short: expected {}, got {}",
+                self.d_model,
+                out_z.len()
+            ));
         }
-        if layer_idx >= self.layer_permutations.len() || layer_idx >= self.layer_bcsr_offsets.len() {
-            return Err(format!("Missing permutation/BCSR metadata for layer {}", layer_idx));
+        if layer_idx >= self.layer_permutations.len() || layer_idx >= self.layer_bcsr_offsets.len()
+        {
+            return Err(format!(
+                "Missing permutation/BCSR metadata for layer {}",
+                layer_idx
+            ));
         }
         let mmap_ptr = match self.mmap_backing {
             Some((ptr, _)) => ptr as *const u8,
@@ -434,14 +464,17 @@ impl JaggedSlicedFfnEngine {
             total_energy += energy;
         }
 
-        let k_active = ((num_clusters * active_ratio_pct) / 100).max(1).min(num_clusters);
-        cluster_energies.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let k_active = ((num_clusters * active_ratio_pct) / 100)
+            .max(1)
+            .min(num_clusters);
+        cluster_energies
+            .sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut kept_energy = 0.0f32;
         let mut active_clusters: Vec<usize> = Vec::with_capacity(k_active);
-        for i in 0..k_active {
-            kept_energy += cluster_energies[i].0;
-            active_clusters.push(cluster_energies[i].1);
+        for &(ce, cid) in cluster_energies.iter().take(k_active) {
+            kept_energy += ce;
+            active_clusters.push(cid);
         }
 
         let gamma = if kept_energy > 0.0 {
@@ -461,9 +494,9 @@ impl JaggedSlicedFfnEngine {
                 let x0 = c_act[p * 2];
                 let x1 = c_act[p * 2 + 1];
                 let mut table = [0.0f32; 16];
-                for i in 0..16 {
+                for (i, slot) in table.iter_mut().enumerate() {
                     let (w0, w1) = E8LatticeCodebook::decode_nibble(i as u8);
-                    table[i] = x0 * w0 + x1 * w1;
+                    *slot = x0 * w0 + x1 * w1;
                 }
                 luts.push(table);
             }
@@ -479,12 +512,11 @@ impl JaggedSlicedFfnEngine {
         let layer_base = unsafe { mmap_ptr.add(self.layer_bcsr_offsets[layer_idx]) };
         let bcsr_bytes_per_cluster = self.d_model * 64;
 
-        for r in r_start..r_end {
+        for (rel_r, out_slot) in out_z[r_start..r_end].iter_mut().enumerate() {
+            let r = r_start + rel_r;
             let mut acc = 0.0f32;
             for (act_idx, &cid) in active_clusters.iter().enumerate() {
-                let row_ptr = unsafe {
-                    layer_base.add(cid * bcsr_bytes_per_cluster + r * 64)
-                };
+                let row_ptr = unsafe { layer_base.add(cid * bcsr_bytes_per_cluster + r * 64) };
                 let luts = &cluster_luts[act_idx];
 
                 for s in 0..32 {
@@ -495,18 +527,20 @@ impl JaggedSlicedFfnEngine {
                     let n2 = (byte1 & 0x0F) as usize;
                     let n3 = ((byte1 >> 4) & 0x0F) as usize;
 
-                    acc += luts[s * 4 + 0][n0];
+                    acc += luts[s * 4][n0];
                     acc += luts[s * 4 + 1][n1];
                     acc += luts[s * 4 + 2][n2];
                     acc += luts[s * 4 + 3][n3];
                 }
             }
-            let row_scale = if layer_idx < self.layer_row_scales.len() && r < self.layer_row_scales[layer_idx].len() {
+            let row_scale = if layer_idx < self.layer_row_scales.len()
+                && r < self.layer_row_scales[layer_idx].len()
+            {
                 self.layer_row_scales[layer_idx][r]
             } else {
                 1.0
             };
-            out_z[r] = acc * row_scale * gamma;
+            *out_slot = acc * row_scale * gamma;
         }
 
         Ok(gamma)
@@ -527,6 +561,11 @@ impl Drop for JaggedSlicedFfnEngine {
 // C-ABI FFI EXPORTS (DECOUPLED FFI SECTION 2.D)
 // ============================================================================
 
+/// Allocates a [`JaggedSlicedFfnEngine`] over C-ABI.
+///
+/// # Safety
+///
+/// Returned pointer is owned by caller until passed to [`versorc_free_sliced_ffn_engine`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_create_sliced_ffn_engine(
     num_layers: i32,
@@ -544,8 +583,15 @@ pub unsafe extern "C" fn versorc_create_sliced_ffn_engine(
     Box::into_raw(engine)
 }
 
+/// Loads a [`JaggedSlicedFfnEngine`] from a C string `.vrc` path.
+///
+/// # Safety
+///
+/// `path` must be null or point to a valid NUL-terminated UTF-8 string.
 #[no_mangle]
-pub unsafe extern "C" fn versorc_load_vrc_engine(path: *const libc::c_char) -> *mut JaggedSlicedFfnEngine {
+pub unsafe extern "C" fn versorc_load_vrc_engine(
+    path: *const libc::c_char,
+) -> *mut JaggedSlicedFfnEngine {
     if path.is_null() {
         return std::ptr::null_mut();
     }
@@ -557,17 +603,32 @@ pub unsafe extern "C" fn versorc_load_vrc_engine(path: *const libc::c_char) -> *
     match JaggedSlicedFfnEngine::load_from_vrc(path_str) {
         Ok(engine) => Box::into_raw(Box::new(engine)),
         Err(e) => {
-            eprintln!("[Versorc Engine] Note: could not load .vrc file '{}': {}", path_str, e);
+            eprintln!(
+                "[Versorc Engine] Note: could not load .vrc file '{}': {}",
+                path_str, e
+            );
             std::ptr::null_mut()
         }
     }
 }
 
+/// Alias for [`versorc_load_vrc_engine`].
+///
+/// # Safety
+///
+/// Same preconditions as [`versorc_load_vrc_engine`].
 #[no_mangle]
-pub unsafe extern "C" fn versorc_load_nrtr_engine(path: *const libc::c_char) -> *mut JaggedSlicedFfnEngine {
+pub unsafe extern "C" fn versorc_load_nrtr_engine(
+    path: *const libc::c_char,
+) -> *mut JaggedSlicedFfnEngine {
     versorc_load_vrc_engine(path)
 }
 
+/// Frees a [`JaggedSlicedFfnEngine`] previously returned by `versorc_create_sliced_ffn_engine` or `versorc_load_vrc_engine`.
+///
+/// # Safety
+///
+/// `engine_ptr` must be null or a unique owning pointer from this module not used again afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_free_sliced_ffn_engine(engine_ptr: *mut JaggedSlicedFfnEngine) {
     if !engine_ptr.is_null() {
@@ -575,6 +636,11 @@ pub unsafe extern "C" fn versorc_free_sliced_ffn_engine(engine_ptr: *mut JaggedS
     }
 }
 
+/// Evaluates one layer via C-ABI using all clusters.
+///
+/// # Safety
+///
+/// `engine_ptr`, `x_in`, and `x_out` must be valid for `d_model` floats.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_eval_sliced_ffn(
     engine_ptr: *mut JaggedSlicedFfnEngine,
@@ -585,6 +651,11 @@ pub unsafe extern "C" fn versorc_eval_sliced_ffn(
     versorc_eval_sliced_ffn_with_states(engine_ptr, layer_idx, std::ptr::null(), x_in, x_out)
 }
 
+/// Evaluates one layer via C-ABI with explicit cluster states.
+///
+/// # Safety
+///
+/// Pointers must satisfy [`versorc_eval_sliced_ffn_parallel`] requirements.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_eval_sliced_ffn_with_states(
     engine_ptr: *mut JaggedSlicedFfnEngine,
@@ -596,6 +667,11 @@ pub unsafe extern "C" fn versorc_eval_sliced_ffn_with_states(
     versorc_eval_sliced_ffn_parallel(engine_ptr, layer_idx, layer_states, x_in, x_out, 0, 1)
 }
 
+/// Evaluates one layer in parallel (`ith` of `nth` worker slices) over C-ABI.
+///
+/// # Safety
+///
+/// `engine_ptr`, `x_in`, `x_out`, and optional `layer_states` must point to valid non-overlapping buffers.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_eval_sliced_ffn_parallel(
     engine_ptr: *mut JaggedSlicedFfnEngine,
@@ -650,12 +726,14 @@ pub unsafe extern "C" fn versorc_eval_sliced_ffn_parallel(
         0
     }));
 
-    match result {
-        Ok(code) => code,
-        Err(_) => -99, // Trapped panic across FFI boundary to prevent core dump / abort
-    }
+    result.unwrap_or(-99)
 }
 
+/// Evaluates the v2 BCSR down-projection over C-ABI.
+///
+/// # Safety
+///
+/// `engine_ptr`, `y_raw` (`d_ff` floats), and `out_z` (`d_model` floats) must be valid pointers.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_dispatch_down_projection_v2(
     engine_ptr: *mut JaggedSlicedFfnEngine,
@@ -691,18 +769,22 @@ pub unsafe extern "C" fn versorc_dispatch_down_projection_v2(
         let ith_usize = if ith < 0 { 0 } else { ith as usize };
         let nth_usize = if nth <= 0 { 1 } else { nth as usize };
 
-        match engine.eval_bcsr_maddness_down(l_idx, y_slice, z_slice, active_pct, ith_usize, nth_usize) {
+        match engine
+            .eval_bcsr_maddness_down(l_idx, y_slice, z_slice, active_pct, ith_usize, nth_usize)
+        {
             Ok(_) => 0,
             Err(_) => -3,
         }
     }));
 
-    match result {
-        Ok(code) => code,
-        Err(_) => -99,
-    }
+    result.unwrap_or(-99)
 }
 
+/// Returns 1 if `layer_idx` has loaded BCSR down-projection tables, else 0.
+///
+/// # Safety
+///
+/// `engine_ptr` must be null or point to a valid [`JaggedSlicedFfnEngine`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_engine_has_bcsr(
     engine_ptr: *const JaggedSlicedFfnEngine,
@@ -723,6 +805,11 @@ pub unsafe extern "C" fn versorc_engine_has_bcsr(
     }
 }
 
+/// Returns raw permutation indices for `layer_idx` and writes element count to `out_len`.
+///
+/// # Safety
+///
+/// `engine_ptr` and `out_len` (when non-null) must be valid aligned pointers.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_engine_get_layer_permutation(
     engine_ptr: *const JaggedSlicedFfnEngine,
@@ -814,7 +901,8 @@ mod tests {
         };
 
         if let Some(p) = path {
-            let engine = JaggedSlicedFfnEngine::load_from_nrtr(p.to_str().unwrap()).expect("Failed to load .nrtr v2");
+            let engine = JaggedSlicedFfnEngine::load_from_nrtr(p.to_str().unwrap())
+                .expect("Failed to load .nrtr v2");
             assert_eq!(engine.num_layers, 24);
             assert_eq!(engine.d_model, 896);
             assert_eq!(engine.d_ff, 4864);
@@ -824,8 +912,12 @@ mod tests {
                 assert_eq!(perm.len(), 4864);
                 let mut sorted = perm.clone();
                 sorted.sort_unstable();
-                for i in 0..4864 {
-                    assert_eq!(sorted[i], i as u32, "Duplicate or missing permutation index in layer {}", l);
+                for (i, &val) in sorted.iter().enumerate().take(4864) {
+                    assert_eq!(
+                        val, i as u32,
+                        "Duplicate or missing permutation index in layer {}",
+                        l
+                    );
                 }
             }
 
@@ -850,7 +942,10 @@ mod tests {
             assert!(res.is_ok());
             let gamma = res.unwrap();
             let z_sum: f32 = out_z.iter().map(|&v| v.abs()).sum();
-            println!("eval_bcsr_maddness_down: gamma = {}, z_sum = {}", gamma, z_sum);
+            println!(
+                "eval_bcsr_maddness_down: gamma = {}, z_sum = {}",
+                gamma, z_sum
+            );
             assert!(z_sum > 0.0);
         }
     }

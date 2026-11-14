@@ -8,9 +8,9 @@
 // 3. SiLU-Mul (SwiGLU activation fusion directly in VRAM)
 // ============================================================================
 
+use crate::vram_ash::GpuDeviceContext;
 use ash::vk;
 use std::sync::Arc;
-use crate::vram_ash::GpuDeviceContext;
 
 pub static RMSNORM_SPV: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 pub static ROPE_SPV: &[u8] = include_bytes!("../shaders/rope.spv");
@@ -92,7 +92,7 @@ unsafe impl Sync for VulkanDensePrimitivesPipeline {}
 impl VulkanDensePrimitivesPipeline {
     /// Creates pipelines for all dense transformer primitives on the specified GPU device.
     pub fn create(device: Arc<GpuDeviceContext>) -> Result<Self, String> {
-        let entry_name = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry_name = c"main";
 
         // 1. Descriptor Pool (enough for RMSNorm, RoPE, and SiLU-Mul)
         let pool_sizes = [vk::DescriptorPoolSize::default()
@@ -179,7 +179,8 @@ impl VulkanDensePrimitivesPipeline {
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::COMPUTE)];
-        let rope_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&rope_bindings);
+        let rope_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&rope_bindings);
         let rope_desc_layout = unsafe {
             device
                 .device
@@ -222,7 +223,9 @@ impl VulkanDensePrimitivesPipeline {
                 .device
                 .create_compute_pipelines(vk::PipelineCache::null(), &[rope_pipe_info], None)
                 .map_err(|(_, e)| format!("create_compute_pipelines for rope failed: {}", e))?;
-            device.device.destroy_shader_module(rope_shader_module, None);
+            device
+                .device
+                .destroy_shader_module(rope_shader_module, None);
             pipes[0]
         };
 
@@ -244,7 +247,8 @@ impl VulkanDensePrimitivesPipeline {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let silu_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&silu_bindings);
+        let silu_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&silu_bindings);
         let silu_mul_desc_layout = unsafe {
             device
                 .device
@@ -287,7 +291,9 @@ impl VulkanDensePrimitivesPipeline {
                 .device
                 .create_compute_pipelines(vk::PipelineCache::null(), &[silu_pipe_info], None)
                 .map_err(|(_, e)| format!("create_compute_pipelines for silu_mul failed: {}", e))?;
-            device.device.destroy_shader_module(silu_shader_module, None);
+            device
+                .device
+                .destroy_shader_module(silu_shader_module, None);
             pipes[0]
         };
 
@@ -307,13 +313,16 @@ impl VulkanDensePrimitivesPipeline {
         let silu_mul_desc_set = sets[2];
 
         // 6. Scratch Device-Local ReBAR/UMA Buffers (256 KiB each)
-        let (buf_a, mem_a, ptr_a_opt) = device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
+        let (buf_a, mem_a, ptr_a_opt) =
+            device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
         let ptr_a = ptr_a_opt.ok_or_else(|| "Failed to map dense scratch buffer A".to_string())?;
 
-        let (buf_b, mem_b, ptr_b_opt) = device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
+        let (buf_b, mem_b, ptr_b_opt) =
+            device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
         let ptr_b = ptr_b_opt.ok_or_else(|| "Failed to map dense scratch buffer B".to_string())?;
 
-        let (buf_c, mem_c, ptr_c_opt) = device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
+        let (buf_c, mem_c, ptr_c_opt) =
+            device.allocate_device_local_buffer(DENSE_SCRATCH_BYTES as u64, true)?;
         let ptr_c = ptr_c_opt.ok_or_else(|| "Failed to map dense scratch buffer C".to_string())?;
 
         // 7. Command Pool, Buffer and Fence
@@ -377,12 +386,21 @@ impl VulkanDensePrimitivesPipeline {
     }
 
     /// Evaluates RMSNorm on the physical GPU and returns the normalized vector.
-    pub fn eval_rmsnorm_host(&self, x: &[f32], gamma: &[f32], eps: f32) -> Result<Vec<f32>, String> {
+    pub fn eval_rmsnorm_host(
+        &self,
+        x: &[f32],
+        gamma: &[f32],
+        eps: f32,
+    ) -> Result<Vec<f32>, String> {
         let d = x.len();
         if d != gamma.len() {
-            return Err(format!("Dimension mismatch in eval_rmsnorm_host: x={} gamma={}", d, gamma.len()));
+            return Err(format!(
+                "Dimension mismatch in eval_rmsnorm_host: x={} gamma={}",
+                d,
+                gamma.len()
+            ));
         }
-        let bytes = d * std::mem::size_of::<f32>();
+        let bytes = std::mem::size_of_val(x);
         if bytes > DENSE_SCRATCH_BYTES {
             return Err("Vector dimension exceeds dense scratch buffer capacity".to_string());
         }
@@ -392,9 +410,18 @@ impl VulkanDensePrimitivesPipeline {
             std::ptr::copy_nonoverlapping(gamma.as_ptr() as *const u8, self.ptr_b, bytes);
         }
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(self.buf_a).offset(0).range(bytes as u64);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(self.buf_b).offset(0).range(bytes as u64);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(self.buf_c).offset(0).range(bytes as u64);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_a)
+            .offset(0)
+            .range(bytes as u64);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_b)
+            .offset(0)
+            .range(bytes as u64);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_c)
+            .offset(0)
+            .range(bytes as u64);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -424,14 +451,23 @@ impl VulkanDensePrimitivesPipeline {
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
 
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rmsnorm_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rmsnorm_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -449,18 +485,29 @@ impl VulkanDensePrimitivesPipeline {
             );
 
             // 1 workgroup is dispatched since 64 threads loop across d_model with subgroup reduction
-            self.device.device.cmd_dispatch(self.command_buffer, 1, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, 1, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             let mut out = vec![0.0f32; d];
@@ -481,7 +528,11 @@ impl VulkanDensePrimitivesPipeline {
     ) -> Result<(), String> {
         let total_elems = n_heads * head_dim;
         if v.len() < total_elems {
-            return Err(format!("v length {} < total elements {}", v.len(), total_elems));
+            return Err(format!(
+                "v length {} < total elements {}",
+                v.len(),
+                total_elems
+            ));
         }
         let bytes = total_elems * std::mem::size_of::<f32>();
         if bytes > DENSE_SCRATCH_BYTES {
@@ -492,7 +543,10 @@ impl VulkanDensePrimitivesPipeline {
             std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, self.ptr_a, bytes);
         }
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(self.buf_a).offset(0).range(bytes as u64);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_a)
+            .offset(0)
+            .range(bytes as u64);
         let writes = [vk::WriteDescriptorSet::default()
             .dst_set(self.rope_desc_set)
             .dst_binding(0)
@@ -511,19 +565,28 @@ impl VulkanDensePrimitivesPipeline {
         };
 
         let total_pairs = (n_heads * (head_dim / 2)) as u32;
-        let wg_x = (total_pairs + 63) / 64;
+        let wg_x = total_pairs.div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
 
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rope_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rope_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -540,18 +603,29 @@ impl VulkanDensePrimitivesPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             std::ptr::copy_nonoverlapping(self.ptr_a as *const f32, v.as_mut_ptr(), total_elems);
@@ -563,9 +637,13 @@ impl VulkanDensePrimitivesPipeline {
     pub fn eval_silu_mul_host(&self, gate: &[f32], up: &[f32]) -> Result<Vec<f32>, String> {
         let n = gate.len();
         if n != up.len() {
-            return Err(format!("Dimension mismatch in eval_silu_mul_host: gate={} up={}", n, up.len()));
+            return Err(format!(
+                "Dimension mismatch in eval_silu_mul_host: gate={} up={}",
+                n,
+                up.len()
+            ));
         }
-        let bytes = n * std::mem::size_of::<f32>();
+        let bytes = std::mem::size_of_val(gate);
         if bytes > DENSE_SCRATCH_BYTES {
             return Err("Vector dimension exceeds dense scratch buffer capacity".to_string());
         }
@@ -575,9 +653,18 @@ impl VulkanDensePrimitivesPipeline {
             std::ptr::copy_nonoverlapping(up.as_ptr() as *const u8, self.ptr_b, bytes);
         }
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(self.buf_a).offset(0).range(bytes as u64);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(self.buf_b).offset(0).range(bytes as u64);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(self.buf_c).offset(0).range(bytes as u64);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_a)
+            .offset(0)
+            .range(bytes as u64);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_b)
+            .offset(0)
+            .range(bytes as u64);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(self.buf_c)
+            .offset(0)
+            .range(bytes as u64);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -604,19 +691,28 @@ impl VulkanDensePrimitivesPipeline {
             _pad2: 0,
         };
 
-        let wg_x = ((n as u32) + 63) / 64;
+        let wg_x = (n as u32).div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
 
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.silu_mul_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.silu_mul_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -633,18 +729,29 @@ impl VulkanDensePrimitivesPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             let mut out = vec![0.0f32; n];
@@ -663,9 +770,18 @@ impl VulkanDensePrimitivesPipeline {
         eps: f32,
     ) -> Result<(), String> {
         let bytes = (d_model * std::mem::size_of::<f32>()) as u64;
-        let b0 = vk::DescriptorBufferInfo::default().buffer(in_x).offset(0).range(bytes);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(in_gamma).offset(0).range(bytes);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(out_y).offset(0).range(bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(in_x)
+            .offset(0)
+            .range(bytes);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(in_gamma)
+            .offset(0)
+            .range(bytes);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(out_y)
+            .offset(0)
+            .range(bytes);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -694,20 +810,57 @@ impl VulkanDensePrimitivesPipeline {
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rmsnorm_pipeline);
-            self.device.device.cmd_bind_descriptor_sets(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rmsnorm_pipe_layout, 0, &[self.rmsnorm_desc_set], &[]);
-            self.device.device.cmd_push_constants(self.command_buffer, self.rmsnorm_pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            self.device.device.cmd_dispatch(self.command_buffer, 1, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer).map_err(|e| format!("end_command_buffer: {}", e))?;
-            self.device.device.reset_fences(&[self.fence]).map_err(|e| format!("reset_fences: {}", e))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence).map_err(|e| format!("queue_submit: {}", e))?;
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000).map_err(|e| format!("wait_for_fences: {}", e))?;
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rmsnorm_pipeline,
+            );
+            self.device.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rmsnorm_pipe_layout,
+                0,
+                &[self.rmsnorm_desc_set],
+                &[],
+            );
+            self.device.device.cmd_push_constants(
+                self.command_buffer,
+                self.rmsnorm_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&pc),
+            );
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, 1, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| format!("end_command_buffer: {}", e))?;
+            self.device
+                .device
+                .reset_fences(&[self.fence])
+                .map_err(|e| format!("reset_fences: {}", e))?;
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
+                .map_err(|e| format!("queue_submit: {}", e))?;
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
+                .map_err(|e| format!("wait_for_fences: {}", e))?;
             Ok(())
         }
     }
@@ -724,7 +877,10 @@ impl VulkanDensePrimitivesPipeline {
     ) -> Result<(), String> {
         let total_elems = n_heads * head_dim;
         let bytes = (total_elems * std::mem::size_of::<f32>()) as u64;
-        let b0 = vk::DescriptorBufferInfo::default().buffer(in_out).offset(0).range(bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(in_out)
+            .offset(0)
+            .range(bytes);
         let writes = [vk::WriteDescriptorSet::default()
             .dst_set(self.rope_desc_set)
             .dst_binding(0)
@@ -742,24 +898,61 @@ impl VulkanDensePrimitivesPipeline {
             _pad2: 0,
         };
         let total_pairs = (n_heads * (head_dim / 2)) as u32;
-        let wg_x = (total_pairs + 63) / 64;
+        let wg_x = total_pairs.div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rope_pipeline);
-            self.device.device.cmd_bind_descriptor_sets(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.rope_pipe_layout, 0, &[self.rope_desc_set], &[]);
-            self.device.device.cmd_push_constants(self.command_buffer, self.rope_pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer).map_err(|e| format!("end_command_buffer: {}", e))?;
-            self.device.device.reset_fences(&[self.fence]).map_err(|e| format!("reset_fences: {}", e))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence).map_err(|e| format!("queue_submit: {}", e))?;
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000).map_err(|e| format!("wait_for_fences: {}", e))?;
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rope_pipeline,
+            );
+            self.device.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.rope_pipe_layout,
+                0,
+                &[self.rope_desc_set],
+                &[],
+            );
+            self.device.device.cmd_push_constants(
+                self.command_buffer,
+                self.rope_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&pc),
+            );
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| format!("end_command_buffer: {}", e))?;
+            self.device
+                .device
+                .reset_fences(&[self.fence])
+                .map_err(|e| format!("reset_fences: {}", e))?;
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
+                .map_err(|e| format!("queue_submit: {}", e))?;
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
+                .map_err(|e| format!("wait_for_fences: {}", e))?;
             Ok(())
         }
     }
@@ -771,8 +964,12 @@ impl Drop for VulkanDensePrimitivesPipeline {
             let _ = self.device.device.device_wait_idle();
 
             self.device.device.destroy_fence(self.fence, None);
-            self.device.device.free_command_buffers(self.command_pool, &[self.command_buffer]);
-            self.device.device.destroy_command_pool(self.command_pool, None);
+            self.device
+                .device
+                .free_command_buffers(self.command_pool, &[self.command_buffer]);
+            self.device
+                .device
+                .destroy_command_pool(self.command_pool, None);
 
             self.device.device.unmap_memory(self.mem_a);
             self.device.device.destroy_buffer(self.buf_a, None);
@@ -786,19 +983,39 @@ impl Drop for VulkanDensePrimitivesPipeline {
             self.device.device.destroy_buffer(self.buf_c, None);
             self.device.device.free_memory(self.mem_c, None);
 
-            self.device.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
 
-            self.device.device.destroy_pipeline(self.rmsnorm_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.rmsnorm_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.rmsnorm_desc_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.rmsnorm_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.rmsnorm_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.rmsnorm_desc_layout, None);
 
-            self.device.device.destroy_pipeline(self.rope_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.rope_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.rope_desc_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.rope_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.rope_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.rope_desc_layout, None);
 
-            self.device.device.destroy_pipeline(self.silu_mul_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.silu_mul_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.silu_mul_desc_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.silu_mul_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.silu_mul_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.silu_mul_desc_layout, None);
         }
     }
 }

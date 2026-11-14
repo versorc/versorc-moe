@@ -10,8 +10,8 @@ pub const CLUSTER_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct BalancedPartitionResult {
-    pub cluster_assignments: Vec<usize>, // [d_ff] -> cluster_id
-    pub permutation_indices: Vec<usize>, // [d_ff] nuevo orden contiguo P
+    pub cluster_assignments: Vec<usize>,    // [d_ff] -> cluster_id
+    pub permutation_indices: Vec<usize>,    // [d_ff] nuevo orden contiguo P
     pub cluster_centroids: Vec<SimHash256>, // [num_clusters]
 }
 
@@ -33,7 +33,7 @@ impl BalancedPartitioner {
 
     pub fn new_flexible(n_items: usize, cluster_size: usize) -> Self {
         let cs = cluster_size.max(1);
-        let num_clusters = (n_items + cs - 1) / cs;
+        let num_clusters = n_items.div_ceil(cs);
         Self {
             d_ff: n_items,
             num_clusters: num_clusters.max(1),
@@ -80,7 +80,7 @@ impl BalancedPartitioner {
         let mut assignments = vec![usize::MAX; self.d_ff];
 
         let cluster_capacity = |c: usize| -> usize {
-            if c + 1 == k && self.d_ff % self.cluster_size != 0 {
+            if c + 1 == k && !self.d_ff.is_multiple_of(self.cluster_size) {
                 self.d_ff % self.cluster_size
             } else {
                 self.cluster_size
@@ -99,12 +99,20 @@ impl BalancedPartitioner {
             dists.sort_unstable_by_key(|&(_, d)| d);
 
             let c_best = dists[0].0;
-            let c_second = if dists.len() > 1 { dists[1].0 } else { dists[0].0 };
-            let delta = if dists.len() > 1 { dists[1].1 - dists[0].1 } else { 0 };
+            let c_second = if dists.len() > 1 {
+                dists[1].0
+            } else {
+                dists[0].0
+            };
+            let delta = if dists.len() > 1 {
+                dists[1].1 - dists[0].1
+            } else {
+                0
+            };
             preferences.push((u, c_best, c_second, delta));
         }
 
-        preferences.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+        preferences.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
 
         for &(u, c_best, c_second, _) in &preferences {
             if cluster_counts[c_best] < cluster_capacity(c_best) {
@@ -198,11 +206,11 @@ impl BalancedPartitioner {
                 continue;
             }
             let sig = &signatures[u];
-            for b in 0..256 {
+            for (b, count) in bit_counts[c].iter_mut().enumerate() {
                 let w = b / 64;
                 let bit = b % 64;
                 if (sig.words[w] & (1u64 << bit)) != 0 {
-                    bit_counts[c][b] += 1;
+                    *count += 1;
                 }
             }
         }
@@ -234,8 +242,8 @@ mod tests {
         let w_down_norms = vec![1.0f32; d_ff];
         for t in 0..num_tokens {
             let mut y = vec![0.0f32; d_ff];
-            for i in 0..d_ff {
-                y[i] = ((i * 17 + t * 31) % 100) as f32 / 100.0;
+            for (i, slot) in y.iter_mut().enumerate() {
+                *slot = ((i * 17 + t * 31) % 100) as f32 / 100.0;
             }
             simhash.update_token_activation(t, &y, &w_down_norms);
         }
@@ -247,7 +255,7 @@ mod tests {
         assert_eq!(res.permutation_indices.len(), d_ff);
         assert_eq!(res.cluster_assignments.len(), d_ff);
 
-        let mut counts = vec![0usize; 4];
+        let mut counts = [0usize; 4];
         for &c in &res.cluster_assignments {
             counts[c] += 1;
         }
@@ -262,6 +270,9 @@ mod tests {
             assert!(!seen[idx], "Duplicate index in permutation: {}", idx);
             seen[idx] = true;
         }
-        assert!(seen.iter().all(|&s| s), "Not all neurons covered in permutation");
+        assert!(
+            seen.iter().all(|&s| s),
+            "Not all neurons covered in permutation"
+        );
     }
 }

@@ -9,28 +9,21 @@
 // 4. Cosine similarity floor >= 0.985 on complete SwiGLU expert manifold.
 // ============================================================================
 
-use std::time::Instant;
 use rand::Rng;
-use rand_chacha::ChaCha8Rng;
 use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use std::time::Instant;
 
-use versorc_core::gguf::vrc_asym64::{
-    cosine, quantize_asym64_refined, matvec_asym64_auto,
-};
+use versorc_core::gguf::vrc_asym64::{cosine, matvec_asym64_auto, quantize_asym64_refined};
+use versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2;
 use versorc_math::quantization::Clifford3BitCacheLine64;
 use versorc_math::versor::DyadicWalshVersor;
-use versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2;
 
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn quantize_clifford3_matrix(
-    weights: &mut [f32],
-    rows: usize,
-    cols: usize,
-    seed: u64,
-) -> Vec<u8> {
+fn quantize_clifford3_matrix(weights: &mut [f32], rows: usize, cols: usize, seed: u64) -> Vec<u8> {
     assert_eq!(weights.len(), rows * cols);
     assert_eq!(cols % 128, 0);
 
@@ -42,9 +35,8 @@ fn quantize_clifford3_matrix(
 
     let n_lines = (rows * cols) / 128;
     let mut lines = Vec::with_capacity(n_lines);
-    for chunk in weights.chunks_exact(128) {
-        let block: &[f32; 128] = chunk.try_into().unwrap();
-        lines.push(Clifford3BitCacheLine64::pack_128(block));
+    for chunk in weights.as_chunks::<128>().0 {
+        lines.push(Clifford3BitCacheLine64::pack_128(chunk));
     }
 
     Clifford3BitCacheLine64::slice_as_bytes(&lines).to_vec()
@@ -66,7 +58,11 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
             let u2: f32 = rng.gen_range(1e-7..1.0);
             let norm = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos();
             let val = norm * 0.02;
-            if rng.gen_bool(0.001) { val * 15.0 } else { val }
+            if rng.gen_bool(0.001) {
+                val * 15.0
+            } else {
+                val
+            }
         })
         .collect();
 
@@ -76,7 +72,11 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
             let u2: f32 = rng.gen_range(1e-7..1.0);
             let norm = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos();
             let val = norm * 0.02;
-            if rng.gen_bool(0.001) { val * 15.0 } else { val }
+            if rng.gen_bool(0.001) {
+                val * 15.0
+            } else {
+                val
+            }
         })
         .collect();
 
@@ -87,7 +87,11 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
             let u2: f32 = rng.gen_range(1e-7..1.0);
             let norm = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos();
             let val = norm * 0.02;
-            if rng.gen_bool(0.001) { val * 15.0 } else { val }
+            if rng.gen_bool(0.001) {
+                val * 15.0
+            } else {
+                val
+            }
         })
         .collect();
 
@@ -123,13 +127,13 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
     }
 
     let mut y_ref = vec![0.0f32; d_model];
-    for r in 0..d_model {
+    for (r, y_slot) in y_ref.iter_mut().enumerate() {
         let mut sum = 0.0f32;
         let row_off = r * d_ff;
         for c in 0..d_ff {
             sum += w_down_f32[row_off + c] * act_ref[c];
         }
-        y_ref[r] = sum;
+        *y_slot = sum;
     }
 
     // =========================================================================
@@ -159,7 +163,10 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
     let time_asym = t_asym_start.elapsed();
 
     let cos_asym = cosine(&y_asym, &y_ref);
-    println!("* [v5 Asym64]        Latencia: {:>8.2?} | Coseno vs FP32: {:.6}", time_asym, cos_asym);
+    println!(
+        "* [v5 Asym64]        Latencia: {:>8.2?} | Coseno vs FP32: {:.6}",
+        time_asym, cos_asym
+    );
 
     // =========================================================================
     // CANDIDATO: Clifford 3-Bit AVX2 (v6) Forward Pass
@@ -209,17 +216,39 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
     println!("* [Diagnostic Gate]   Coseno vs FP32: {:.6}", cos_gate);
     println!("* [Diagnostic Up]     Coseno vs FP32: {:.6}", cos_up);
     println!("* [Diagnostic SwiGLU] Coseno vs FP32: {:.6}", cos_act);
-    println!("* [v6 Clifford3]     Latencia: {:>8.2?} | Coseno Compuesto vs FP32: {:.6}", time_c3, cos_c3);
+    println!(
+        "* [v6 Clifford3]     Latencia: {:>8.2?} | Coseno Compuesto vs FP32: {:.6}",
+        time_c3, cos_c3
+    );
 
     let speedup = time_asym.as_secs_f64() / time_c3.as_secs_f64();
-    println!("* ACELERACIÓN SILICIO: {:.2}x más rápido que Asym64", speedup);
+    println!(
+        "* ACELERACIÓN SILICIO: {:.2}x más rápido que Asym64",
+        speedup
+    );
     println!("* AHORRO DE BUS:       -11.11% (de 72B a 64B por cada 128 pesos)");
     println!("* ALINEACIÓN L1:       100% bloques de 64 bytes (CERO split loads)");
     println!("===============================================================================\n");
 
     // Assertions de calidad y corrección
-    assert!(cos_gate >= 0.985, "Coseno Gate Clifford3 {} debe ser >= 0.985", cos_gate);
-    assert!(cos_up >= 0.985, "Coseno Up Clifford3 {} debe ser >= 0.985", cos_up);
-    assert!(cos_c3 >= 0.960, "Coseno Compuesto SwiGLU Clifford3 {} debe ser >= 0.960", cos_c3);
-    assert!(speedup >= 1.05, "Clifford3 ({:.2}x) debe superar con margen a Asym64", speedup);
+    assert!(
+        cos_gate >= 0.985,
+        "Coseno Gate Clifford3 {} debe ser >= 0.985",
+        cos_gate
+    );
+    assert!(
+        cos_up >= 0.985,
+        "Coseno Up Clifford3 {} debe ser >= 0.985",
+        cos_up
+    );
+    assert!(
+        cos_c3 >= 0.960,
+        "Coseno Compuesto SwiGLU Clifford3 {} debe ser >= 0.960",
+        cos_c3
+    );
+    assert!(
+        speedup >= 1.05,
+        "Clifford3 ({:.2}x) debe superar con margen a Asym64",
+        speedup
+    );
 }

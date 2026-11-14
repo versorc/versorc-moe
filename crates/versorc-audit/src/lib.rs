@@ -59,8 +59,14 @@ pub fn run_full_audit_suite<P: AsRef<Path>, Q: AsRef<Path>>(
     let puf_resonance = audit_04_puf_resonance::run_puf_resonance_audit(200)?;
     let bandwidth = audit_05_bandwidth::run_bandwidth_audit(vrc_path.as_ref())?;
     let symbiosis = audit_06_symbiosis::run_symbiosis_audit(200_000)?;
-    let coherence = audit_07_architecture_coherence::run_architecture_coherence_audit(vrc_path.as_ref(), gguf_path.as_ref())?;
-    let harness = audit_08_harness_conformance::run_harness_conformance_audit(vrc_path.as_ref(), gguf_path.as_ref())?;
+    let coherence = audit_07_architecture_coherence::run_architecture_coherence_audit(
+        vrc_path.as_ref(),
+        gguf_path.as_ref(),
+    )?;
+    let harness = audit_08_harness_conformance::run_harness_conformance_audit(
+        vrc_path.as_ref(),
+        gguf_path.as_ref(),
+    )?;
 
     // A suite cannot be "all passed" if any report was synthetic or inapplicable.
     let all_measured = [
@@ -122,7 +128,9 @@ impl GpuTestGuard {
             .create(true)
             .truncate(false)
             .open(&lock_path)
-            .unwrap_or_else(|e| panic!("Failed to open GPU test lockfile at {:?}: {}", lock_path, e));
+            .unwrap_or_else(|e| {
+                panic!("Failed to open GPU test lockfile at {:?}: {}", lock_path, e)
+            });
 
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
@@ -150,5 +158,3 @@ impl Drop for GpuTestGuard {
         }
     }
 }
-
-

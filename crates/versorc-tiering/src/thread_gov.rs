@@ -37,9 +37,9 @@ pub fn probe_host_cpu_temperature_celsius() -> Option<f32> {
 /// - 82.0°C..86.0°C: Orange zone (moderate duty cycling: 40ms sleep).
 /// - 86.0°C..91.0°C: Deep orange zone (heavy duty cycling: 100ms sleep).
 /// - >= 91.0°C: Red zone (EMERGENCY TRIPWIRE: returns Err to halt execution immediately
-///   and prevent CPU thermal throttling / silicon degradation).
+///   > and prevent CPU thermal throttling / silicon degradation).
 pub fn active_thermal_pace_check(step_idx: usize, check_stride: usize) -> Result<f32, String> {
-    if step_idx % check_stride.max(1) != 0 {
+    if !step_idx.is_multiple_of(check_stride.max(1)) {
         return Ok(0.0);
     }
 
@@ -77,7 +77,9 @@ pub fn init_hardware_safety_global_pool(max_threads: Option<usize>) -> usize {
     } else if let Ok(val) = std::env::var("RAYON_NUM_THREADS") {
         val.parse::<usize>().unwrap_or(4).max(1)
     } else {
-        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
         let physical = (logical / 2).max(1);
         // On 16-thread CPUs (like AMD Ryzen 7 170 / 6800H), 4-8 threads provides peak DDR5 memory bandwidth
         // without thermal runaway.
@@ -136,7 +138,11 @@ mod tests {
     #[test]
     fn test_probe_host_cpu_temperature_reads_real_silicon() {
         if let Some(t) = probe_host_cpu_temperature_celsius() {
-            assert!(t > 10.0 && t < 115.0, "CPU temp {:.1} must be in physical range", t);
+            assert!(
+                t > 10.0 && t < 115.0,
+                "CPU temp {:.1} must be in physical range",
+                t
+            );
             println!("[Empirical Thermal Test] Host CPU temp: {:.1} °C", t);
         }
     }

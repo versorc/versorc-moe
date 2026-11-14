@@ -74,14 +74,18 @@ fn round_e8(z: &[f32; DIM], q: f32) -> [i8; DIM] {
         // move the coordinate whose rounding was least certain by one step
         let mut worst = 0usize;
         let mut worst_err = -1.0f32;
-        for i in 0..DIM {
-            let err = ((z[i] / q) - (z[i] / q).round()).abs();
+        for (i, &zi) in z.iter().enumerate().take(DIM) {
+            let err = ((zi / q) - (zi / q).round()).abs();
             if err > worst_err {
                 worst_err = err;
                 worst = i;
             }
         }
-        let d = if (z[worst] / q) >= out[worst] as f32 { 1 } else { -1 };
+        let d = if (z[worst] / q) >= out[worst] as f32 {
+            1
+        } else {
+            -1
+        };
         out[worst] = (out[worst] as i32 + d).clamp(-127, 127) as i8;
     }
     out
@@ -253,7 +257,14 @@ fn try_perf_l1d() -> Result<(u64, u64), String> {
             sig_data: 0,
             config3: 0,
         };
-        let fd = libc::syscall(SYS_PERF_EVENT_OPEN as i64, &attr as *const _, 0i32, -1i32, -1i32, 0u64);
+        let fd = libc::syscall(
+            SYS_PERF_EVENT_OPEN as i64,
+            &attr as *const _,
+            0i32,
+            -1i32,
+            -1i32,
+            0u64,
+        );
         if fd < 0 {
             let e = std::io::Error::last_os_error();
             return Err(format!("perf_event_open(config={config:#x}): {e}"));
@@ -262,12 +273,16 @@ fn try_perf_l1d() -> Result<(u64, u64), String> {
     }
 
     unsafe {
-        let acc = open((PERF_COUNT_HW_CACHE_L1D << 0)
-            | (PERF_COUNT_HW_CACHE_OP_READ << 8)
-            | (PERF_COUNT_HW_CACHE_RESULT_ACCESS << 16))?;
-        let miss = open((PERF_COUNT_HW_CACHE_L1D << 0)
-            | (PERF_COUNT_HW_CACHE_OP_READ << 8)
-            | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16))?;
+        let acc = open(
+            PERF_COUNT_HW_CACHE_L1D
+                | (PERF_COUNT_HW_CACHE_OP_READ << 8)
+                | (PERF_COUNT_HW_CACHE_RESULT_ACCESS << 16),
+        )?;
+        let miss = open(
+            PERF_COUNT_HW_CACHE_L1D
+                | (PERF_COUNT_HW_CACHE_OP_READ << 8)
+                | (PERF_COUNT_HW_CACHE_RESULT_MISS << 16),
+        )?;
         Ok((acc as u64, miss as u64))
     }
 }
@@ -290,7 +305,7 @@ fn load_rows(path: &str, tensor: &str, rows: usize) -> Option<(Vec<f32>, usize)>
     let raw = r.get_tensor_data(tensor)?;
     let n = ne0 * rows;
     let mut out = vec![0.0f32; n];
-    dequantize_tensor_chunk_into(info.tensor_type as u32, raw, n, &mut out).ok()?;
+    dequantize_tensor_chunk_into(info.tensor_type, raw, n, &mut out).ok()?;
     Some((out, ne0))
 }
 
@@ -329,20 +344,23 @@ fn acs_l1_codebook_fidelity_and_lookup_throughput() {
     let train_groups = groups_per_row * train_rows;
     let cb = Codebook::from_data(&rotated[..train_groups]);
     assert_eq!(cb.table.len(), CENTROIDS);
-    assert_eq!(cb.table.len() * DIM * std::mem::size_of::<i8>(), CODEBOOK_BYTES);
+    assert_eq!(
+        cb.table.len() * DIM * std::mem::size_of::<i8>(),
+        CODEBOOK_BYTES
+    );
 
     // ---- evaluate on the held-out rows ----
     let eval_groups = total_groups - train_groups;
     let mut recon = Vec::with_capacity(eval_groups * DIM);
     let mut distinct = std::collections::HashSet::new();
-    for g in train_groups..total_groups {
-        let amax = rotated[g].iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    for rot in rotated.iter().take(total_groups).skip(train_groups) {
+        let amax = rot.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         let q = if amax > 0.0 { amax / 2.0 } else { 1.0 };
-        let (idx, scale) = cb.encode(&rotated[g], q);
+        let (idx, scale) = cb.encode(rot, q);
         distinct.insert(idx);
         let mut v = [0.0f32; DIM];
-        for j in 0..DIM {
-            v[j] = cb.table[idx as usize][j] as f32 * scale;
+        for (slot, &code) in v.iter_mut().zip(&cb.table[idx as usize]) {
+            *slot = code as f32 * scale;
         }
         ifwht8(&mut v);
         recon.extend_from_slice(&v);
@@ -355,20 +373,20 @@ fn acs_l1_codebook_fidelity_and_lookup_throughput() {
     let mut shipped_table = Vec::with_capacity(CENTROIDS);
     for c in 0..CENTROIDS {
         let mut v = [0i8; DIM];
-        for j in 0..DIM {
-            v[j] = shipped.table[c * DIM + j];
-        }
+        v.copy_from_slice(&shipped.table[c * DIM..(c + 1) * DIM]);
         shipped_table.push(v);
     }
-    let shipped_cb = Codebook { table: shipped_table };
+    let shipped_cb = Codebook {
+        table: shipped_table,
+    };
     let mut recon_shipped = Vec::with_capacity(eval_groups * DIM);
-    for g in train_groups..total_groups {
-        let amax = rotated[g].iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+    for rot in rotated.iter().take(total_groups).skip(train_groups) {
+        let amax = rot.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         let q = if amax > 0.0 { amax / 2.0 } else { 1.0 };
-        let (idx, scale) = shipped_cb.encode(&rotated[g], q);
+        let (idx, scale) = shipped_cb.encode(rot, q);
         let mut v = [0.0f32; DIM];
-        for j in 0..DIM {
-            v[j] = shipped_cb.table[idx as usize][j] as f32 * scale;
+        for (slot, &code) in v.iter_mut().zip(&shipped_cb.table[idx as usize]) {
+            *slot = code as f32 * scale;
         }
         ifwht8(&mut v);
         recon_shipped.extend_from_slice(&v);
@@ -414,19 +432,45 @@ fn acs_l1_codebook_fidelity_and_lookup_throughput() {
     let perf = try_perf_l1d();
 
     println!("ACS-L1 micro-kernel audit (real weights: {})", G15);
-    println!("  tensor            : blk.0.ffn_gate.weight, {} rows x {} ({} groups of 8)", 8, row_len, total_groups);
-    println!("  cosine after rotation alone          : {:.9}  (orthogonal; loss must be 0)", cos_rotation);
-    println!("  cosine after E8P 1 KiB codebook      : {:.6}  (train rows {} / eval rows {})", cos_e8, train_rows, 8 - train_rows);
-    println!("  cosine with the shipped E8LatticeCodebook : {:.6}", cos_shipped);
-    println!("  codebook               : {} centroids x {} i8 = {} B (exactly 1 KiB)", CENTROIDS, DIM, CODEBOOK_BYTES);
-    println!("  distinct codewords used in eval       : {} of {}", distinct.len(), CENTROIDS);
+    println!(
+        "  tensor            : blk.0.ffn_gate.weight, {} rows x {} ({} groups of 8)",
+        8, row_len, total_groups
+    );
+    println!(
+        "  cosine after rotation alone          : {:.9}  (orthogonal; loss must be 0)",
+        cos_rotation
+    );
+    println!(
+        "  cosine after E8P 1 KiB codebook      : {:.6}  (train rows {} / eval rows {})",
+        cos_e8,
+        train_rows,
+        8 - train_rows
+    );
+    println!(
+        "  cosine with the shipped E8LatticeCodebook : {:.6}",
+        cos_shipped
+    );
+    println!(
+        "  codebook               : {} centroids x {} i8 = {} B (exactly 1 KiB)",
+        CENTROIDS, DIM, CODEBOOK_BYTES
+    );
+    println!(
+        "  distinct codewords used in eval       : {} of {}",
+        distinct.len(),
+        CENTROIDS
+    );
     println!("  lookup {:.0} ops: scalar {:.2} ns/op | avx2 {:.2} ns/op ({:.2}x) | avx2==scalar rel {:.2e}",
             ops, scalar_ns, avx_ns, scalar_ns / avx_ns, rel);
     match &perf {
-        Ok((acc_fd, miss_fd)) => println!("  perf_event_open: opened L1-d reads (fd {acc_fd}) and misses (fd {miss_fd})"),
+        Ok((acc_fd, miss_fd)) => {
+            println!("  perf_event_open: opened L1-d reads (fd {acc_fd}) and misses (fd {miss_fd})")
+        }
         Err(e) => println!("  perf_event_open FAILED: {e}"),
     }
 
-    assert!((cos_rotation - 1.0).abs() < 1e-5, "rotation is not orthogonal: {cos_rotation}");
+    assert!(
+        (cos_rotation - 1.0).abs() < 1e-5,
+        "rotation is not orthogonal: {cos_rotation}"
+    );
     assert!(rel < 1e-4, "AVX2 lookup disagrees with scalar: {rel}");
 }

@@ -6,7 +6,9 @@ const P: &str = "models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc";
 
 fn path() -> Option<String> {
     for p in [P, "../../models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc"] {
-        if std::path::Path::new(p).exists() { return Some(p.into()); }
+        if std::path::Path::new(p).exists() {
+            return Some(p.into());
+        }
     }
     None
 }
@@ -14,12 +16,18 @@ fn path() -> Option<String> {
 fn run(m: &mut DeepSeekModel, ids: &[u32], n: usize) -> (Vec<Vec<f32>>, Vec<u32>) {
     let mut all = Vec::new();
     let mut pos = 0;
-    for &t in ids { m.forward(t, pos).unwrap(); all.push(m.logits.clone()); pos += 1; }
+    for &t in ids {
+        m.forward(t, pos).unwrap();
+        all.push(m.logits.clone());
+        pos += 1;
+    }
     let mut out = Vec::new();
     for _ in 0..n {
         let nx = m.argmax();
         out.push(nx);
-        m.forward(nx, pos).unwrap(); all.push(m.logits.clone()); pos += 1;
+        m.forward(nx, pos).unwrap();
+        all.push(m.logits.clone());
+        pos += 1;
     }
     (all, out)
 }
@@ -27,20 +35,27 @@ fn run(m: &mut DeepSeekModel, ids: &[u32], n: usize) -> (Vec<Vec<f32>>, Vec<u32>
 fn tui_like(p: &str, prompt: &str, params: versorc_runtime::sampler::SamplingParams) -> String {
     let mut m = DeepSeekModel::open_autonomous(p, 512, true).unwrap();
     let mut ids = m.tokenizer.encode(prompt);
-    if let Some(b) = m.cfg.bos_id { if ids.first() != Some(&b) { ids.insert(0, b); } }
+    if let Some(b) = m.cfg.bos_id {
+        if ids.first() != Some(&b) {
+            ids.insert(0, b);
+        }
+    }
     let n = ids.len();
     m.prefill_at(&ids[..n - 1], 0).unwrap();
     let mut cur = ids[n - 1];
-    let mut pos = n - 1;
     let mut out = Vec::new();
     let mut rng = 0x853c49e6748fea9b_u64;
-    for _ in 0..60 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    for pos in (n - 1)..(n - 1 + 60) {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((rng >> 33) as f32) / (1u64 << 31) as f32;
         let t = m.step_generate(cur, pos, &params, u).unwrap();
-        pos += 1;
-        if Some(t) == m.tokenizer.eos_id { break; }
-        out.push(t); cur = t;
+        if Some(t) == m.tokenizer.eos_id {
+            break;
+        }
+        out.push(t);
+        cur = t;
     }
     m.tokenizer.decode(&out)
 }
@@ -52,19 +67,19 @@ fn sampler_isolation_spanish() {
     let prompt_es = "<|user|>\ncomo se forma una laguna\n<|assistant|>\n";
     let prompt_en = "<|user|>\nHow is a lake formed?\n<|assistant|>\n";
     let prompt_flea = "<|user|>\nWhat is the danger of a flea?\n<|assistant|>\n";
-    
+
     let t02 = SamplingParams::new(0.2, 0.9, 1.1);
     let t07 = SamplingParams::new(0.7, 0.9, 1.1);
-    
+
     println!("\n=== ENGLISH: How is a lake formed? (T=0.2) ===");
-    println!("{}", tui_like(&p, prompt_en, t02.clone()));
-    
+    println!("{}", tui_like(&p, prompt_en, t02));
+
     println!("\n=== ENGLISH: What is the danger of a flea? (T=0.2) ===");
-    println!("{}", tui_like(&p, prompt_flea, t02.clone()));
-    
+    println!("{}", tui_like(&p, prompt_flea, t02));
+
     println!("\n=== SPANISH: como se forma una laguna (T=0.2) ===");
     println!("{}", tui_like(&p, prompt_es, t02));
-    
+
     println!("\n=== SPANISH: como se forma una laguna (T=0.7) ===");
     println!("{}", tui_like(&p, prompt_es, t07));
 }
@@ -78,7 +93,11 @@ fn quality_gpu_vs_cpu() {
     cpu.k_cache = vec![vec![0.0f32; 256 * kv_dim]; cpu.cfg.n_layers];
     cpu.v_cache = cpu.k_cache.clone();
     let mut ids = cpu.tokenizer.encode(prompt);
-    if let Some(b) = cpu.cfg.bos_id { if ids.first() != Some(&b) { ids.insert(0, b); } }
+    if let Some(b) = cpu.cfg.bos_id {
+        if ids.first() != Some(&b) {
+            ids.insert(0, b);
+        }
+    }
     println!("ids={:?}\nroundtrip={:?}", ids, cpu.tokenizer.decode(&ids));
     cpu.gpu_pipeline = None;
     cpu.fused_moe_pipeline = None;
@@ -92,7 +111,11 @@ fn quality_gpu_vs_cpu() {
     println!("GPU : {:?}", gpu.tokenizer.decode(&og));
 
     for (i, (a, b)) in lc.iter().zip(&lg).enumerate().take(ids.len() + 4) {
-        let e = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let e = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max);
         println!("pos {:>2} max|dlogit| = {:.4e}", i, e);
     }
 }
@@ -145,9 +168,13 @@ fn multiturn_kv_cache_stability() {
 
         let t_decode = std::time::Instant::now();
         for _ in 0..128 {
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
-            let next_tok = m.step_generate(curr_tok, kv_cache_pos, &params, rng_unit).unwrap();
+            let next_tok = m
+                .step_generate(curr_tok, kv_cache_pos, &params, rng_unit)
+                .unwrap();
             kv_cache_pos += 1;
 
             let piece = m.tokenizer.decode(&[next_tok]);

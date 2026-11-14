@@ -46,39 +46,35 @@ fn ref_ffn(gate: &K::Mat, up: &K::Mat, down: &K::Mat, x: &[f32]) -> (Vec<f32>, V
     let ff = gate.rows;
     let mut g = vec![0.0f64; ff];
     let mut u = vec![0.0f64; ff];
-    for i in 0..ff {
+    for (i, (g_slot, u_slot)) in g.iter_mut().zip(u.iter_mut()).enumerate() {
         let mut acc = 0.0f64;
-        for j in 0..d {
-            acc += (gate.data[i * d + j] as f64) * (x[j] as f64);
+        for (j, &xj) in x.iter().enumerate().take(d) {
+            acc += (gate.data[i * d + j] as f64) * (xj as f64);
         }
-        g[i] = acc;
+        *g_slot = acc;
         let mut acc2 = 0.0f64;
-        for j in 0..d {
-            acc2 += (up.data[i * d + j] as f64) * (x[j] as f64);
+        for (j, &xj) in x.iter().enumerate().take(d) {
+            acc2 += (up.data[i * d + j] as f64) * (xj as f64);
         }
-        u[i] = acc2;
+        *u_slot = acc2;
     }
     let mut act = vec![0.0f32; ff];
-    for i in 0..ff {
-        act[i] = (silu64(g[i]) * u[i]) as f32;
+    for ((a, &gi), &ui) in act.iter_mut().zip(&g).zip(&u) {
+        *a = (silu64(gi) * ui) as f32;
     }
     let mut y = vec![0.0f64; d];
-    for j in 0..d {
+    for (j, y_slot) in y.iter_mut().enumerate() {
         let mut acc = 0.0f64;
-        for i in 0..ff {
-            acc += (down.data[j * ff + i] as f64) * (act[i] as f64);
+        for (i, &ai) in act.iter().enumerate() {
+            acc += (down.data[j * ff + i] as f64) * (ai as f64);
         }
-        y[j] = acc;
+        *y_slot = acc;
     }
     (y.iter().map(|v| *v as f32).collect(), act)
 }
 
 /// Runs one candidate matrix over the held-out set and returns aggregate fidelity.
-fn fidelity_of(
-    cand: &K::Candidate,
-    inputs: &[Vec<f32>],
-    reference: &[Vec<f32>],
-) -> Fidelity {
+fn fidelity_of(cand: &K::Candidate, inputs: &[Vec<f32>], reference: &[Vec<f32>]) -> Fidelity {
     let mut scratch = vec![0.0f32; cand.scratch_len()];
     let mut y = vec![0.0f32; cand.rows];
     let mut samples = Vec::with_capacity(inputs.len());
@@ -197,7 +193,10 @@ fn crucible_determinism_selfcheck() {
     let ha = hash_vectors(&[a]);
     let hb = hash_vectors(&[b]);
     assert_eq!(ha, hb);
-    println!("determinism self-check: hash={:#018x} (identical across two runs)", ha);
+    println!(
+        "determinism self-check: hash={:#018x} (identical across two runs)",
+        ha
+    );
 }
 
 // ----------------------------------------------------------------------------
@@ -207,17 +206,21 @@ fn crucible_determinism_selfcheck() {
 #[test]
 #[ignore = "release-only, needs a real GGUF; run per tests/CRUCIBLE.md"]
 fn crucible_pareto() {
-    assert!(
-        !cfg!(debug_assertions),
-        "crucible_pareto measures silicon time and must be run with --release \
-         (cargo test -p versorc-audit --release crucible_pareto -- --ignored --nocapture)"
-    );
+    if cfg!(debug_assertions) {
+        panic!(
+            "crucible_pareto measures silicon time and must be run with --release \
+             (cargo test -p versorc-audit --release crucible_pareto -- --ignored --nocapture)"
+        );
+    }
 
     // ---------------- model + inputs ----------------
     let model_path = std::env::var("CRUCIBLE_MODEL_PATH").unwrap_or_else(|_| {
         let fallback = "../../models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf";
         if std::path::Path::new(fallback).exists() {
-            println!("CRUCIBLE_MODEL_PATH unset; using repository default {}", fallback);
+            println!(
+                "CRUCIBLE_MODEL_PATH unset; using repository default {}",
+                fallback
+            );
             fallback.to_string()
         } else {
             panic!(
@@ -238,7 +241,10 @@ fn crucible_pareto() {
     } else {
         let alt = format!("../../{}", model_path);
         if std::path::Path::new(&alt).exists() {
-            println!("resolved CRUCIBLE_MODEL_PATH relative to workspace: {}", alt);
+            println!(
+                "resolved CRUCIBLE_MODEL_PATH relative to workspace: {}",
+                alt
+            );
             alt
         } else {
             panic!("GGUF not found at '{}' (nor as '{}')", model_path, alt);
@@ -268,8 +274,14 @@ fn crucible_pareto() {
                 (v, s)
             }
             Err(e) => {
-                println!("!! CAPTURE FAILED: {} — falling back to SYNTHETIC inputs", e);
-                (M::synthetic_inputs(want, cfg.d_model), M::CaptureSource::Synthetic)
+                println!(
+                    "!! CAPTURE FAILED: {} — falling back to SYNTHETIC inputs",
+                    e
+                );
+                (
+                    M::synthetic_inputs(want, cfg.d_model),
+                    M::CaptureSource::Synthetic,
+                )
             }
         },
     };
@@ -332,7 +344,10 @@ fn crucible_pareto() {
         ("avx2".into(), flag("avx2").to_string()),
         ("fma".into(), flag("fma").to_string()),
         ("avx512f".into(), flag("avx512f").to_string()),
-        ("avx512vpopcntdq".into(), flag("avx512vpopcntdq").to_string()),
+        (
+            "avx512vpopcntdq".into(),
+            flag("avx512vpopcntdq").to_string(),
+        ),
         ("tsc_hz".into(), format!("{:.0}", tsc_hz)),
         ("pinned_core".into(), format!("{:?}", pinned)),
         ("warmup_iters".into(), "200".into()),
@@ -355,7 +370,8 @@ fn crucible_pareto() {
 
     // Rotation effect on the weight distribution (excess kurtosis).
     let kurt_gate_raw = excess_kurtosis(&gate.data);
-    let kurt_gate_rot = excess_kurtosis(&K::rotate_rows(&gate, versorc_audit::crucible::ROTATION_SEED).data);
+    let kurt_gate_rot =
+        excess_kurtosis(&K::rotate_rows(&gate, versorc_audit::crucible::ROTATION_SEED).data);
     println!(
         "\n[Step 1] excess kurtosis (gate): raw={:.3} rotated={:.3}",
         kurt_gate_raw, kurt_gate_rot
@@ -372,15 +388,45 @@ fn crucible_pareto() {
     let up_rot = K::rotate_rows(&up, versorc_audit::crucible::ROTATION_SEED);
     let down_rot = K::rotate_rows(&down, versorc_audit::crucible::ROTATION_SEED);
 
-    cfgs.push(Cfg1 { label: "E8Sign", cand: K::e8_sign(&gate, false), matrix: "gate" });
-    cfgs.push(Cfg1 { label: "E8Sign+RHT", cand: K::e8_sign(&gate_rot, true), matrix: "gate" });
-    cfgs.push(Cfg1 { label: "E8Nibble", cand: K::e8_nibble(&gate, false), matrix: "gate" });
-    cfgs.push(Cfg1 { label: "E8Nibble+RHT", cand: K::e8_nibble(&gate_rot, true), matrix: "gate" });
-    cfgs.push(Cfg1 { label: "PROD-2bit", cand: K::prod_2bit(&gate, false), matrix: "gate" });
-    cfgs.push(Cfg1 { label: "PROD-2bit+RHT", cand: K::prod_2bit(&gate_rot, true), matrix: "gate" });
+    cfgs.push(Cfg1 {
+        label: "E8Sign",
+        cand: K::e8_sign(&gate, false),
+        matrix: "gate",
+    });
+    cfgs.push(Cfg1 {
+        label: "E8Sign+RHT",
+        cand: K::e8_sign(&gate_rot, true),
+        matrix: "gate",
+    });
+    cfgs.push(Cfg1 {
+        label: "E8Nibble",
+        cand: K::e8_nibble(&gate, false),
+        matrix: "gate",
+    });
+    cfgs.push(Cfg1 {
+        label: "E8Nibble+RHT",
+        cand: K::e8_nibble(&gate_rot, true),
+        matrix: "gate",
+    });
+    cfgs.push(Cfg1 {
+        label: "PROD-2bit",
+        cand: K::prod_2bit(&gate, false),
+        matrix: "gate",
+    });
+    cfgs.push(Cfg1 {
+        label: "PROD-2bit+RHT",
+        cand: K::prod_2bit(&gate_rot, true),
+        matrix: "gate",
+    });
     cfgs.push(Cfg1 {
         label: "Q4K",
-        cand: K::q4k("Q4K", q4_info(&gate_name), q4_raw(&gate_name), gate.rows, gate.cols),
+        cand: K::q4k(
+            "Q4K",
+            q4_info(&gate_name),
+            q4_raw(&gate_name),
+            gate.rows,
+            gate.cols,
+        ),
         matrix: "gate",
     });
 
@@ -388,18 +434,25 @@ fn crucible_pareto() {
     let mut gate_ref: Vec<Vec<f32>> = Vec::with_capacity(heldout.len());
     for x in heldout {
         let mut y = vec![0.0f32; gate.rows];
-        for i in 0..gate.rows {
+        for (i, y_slot) in y.iter_mut().enumerate() {
             let mut acc = 0.0f64;
-            for j in 0..gate.cols {
-                acc += (gate.data[i * gate.cols + j] as f64) * (x[j] as f64);
+            for (j, &xj) in x.iter().enumerate() {
+                acc += (gate.data[i * gate.cols + j] as f64) * (xj as f64);
             }
-            y[i] = acc as f32;
+            *y_slot = acc as f32;
         }
         gate_ref.push(y);
     }
 
     let mut rows1: Vec<Vec<String>> = vec![[
-        "configuration", "matrix", "bpw", "cosine", "rel-L2", "amplitude", "median µs", "median cycles",
+        "configuration",
+        "matrix",
+        "bpw",
+        "cosine",
+        "rel-L2",
+        "amplitude",
+        "median µs",
+        "median cycles",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -445,7 +498,10 @@ fn crucible_pareto() {
             note: format!("hot/cold {:.2}/{:.2} µs", lat.median_us, cold.median_us),
         });
     }
-    tables.push(("Step 1 — per-matrix fidelity and latency (gate)".into(), rows1));
+    tables.push((
+        "Step 1 — per-matrix fidelity and latency (gate)".into(),
+        rows1,
+    ));
 
     // End-to-end FFN for the three headline configurations.
     struct E2E {
@@ -457,9 +513,21 @@ fn crucible_pareto() {
     let e2es: Vec<E2E> = vec![
         E2E {
             label: "Q4_K dense",
-            g: K::q4k("Q4K", q4_info(&gate_name), q4_raw(&gate_name), gate.rows, gate.cols),
+            g: K::q4k(
+                "Q4K",
+                q4_info(&gate_name),
+                q4_raw(&gate_name),
+                gate.rows,
+                gate.cols,
+            ),
             u: K::q4k("Q4K", q4_info(&up_name), q4_raw(&up_name), up.rows, up.cols),
-            d: K::q4k("Q4K", q4_info(&down_name), q4_raw(&down_name), down.rows, down.cols),
+            d: K::q4k(
+                "Q4K",
+                q4_info(&down_name),
+                q4_raw(&down_name),
+                down.rows,
+                down.cols,
+            ),
         },
         E2E {
             label: "E8Nibble+RHT dense",
@@ -569,7 +637,10 @@ fn crucible_pareto() {
         let h2 = hash_vectors(&outs2);
         assert_eq!(h1, h2, "fidelity path is not bit-reproducible");
         env.push(("output_hash".into(), format!("{:#x}", h1)));
-        println!("[Step 1] determinism: two full passes hash to {:#x} (identical)", h1);
+        println!(
+            "[Step 1] determinism: two full passes hash to {:#x} (identical)",
+            h1
+        );
     }
 
     // Step 1 verdict (H1).
@@ -637,29 +708,29 @@ fn crucible_pareto() {
 
     // Sign-correlation cluster scorer built on the same bitplanes.
     let planes = K::dual_rotor_planes(&gate);
-    let n_clusters = (cfg.d_ff + CLUSTER_SIZE - 1) / CLUSTER_SIZE;
-    let wpr = (cfg.d_model + 63) / 64;
+    let n_clusters = cfg.d_ff.div_ceil(CLUSTER_SIZE);
+    let wpr = cfg.d_model.div_ceil(64);
     let mut cluster_sig: Vec<Vec<u64>> = vec![Vec::new(); n_clusters];
-    for c in 0..n_clusters {
+    for (c, sig_slot) in cluster_sig.iter_mut().enumerate() {
         let lo = c * CLUSTER_SIZE;
         let hi = ((c + 1) * CLUSTER_SIZE).min(cfg.d_ff);
         // OR-fold the neurons' sign planes into a per-cluster signature.
         let mut sig = vec![0u64; wpr];
         for r in lo..hi {
-            for w in 0..wpr {
+            for (w, sig_w) in sig.iter_mut().enumerate() {
                 let bw = planes.bitplane_0[r * wpr + w];
                 // Majority-ish fold: keep the union of positive sign bits.
-                sig[w] |= bw;
+                *sig_w |= bw;
             }
         }
-        cluster_sig[c] = sig;
+        *sig_slot = sig;
     }
 
     let mut recall_dr = Vec::new();
     let mut spear_dr = Vec::new();
     let mut xbits = vec![0u64; wpr];
     for (x, a) in heldout.iter().zip(&ref_act) {
-        versorc_core::clifford::binarize_input_into(x, &mut xbits);
+        versorc_core::archive_legacy::clifford::binarize_input_into(x, &mut xbits);
         let mut scores = vec![0.0f64; n_clusters];
         for c in 0..n_clusters {
             let mut pop = 0u32;
@@ -679,11 +750,11 @@ fn crucible_pareto() {
     let spear_dr_mean = spear_dr.iter().sum::<f64>() / spear_dr.len() as f64;
 
     let mut mv_route = || {
-        versorc_core::clifford::binarize_input_into(&x0, &mut xbits);
+        versorc_core::archive_legacy::clifford::binarize_input_into(&x0, &mut xbits);
         let mut acc = 0u32;
-        for c in 0..n_clusters {
-            for w in 0..wpr {
-                acc = acc.wrapping_add((cluster_sig[c][w] ^ xbits[w]).count_ones());
+        for sig in cluster_sig.iter().take(n_clusters) {
+            for (&sig_w, &xw) in sig.iter().zip(&xbits) {
+                acc = acc.wrapping_add((sig_w ^ xw).count_ones());
             }
         }
         black_box(acc);
@@ -724,13 +795,41 @@ fn crucible_pareto() {
         "Step 2 — DualRotor: value path vs router".into(),
         vec![
             vec!["use".into(), "metric".into(), "value".into()],
-            vec!["value (gate·x, up·x)".into(), "cos(SwiGLU act)".into(), format!("{:.4}", f_dr.cosine)],
-            vec!["value".into(), "rel-L2".into(), format!("{:.4}", f_dr.rel_l2)],
-            vec!["value".into(), "amplitude".into(), format!("{:.4}", f_dr.amplitude)],
-            vec!["value".into(), "rel err where |gate|<0.5".into(), format!("{:.3}", mean_near_zero)],
-            vec!["router".into(), "Recall@20%".into(), format!("{:.3}", recall_dr_mean)],
-            vec!["router".into(), "Spearman".into(), format!("{:.3}", spear_dr_mean)],
-            vec!["router".into(), "latency µs".into(), format!("{:.2}", route_lat.median_us)],
+            vec![
+                "value (gate·x, up·x)".into(),
+                "cos(SwiGLU act)".into(),
+                format!("{:.4}", f_dr.cosine),
+            ],
+            vec![
+                "value".into(),
+                "rel-L2".into(),
+                format!("{:.4}", f_dr.rel_l2),
+            ],
+            vec![
+                "value".into(),
+                "amplitude".into(),
+                format!("{:.4}", f_dr.amplitude),
+            ],
+            vec![
+                "value".into(),
+                "rel err where |gate|<0.5".into(),
+                format!("{:.3}", mean_near_zero),
+            ],
+            vec![
+                "router".into(),
+                "Recall@20%".into(),
+                format!("{:.3}", recall_dr_mean),
+            ],
+            vec![
+                "router".into(),
+                "Spearman".into(),
+                format!("{:.3}", spear_dr_mean),
+            ],
+            vec![
+                "router".into(),
+                "latency µs".into(),
+                format!("{:.2}", route_lat.median_us),
+            ],
         ],
     ));
 
@@ -781,8 +880,8 @@ fn crucible_pareto() {
         let hi = ((c + 1) * CLUSTER_SIZE).min(cfg.d_ff);
         let mut mean_row = vec![0.0f32; cfg.d_model];
         for r in lo..hi {
-            for j in 0..cfg.d_model {
-                mean_row[j] += gate.data[r * cfg.d_model + j];
+            for (j, mean_j) in mean_row.iter_mut().enumerate() {
+                *mean_j += gate.data[r * cfg.d_model + j];
             }
         }
         let inv = 1.0 / (hi - lo).max(1) as f32;
@@ -854,8 +953,8 @@ fn crucible_pareto() {
     let mut mv_puf = || {
         let q = puf.synthesize_from_f32(&x0, 0.0);
         let mut acc = 0.0f64;
-        for c in 0..n_clusters {
-            acc += FrequencyModulatedPuf::normalized_resonance(&q, &cluster_vocablo[c]) as f64;
+        for voc in cluster_vocablo.iter().take(n_clusters) {
+            acc += FrequencyModulatedPuf::normalized_resonance(&q, voc) as f64;
         }
         black_box(acc);
     };
@@ -871,7 +970,9 @@ fn crucible_pareto() {
     );
     println!(
         "[Step 3] both   recall@20%={:.3} spearman={:.3} {:.1} µs",
-        r_both, s_both_m, ridge_lat.median_us + puf_lat.median_us
+        r_both,
+        s_both_m,
+        ridge_lat.median_us + puf_lat.median_us
     );
 
     let gain = (r_both - r_ridge) * 100.0;
@@ -894,10 +995,30 @@ fn crucible_pareto() {
     tables.push((
         "Step 3 — routing quality (held-out, 128 vectors)".into(),
         vec![
-            vec!["router".into(), "Recall@20%".into(), "Spearman".into(), "latency µs".into()],
-            vec!["W_ridge".into(), format!("{:.3}", r_ridge), format!("{:.3}", s_ridge_m), format!("{:.1}", ridge_lat.median_us)],
-            vec!["ARX-NCO/PUF".into(), format!("{:.3}", r_puf), format!("{:.3}", s_puf_m), format!("{:.1}", puf_lat.median_us)],
-            vec!["combined".into(), format!("{:.3}", r_both), format!("{:.3}", s_both_m), format!("{:.1}", ridge_lat.median_us + puf_lat.median_us)],
+            vec![
+                "router".into(),
+                "Recall@20%".into(),
+                "Spearman".into(),
+                "latency µs".into(),
+            ],
+            vec![
+                "W_ridge".into(),
+                format!("{:.3}", r_ridge),
+                format!("{:.3}", s_ridge_m),
+                format!("{:.1}", ridge_lat.median_us),
+            ],
+            vec![
+                "ARX-NCO/PUF".into(),
+                format!("{:.3}", r_puf),
+                format!("{:.3}", s_puf_m),
+                format!("{:.1}", puf_lat.median_us),
+            ],
+            vec![
+                "combined".into(),
+                format!("{:.3}", r_both),
+                format!("{:.3}", s_both_m),
+                format!("{:.1}", ridge_lat.median_us + puf_lat.median_us),
+            ],
         ],
     ));
 
@@ -920,7 +1041,11 @@ fn crucible_pareto() {
             (r, e)
         })
         .collect();
-    row_energy.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    row_energy.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     let hot_idx: Vec<usize> = row_energy[..n_hot].iter().map(|(i, _)| *i).collect();
     let cold_idx: Vec<usize> = (0..cfg.d_ff).filter(|i| !hot_idx.contains(i)).collect();
 
@@ -939,10 +1064,16 @@ fn crucible_pareto() {
     let (qg, sg_hot) = K::int8_rows(&gate_hot);
     let (qu, su_hot) = K::int8_rows(&up_hot);
     let (qd, sd_hot) = K::int8_rows(&down_hot_rows);
-    let hot_bytes = qg.len() + qu.len() + qd.len() + 4 * (sg_hot.len() + su_hot.len() + sd_hot.len());
+    let hot_bytes =
+        qg.len() + qu.len() + qd.len() + 4 * (sg_hot.len() + su_hot.len() + sd_hot.len());
 
     let mut rows4: Vec<Vec<String>> = vec![[
-        "mode", "bpw read", "latency µs (median)", "cosine vs FP32", "amplitude", "code-gen correct?",
+        "mode",
+        "bpw read",
+        "latency µs (median)",
+        "cosine vs FP32",
+        "amplitude",
+        "code-gen correct?",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1044,15 +1175,22 @@ fn crucible_pareto() {
                     down_sel.push(down.data[j * cfg.d_ff + i]);
                 }
                 // Zero-pad to the codec block: a zero column contributes exactly 0.
-                for _ in 0..pad {
-                    down_sel.push(0.0);
-                }
+                down_sel.resize(down_sel.len() + pad, 0.0);
             }
             let down_cold = K::Mat::new(cfg.d_model, cols_len, down_sel);
 
-            let cg = K::e8_nibble(&K::rotate_rows(&gate_cold, versorc_audit::crucible::ROTATION_SEED), true);
-            let cu = K::e8_nibble(&K::rotate_rows(&up_cold, versorc_audit::crucible::ROTATION_SEED), true);
-            let cd = K::e8_nibble(&K::rotate_rows(&down_cold, versorc_audit::crucible::ROTATION_SEED), true);
+            let cg = K::e8_nibble(
+                &K::rotate_rows(&gate_cold, versorc_audit::crucible::ROTATION_SEED),
+                true,
+            );
+            let cu = K::e8_nibble(
+                &K::rotate_rows(&up_cold, versorc_audit::crucible::ROTATION_SEED),
+                true,
+            );
+            let cd = K::e8_nibble(
+                &K::rotate_rows(&down_cold, versorc_audit::crucible::ROTATION_SEED),
+                true,
+            );
 
             let mut yg_cold = vec![0.0f32; chosen.len()];
             let mut yu_cold = vec![0.0f32; chosen.len()];
@@ -1114,10 +1252,22 @@ fn crucible_pareto() {
     tables.push(("Step 4 — sparsity vs Amdahl".into(), rows4));
 
     // Error decomposition: quantization (Test A) vs pruning (B/C minus A).
-    let prune_b = a_cos - e2e_result.get("Test B: 10% Q8 hot + 50% E8 cold").map(|v| v.1).unwrap_or(f64::NAN);
+    let prune_b = a_cos
+        - e2e_result
+            .get("Test B: 10% Q8 hot + 50% E8 cold")
+            .map(|v| v.1)
+            .unwrap_or(f64::NAN);
     let _ = prune_b;
-    let b_cos = points.iter().find(|p| p.name.starts_with("Test B")).map(|p| p.cosine).unwrap_or(f64::NAN);
-    let c_cos = points.iter().find(|p| p.name.starts_with("Test C")).map(|p| p.cosine).unwrap_or(f64::NAN);
+    let b_cos = points
+        .iter()
+        .find(|p| p.name.starts_with("Test B"))
+        .map(|p| p.cosine)
+        .unwrap_or(f64::NAN);
+    let c_cos = points
+        .iter()
+        .find(|p| p.name.starts_with("Test C"))
+        .map(|p| p.cosine)
+        .unwrap_or(f64::NAN);
     println!(
         "[Step 4] decomposition: quantization loss (1 - cos_A) = {:.4}; pruning loss (cos_A - cos_B) = {:.4}; (cos_A - cos_C) = {:.4}",
         1.0 - a_cos,
@@ -1161,7 +1311,9 @@ fn crucible_pareto() {
 
     // Hard requirement: the headline numbers must be real.
     assert!(
-        points.iter().all(|p| p.cosine.is_finite() && p.median_us > 0.0),
+        points
+            .iter()
+            .all(|p| p.cosine.is_finite() && p.median_us > 0.0),
         "measured points contain non-finite values"
     );
 }

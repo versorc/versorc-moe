@@ -17,17 +17,27 @@ fn heavy_switching_stays_within_budget() {
         let id = (i * 37 + i / 7) % n_experts;
         let evicted = reg.note_hit(id, token).expect("note_hit");
         total_evictions += evicted.len();
-        assert_eq!(reg.tier_of(id), Some(ExpertTier::VramHot), "hit must promote");
-        assert!(reg.resident_bytes() <= budget, "budget exceeded: {} > {}",
-                reg.resident_bytes(), budget);
+        assert_eq!(
+            reg.tier_of(id),
+            Some(ExpertTier::VramHot),
+            "hit must promote"
+        );
+        assert!(
+            reg.resident_bytes() <= budget,
+            "budget exceeded: {} > {}",
+            reg.resident_bytes(),
+            budget
+        );
         assert!(reg.count(ExpertTier::VramHot) <= budget / expert_bytes);
         // every expert remains addressable regardless of tier
         assert!(reg.tier_of(id).is_some());
     }
     println!(
         "20k routed hits | evictions={} | resident={} B | vram={} ram={} cold={}",
-        total_evictions, reg.resident_bytes(),
-        reg.count(ExpertTier::VramHot), reg.count(ExpertTier::RamWarm),
+        total_evictions,
+        reg.resident_bytes(),
+        reg.count(ExpertTier::VramHot),
+        reg.count(ExpertTier::RamWarm),
         reg.count(ExpertTier::MmapCold)
     );
     assert!(total_evictions > 0, "stress pattern produced no switching");
@@ -45,6 +55,10 @@ fn budget_smaller_than_one_expert_does_not_thrash() {
     let mut reg = ExpertRegistry::new(4, 4 << 20, 1 << 20);
     let evicted = reg.note_hit(0, 1).expect("note_hit");
     assert!(evicted.is_empty());
-    assert_eq!(reg.tier_of(0), Some(ExpertTier::RamWarm), "cannot fit: stays warm");
+    assert_eq!(
+        reg.tier_of(0),
+        Some(ExpertTier::RamWarm),
+        "cannot fit: stays warm"
+    );
     assert_eq!(reg.resident_bytes(), 0);
 }

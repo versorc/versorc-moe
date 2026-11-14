@@ -42,7 +42,7 @@ fn glibc_heap_in_use() -> Option<i64> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         let info = libc::mallinfo2();
-        return Some(info.uordblks as i64);
+        Some(info.uordblks as i64)
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
@@ -84,10 +84,11 @@ pub fn run_zero_alloc_audit<P: AsRef<Path>>(
             }
 
             if let Some(cold_raw) = m.cold_payload_bytes(l) {
-                if cold_raw.len() >= std::mem::size_of::<versorc_core::vrc::VrcColdPayloadHeader>() {
+                if cold_raw.len() >= std::mem::size_of::<versorc_core::vrc::VrcColdPayloadHeader>()
+                {
                     let ch = unsafe {
                         std::ptr::read_unaligned(
-                            cold_raw.as_ptr() as *const versorc_core::vrc::VrcColdPayloadHeader,
+                            cold_raw.as_ptr() as *const versorc_core::vrc::VrcColdPayloadHeader
                         )
                     };
                     total += 6;
@@ -141,7 +142,10 @@ pub fn run_zero_alloc_audit<P: AsRef<Path>>(
                 (
                     (after - before) / CALLS as i64,
                     CALLS,
-                    format!("mallinfo2().uordblks delta across {} forward_layer calls", CALLS),
+                    format!(
+                        "mallinfo2().uordblks delta across {} forward_layer calls",
+                        CALLS
+                    ),
                 )
             }
             None => (
@@ -153,7 +157,7 @@ pub fn run_zero_alloc_audit<P: AsRef<Path>>(
     };
 
     // ---- Silicon microbenchmark: strided gather vs unit-stride SAXPY -------
-    let n_hot = hot_count.min(d_ff).min(2048).max(1);
+    let n_hot = hot_count.min(d_ff).clamp(1, 2048);
     let down_w = vec![0.01f32; n_hot * d_model];
     let h = vec![0.5f32; n_hot];
     let mut out_strided = vec![0.0f32; d_model];

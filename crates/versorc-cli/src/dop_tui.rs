@@ -169,7 +169,12 @@ pub struct Rect {
 
 impl Rect {
     pub fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Split horizontally into [left, right] by ratio (e.g. 0.5 for 50/50 split)
@@ -220,7 +225,10 @@ impl DopTerminal {
     pub fn query_terminal_size() -> (u16, u16) {
         unsafe {
             let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+            if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+                && ws.ws_col > 0
+                && ws.ws_row > 0
+            {
                 (ws.ws_col, ws.ws_row)
             } else {
                 (120, 36) // Fallback default
@@ -327,27 +335,36 @@ impl DopTerminal {
         let bottom = r.y + r.height - 1;
 
         // Corners
-        self.back_buffer.set_cell(r.x, r.y, DopCell::new('┌', border_color, 0, ATTR_BOLD));
-        self.back_buffer.set_cell(right, r.y, DopCell::new('┐', border_color, 0, ATTR_BOLD));
-        self.back_buffer.set_cell(r.x, bottom, DopCell::new('└', border_color, 0, ATTR_BOLD));
-        self.back_buffer.set_cell(right, bottom, DopCell::new('┘', border_color, 0, ATTR_BOLD));
+        self.back_buffer
+            .set_cell(r.x, r.y, DopCell::new('┌', border_color, 0, ATTR_BOLD));
+        self.back_buffer
+            .set_cell(right, r.y, DopCell::new('┐', border_color, 0, ATTR_BOLD));
+        self.back_buffer
+            .set_cell(r.x, bottom, DopCell::new('└', border_color, 0, ATTR_BOLD));
+        self.back_buffer
+            .set_cell(right, bottom, DopCell::new('┘', border_color, 0, ATTR_BOLD));
 
         // Horizontal borders
         for x in (r.x + 1)..right {
-            self.back_buffer.set_cell(x, r.y, DopCell::new('─', border_color, 0, 0));
-            self.back_buffer.set_cell(x, bottom, DopCell::new('─', border_color, 0, 0));
+            self.back_buffer
+                .set_cell(x, r.y, DopCell::new('─', border_color, 0, 0));
+            self.back_buffer
+                .set_cell(x, bottom, DopCell::new('─', border_color, 0, 0));
         }
 
         // Vertical borders
         for y in (r.y + 1)..bottom {
-            self.back_buffer.set_cell(r.x, y, DopCell::new('│', border_color, 0, 0));
-            self.back_buffer.set_cell(right, y, DopCell::new('│', border_color, 0, 0));
+            self.back_buffer
+                .set_cell(r.x, y, DopCell::new('│', border_color, 0, 0));
+            self.back_buffer
+                .set_cell(right, y, DopCell::new('│', border_color, 0, 0));
         }
 
         // Title
         if !title.is_empty() && r.width > (title.len() as u16 + 4) {
             let title_str = format!(" {} ", title);
-            self.back_buffer.print_str(r.x + 2, r.y, &title_str, 255, 0, ATTR_BOLD);
+            self.back_buffer
+                .print_str(r.x + 2, r.y, &title_str, 255, 0, ATTR_BOLD);
         }
     }
 
@@ -363,7 +380,8 @@ impl DopTerminal {
         for i in 0..bar_w {
             let ch = if i < filled { '█' } else { '░' };
             let col = if i < filled { color } else { 238 };
-            self.back_buffer.set_cell(bar_x + i, y, DopCell::new(ch, col, 0, 0));
+            self.back_buffer
+                .set_cell(bar_x + i, y, DopCell::new(ch, col, 0, 0));
         }
     }
 }
@@ -413,7 +431,8 @@ impl Drop for RawModeGuard {
 
 pub fn handle_tui(args: &[String]) {
     let bench_mode = args.iter().any(|a| a == "--bench" || a == "-b");
-    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let is_tty =
+        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
 
     if bench_mode || !is_tty {
         run_tui_benchmark();
@@ -452,11 +471,32 @@ pub fn run_tui_benchmark() {
         term.draw_box(right, " 64-Bit DOP Word Stream ", 49);
 
         let ratio = ((f % 100) as f32) / 100.0;
-        term.draw_gauge(left.x + 2, left.y + 3, left.width.saturating_sub(4), "VRAM Budget", ratio, 46);
-        term.draw_gauge(left.x + 2, left.y + 5, left.width.saturating_sub(4), "KV Cache", 0.35, 33);
+        term.draw_gauge(
+            left.x + 2,
+            left.y + 3,
+            left.width.saturating_sub(4),
+            "VRAM Budget",
+            ratio,
+            46,
+        );
+        term.draw_gauge(
+            left.x + 2,
+            left.y + 5,
+            left.width.saturating_sub(4),
+            "KV Cache",
+            0.35,
+            33,
+        );
 
         // Frame number
-        term.back_buffer.print_str(left.x + 2, left.y + 8, &format!("Frame: {:06}", f), 255, 0, ATTR_BOLD);
+        term.back_buffer.print_str(
+            left.x + 2,
+            left.y + 8,
+            &format!("Frame: {:06}", f),
+            255,
+            0,
+            ATTR_BOLD,
+        );
 
         // Benchmark only computes the 64-bit differential dirty words (zero I/O overhead)
         let mut dirty_count = 0usize;
@@ -476,7 +516,11 @@ pub fn run_tui_benchmark() {
 
     println!("* Frames Evaluated:       {}", total_frames);
     println!("* Total Elapsed:          {:.3} ms", elapsed_sec * 1000.0);
-    println!("* Differential Latency:   {:.2} ns/frame ({:.2} µs/frame)", ns_per_frame, ns_per_frame / 1000.0);
+    println!(
+        "* Differential Latency:   {:.2} ns/frame ({:.2} µs/frame)",
+        ns_per_frame,
+        ns_per_frame / 1000.0
+    );
     println!("* Theoretical Peak FPS:   {:.0} frames/second", fps);
     println!("* Allocations in Loop:    0 (L1d Cache Resident, Flat 64-Byte Strided Words)");
     println!("\x1b[32m[PASS] 64-Byte Cache-Line Alignment Verified\x1b[0m\n");
@@ -495,19 +539,24 @@ impl<'a> TuiPanelWriter<'a> {
         if self.cur_y < self.max_y {
             let max_chars = self.inner_w as usize;
             let truncated: String = text.chars().take(max_chars).collect();
-            self.term.back_buffer.print_str(self.left_x, self.cur_y, &truncated, fg, 0, attrs);
+            self.term
+                .back_buffer
+                .print_str(self.left_x, self.cur_y, &truncated, fg, 0, attrs);
             self.cur_y += 1;
         }
     }
 
     fn print_gauge(&mut self, label: &str, ratio: f32, color: u8, subtext: &str) {
         if self.cur_y < self.max_y {
-            self.term.draw_gauge(self.left_x, self.cur_y, self.inner_w, label, ratio, color);
+            self.term
+                .draw_gauge(self.left_x, self.cur_y, self.inner_w, label, ratio, color);
             self.cur_y += 1;
             if !subtext.is_empty() && self.cur_y < self.max_y {
                 let max_chars = self.inner_w as usize;
                 let truncated: String = subtext.chars().take(max_chars).collect();
-                self.term.back_buffer.print_str(self.left_x, self.cur_y, &truncated, 244, 0, 0);
+                self.term
+                    .back_buffer
+                    .print_str(self.left_x, self.cur_y, &truncated, 244, 0, 0);
                 self.cur_y += 1;
             }
         }
@@ -562,13 +611,19 @@ pub fn run_interactive_tui(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let (mut backend, mut tokenizer, mut model_filename) = match crate::serve::load_configured_backend_with_dram(model_tag, gguf_path, cluster_spec, dram_budget_bytes) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            return;
-        }
-    };
+    let (mut backend, mut tokenizer, mut model_filename) =
+        match crate::serve::load_configured_backend_with_dram(
+            model_tag,
+            gguf_path,
+            cluster_spec,
+            dram_budget_bytes,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
+                return;
+            }
+        };
 
     let mut dop_buffer = DopSessionBuffer::with_capacity(8192);
     let mut system_tokens = Vec::new();
@@ -613,17 +668,38 @@ pub fn run_interactive_tui(args: &[String]) {
     let mut latest_telem = backend.telemetry();
 
     let mut chat_log: Vec<(u8, String)> = vec![
-        (45, format!("[SYSTEM] Active Model: {} [{}]", model_filename, if backend.is_moe() { "MoE Multi-Strata" } else { "Dense VRC" })),
-        (48, if backend.is_moe() {
-            if gpu_name.contains("RTX") || gpu_name.contains("NVIDIA") || gpu_name.contains("Vulkan") || gpu_name.contains("GB VRAM") {
-                format!("[SYSTEM] Execution Strata: VRAM Hot Arena ({}) -> Host RAM -> ZRAM (LZ4) -> NVMe", gpu_name)
+        (
+            45,
+            format!(
+                "[SYSTEM] Active Model: {} [{}]",
+                model_filename,
+                if backend.is_moe() {
+                    "MoE Multi-Strata"
+                } else {
+                    "Dense VRC"
+                }
+            ),
+        ),
+        (
+            48,
+            if backend.is_moe() {
+                if gpu_name.contains("RTX")
+                    || gpu_name.contains("NVIDIA")
+                    || gpu_name.contains("Vulkan")
+                    || gpu_name.contains("GB VRAM")
+                {
+                    format!("[SYSTEM] Execution Strata: VRAM Hot Arena ({}) -> Host RAM -> ZRAM (LZ4) -> NVMe", gpu_name)
+                } else {
+                    "[SYSTEM] Execution Strata: Host RAM -> ZRAM (LZ4) -> NVMe Backing (AVX2 CPU Engine)".to_string()
+                }
             } else {
-                "[SYSTEM] Execution Strata: Host RAM -> ZRAM (LZ4) -> NVMe Backing (AVX2 CPU Engine)".to_string()
-            }
-        } else {
-            "[SYSTEM] In-Process Tools Ready: bash, read_file, write_file, list_dir".to_string()
-        }),
-        (244, "[TIP] Type prompt or command: /model <name> | /models | /reset | /exit".to_string()),
+                "[SYSTEM] In-Process Tools Ready: bash, read_file, write_file, list_dir".to_string()
+            },
+        ),
+        (
+            244,
+            "[TIP] Type prompt or command: /model <name> | /models | /reset | /exit".to_string(),
+        ),
     ];
     let mut input_buf = String::new();
     let mut status_msg = "IDLE | Type your request and press [Enter] | [Esc] to Exit".to_string();
@@ -691,21 +767,47 @@ pub fn run_interactive_tui(args: &[String]) {
 
         // Header info
         writer.print_line(&format!("Model: {}", model_name), 255, ATTR_BOLD);
-        let engine_str = if !gpu_str.is_empty() && !gpu_str.starts_with("None") && !gpu_str.contains("CPU") {
-            format!("Engine: Hardware MoE Engine ({})", gpu_str)
-        } else {
-            "Engine: Native MoE Engine (Host SIMD Compute)".to_string()
-        };
+        let engine_str =
+            if !gpu_str.is_empty() && !gpu_str.starts_with("None") && !gpu_str.contains("CPU") {
+                format!("Engine: Hardware MoE Engine ({})", gpu_str)
+            } else {
+                "Engine: Native MoE Engine (Host SIMD Compute)".to_string()
+            };
         writer.print_line(&engine_str, 46, ATTR_BOLD);
 
         // SECTION 1: ALL PROCESSING CORES & ACCELERATORS
-        writer.print_line("── Compute Cores & Hardware Accelerators ──", 250, ATTR_BOLD);
-        writer.print_line(&format!("CPU: {} ({}C/{}T)", cpu.model_name, cpu.physical_cores, cpu.logical_threads), 222, 0);
+        writer.print_line(
+            "── Compute Cores & Hardware Accelerators ──",
+            250,
+            ATTR_BOLD,
+        );
+        writer.print_line(
+            &format!(
+                "CPU: {} ({}C/{}T)",
+                cpu.model_name, cpu.physical_cores, cpu.logical_threads
+            ),
+            222,
+            0,
+        );
 
         // Overall CPU Load
         let cpu_ratio = (cpu.overall_cpu_pct / 100.0).clamp(0.0, 1.0);
-        let cpu_color = if cpu_ratio > 0.85 { 196 } else if cpu_ratio > 0.60 { 220 } else { 46 };
-        writer.print_gauge("CPU Load", cpu_ratio, cpu_color, &format!("Load: {:.1}% | SIMD: {}", cpu.overall_cpu_pct, cpu.simd_description));
+        let cpu_color = if cpu_ratio > 0.85 {
+            196
+        } else if cpu_ratio > 0.60 {
+            220
+        } else {
+            46
+        };
+        writer.print_gauge(
+            "CPU Load",
+            cpu_ratio,
+            cpu_color,
+            &format!(
+                "Load: {:.1}% | SIMD: {}",
+                cpu.overall_cpu_pct, cpu.simd_description
+            ),
+        );
 
         // Real-time Per-Core Utilization for all 16 threads
         let n_cores = cpu.core_loads_pct.len();
@@ -713,7 +815,9 @@ pub fn run_interactive_tui(args: &[String]) {
             let mut row1 = String::from("C0-7:  [");
             for i in 0..8 {
                 row1.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
-                if i < 7 { row1.push('|'); }
+                if i < 7 {
+                    row1.push('|');
+                }
             }
             row1.push(']');
             writer.print_line(&row1, 43, 0);
@@ -721,7 +825,9 @@ pub fn run_interactive_tui(args: &[String]) {
             let mut row2 = String::from("C8-15: [");
             for i in 8..16 {
                 row2.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
-                if i < 15 { row2.push('|'); }
+                if i < 15 {
+                    row2.push('|');
+                }
             }
             row2.push(']');
             writer.print_line(&row2, 43, 0);
@@ -729,7 +835,9 @@ pub fn run_interactive_tui(args: &[String]) {
             let mut row1 = String::from("Cores: [");
             for i in 0..8 {
                 row1.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
-                if i < 7 { row1.push('|'); }
+                if i < 7 {
+                    row1.push('|');
+                }
             }
             row1.push(']');
             writer.print_line(&row1, 43, 0);
@@ -742,7 +850,12 @@ pub fn run_interactive_tui(args: &[String]) {
 
         // Silicon Thermal Headroom
         let temp_ratio = (temp / 100.0).clamp(0.0, 1.0);
-        writer.print_gauge("Temp", temp_ratio, 208, &format!("{:.1}°C (Thermal Headroom: {:.1}°C)", temp, headroom));
+        writer.print_gauge(
+            "Temp",
+            temp_ratio,
+            208,
+            &format!("{:.1}°C (Thermal Headroom: {:.1}°C)", temp, headroom),
+        );
 
         // SECTION 2: ALL MEMORIES USED & MULTI-STRATA
         writer.print_line("── Complete Memory Allocations & Strata ──", 250, ATTR_BOLD);
@@ -751,29 +864,62 @@ pub fn run_interactive_tui(args: &[String]) {
         let ram_tot_gb = mem.ram_total_bytes as f64 / 1_073_741_824.0;
         let ram_used_gb = mem.ram_used_bytes as f64 / 1_073_741_824.0;
         let ram_avail_gb = mem.ram_available_bytes as f64 / 1_073_741_824.0;
-        let ram_ratio = if ram_tot_gb > 0.0 { (ram_used_gb / ram_tot_gb) as f32 } else { 0.0 };
-        let ram_color = if ram_ratio > 0.88 { 196 } else if ram_ratio > 0.75 { 220 } else { 33 };
+        let ram_ratio = if ram_tot_gb > 0.0 {
+            (ram_used_gb / ram_tot_gb) as f32
+        } else {
+            0.0
+        };
+        let ram_color = if ram_ratio > 0.88 {
+            196
+        } else if ram_ratio > 0.75 {
+            220
+        } else {
+            33
+        };
         writer.print_gauge(
             "Host RAM",
             ram_ratio,
             ram_color,
-            &format!("{:.2} / {:.2} GB [{:.0}%] (Avail: {:.2} GB)", ram_used_gb, ram_tot_gb, ram_ratio * 100.0, ram_avail_gb)
+            &format!(
+                "{:.2} / {:.2} GB [{:.0}%] (Avail: {:.2} GB)",
+                ram_used_gb,
+                ram_tot_gb,
+                ram_ratio * 100.0,
+                ram_avail_gb
+            ),
         );
 
         // 2. Process Physical RSS & Virtual Mmap
         let rss_gb = mem.process_rss_bytes as f64 / 1_073_741_824.0;
         let virt_gb = mem.process_virt_bytes as f64 / 1_073_741_824.0;
-        writer.print_line(&format!("Process RSS:  {:.2} GB (Physical RAM Resident)", rss_gb), 46, ATTR_BOLD);
-        writer.print_line(&format!("Process VIRT: {:.2} GB (Total Mmap Working Graph)", virt_gb), 147, 0);
+        writer.print_line(
+            &format!("Process RSS:  {:.2} GB (Physical RAM Resident)", rss_gb),
+            46,
+            ATTR_BOLD,
+        );
+        writer.print_line(
+            &format!("Process VIRT: {:.2} GB (Total Mmap Working Graph)", virt_gb),
+            147,
+            0,
+        );
 
         // 3. GPU Hardware Memories (dGPU GDDR6 VRAM & iGPU GTT UMA)
         let dgpu_str = if mem.dgpu_vram_used_mb <= 50 {
-            format!("dGPU VRAM:    {} / {} MB (GDDR6 Dedicated - Idle)", mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb)
+            format!(
+                "dGPU VRAM:    {} / {} MB (GDDR6 Dedicated - Idle)",
+                mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
+            )
         } else {
-            format!("dGPU VRAM:    {} / {} MB (GDDR6 Dedicated)", mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb)
+            format!(
+                "dGPU VRAM:    {} / {} MB (GDDR6 Dedicated)",
+                mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
+            )
         };
         writer.print_line(&dgpu_str, 45, 0);
-        let igpu_str = format!("iGPU Memory:  {} MB VRAM | {} / {} MB GTT UMA", mem.igpu_vram_used_mb, mem.igpu_gtt_used_mb, mem.igpu_gtt_total_mb);
+        let igpu_str = format!(
+            "iGPU Memory:  {} MB VRAM | {} / {} MB GTT UMA",
+            mem.igpu_vram_used_mb, mem.igpu_gtt_used_mb, mem.igpu_gtt_total_mb
+        );
         writer.print_line(&igpu_str, 42, 0);
 
         // 4. MoE Storage Strata (PhysicalTierStore)
@@ -794,55 +940,130 @@ pub fn run_interactive_tui(args: &[String]) {
                 4096.0
             };
 
-            if telem.vram_hot_blocks > 0 || telem.hits_vram_hot > 0 || telem.budgeted_vram_bytes > 0 {
+            if telem.vram_hot_blocks > 0 || telem.hits_vram_hot > 0 || telem.budgeted_vram_bytes > 0
+            {
                 let vram_cap_real = if telem.budgeted_vram_bytes > 0 {
                     telem.budgeted_vram_bytes as f64 / 1_048_576.0
                 } else {
                     vram_cap_mb
                 };
                 let (vram_mb, vram_ratio) = if telem.vram_total_slots > 0 {
-                    let ratio = (telem.vram_hot_blocks as f64 / telem.vram_total_slots as f64).clamp(0.0, 1.0);
+                    let ratio = (telem.vram_hot_blocks as f64 / telem.vram_total_slots as f64)
+                        .clamp(0.0, 1.0);
                     (ratio * vram_cap_real, ratio as f32)
                 } else {
                     (0.0, 0.0)
                 };
-                writer.print_gauge("Tier 0 VRAM", vram_ratio, 45, &format!("{:.1} / {:.0} MB | {} hits", vram_mb, vram_cap_real, telem.hits_vram_hot));
+                writer.print_gauge(
+                    "Tier 0 VRAM",
+                    vram_ratio,
+                    45,
+                    &format!(
+                        "{:.1} / {:.0} MB | {} hits",
+                        vram_mb, vram_cap_real, telem.hits_vram_hot
+                    ),
+                );
             }
 
             let dram_mb = telem.dram_bytes_used as f64 / 1_048_576.0;
             let dram_ratio = (dram_mb / dram_cap_mb).clamp(0.0, 1.0) as f32;
-            writer.print_gauge("Tier 1 DRAM", dram_ratio, 33, &format!("{:.1} / {:.0} MB | {} warm hits", dram_mb, dram_cap_mb, telem.hits_dram_warm));
+            writer.print_gauge(
+                "Tier 1 DRAM",
+                dram_ratio,
+                33,
+                &format!(
+                    "{:.1} / {:.0} MB | {} warm hits",
+                    dram_mb, dram_cap_mb, telem.hits_dram_warm
+                ),
+            );
 
             let zram_mb = telem.zram_bytes_used as f64 / 1_048_576.0;
             let zram_ratio = (zram_mb / zram_cap_mb).clamp(0.0, 1.0) as f32;
-            writer.print_gauge("Tier 2 ZRAM", zram_ratio, 35, &format!("{:.1} / {:.0} MB LZ4 | {} hits (dem: {})", zram_mb, zram_cap_mb, telem.hits_zram_cool, telem.demotions_to_zram));
+            writer.print_gauge(
+                "Tier 2 ZRAM",
+                zram_ratio,
+                35,
+                &format!(
+                    "{:.1} / {:.0} MB LZ4 | {} hits (dem: {})",
+                    zram_mb, zram_cap_mb, telem.hits_zram_cool, telem.demotions_to_zram
+                ),
+            );
 
             let nvme_mb = telem.bytes_read_nvme as f64 / 1_048_576.0;
-            writer.print_line(&format!("Tier 3 NVMe:  {:.1} MB read ({} cold hits)", nvme_mb, telem.hits_nvme_cold), 220, ATTR_BOLD);
-            writer.print_line(&format!("Cold Blocks:  {} paged in (demotions: {})", telem.nvme_cold_blocks, telem.demotions_to_nvme), 246, 0);
+            writer.print_line(
+                &format!(
+                    "Tier 3 NVMe:  {:.1} MB read ({} cold hits)",
+                    nvme_mb, telem.hits_nvme_cold
+                ),
+                220,
+                ATTR_BOLD,
+            );
+            writer.print_line(
+                &format!(
+                    "Cold Blocks:  {} paged in (demotions: {})",
+                    telem.nvme_cold_blocks, telem.demotions_to_nvme
+                ),
+                246,
+                0,
+            );
 
             if telem.unique_experts_activated > 0 {
-                writer.print_line(&format!("Locality:     {} uniq exp | Top20%: {:.1}% cov", telem.unique_experts_activated, telem.top20_pct_coverage * 100.0), 39, 0);
+                writer.print_line(
+                    &format!(
+                        "Locality:     {} uniq exp | Top20%: {:.1}% cov",
+                        telem.unique_experts_activated,
+                        telem.top20_pct_coverage * 100.0
+                    ),
+                    39,
+                    0,
+                );
             }
             if telem.vram_cpu_readbacks > 0 {
-                writer.print_line(&format!("WARN: {} VRAM PCIe CPU readbacks detected!", telem.vram_cpu_readbacks), 196, ATTR_BOLD);
+                writer.print_line(
+                    &format!(
+                        "WARN: {} VRAM PCIe CPU readbacks detected!",
+                        telem.vram_cpu_readbacks
+                    ),
+                    196,
+                    ATTR_BOLD,
+                );
             }
         } else {
             let kv_ratio = (dop_words as f32 / 4096.0).clamp(0.0, 1.0);
-            writer.print_gauge("KV Ring", kv_ratio, 33, &format!("{} / 4096 DOP Words (Turn #{})", dop_words, turns));
+            writer.print_gauge(
+                "KV Ring",
+                kv_ratio,
+                33,
+                &format!("{} / 4096 DOP Words (Turn #{})", dop_words, turns),
+            );
         }
 
         // 5. System Swap Space
         let swap_tot_gb = mem.swap_total_bytes as f64 / 1_073_741_824.0;
         let swap_used_gb = mem.swap_used_bytes as f64 / 1_073_741_824.0;
         if swap_tot_gb > 0.0 {
-            writer.print_line(&format!("System Swap:  {:.2} / {:.2} GB used", swap_used_gb, swap_tot_gb), 244, 0);
+            writer.print_line(
+                &format!(
+                    "System Swap:  {:.2} / {:.2} GB used",
+                    swap_used_gb, swap_tot_gb
+                ),
+                244,
+                0,
+            );
         }
 
         // SECTION 3: INFERENCE PERFORMANCE & STATUS
         writer.print_line("── Inference Performance & Latencies ──", 250, ATTR_BOLD);
-        writer.print_line(&format!("Throughput:   {:.1} tokens/sec", tok_s), 46, ATTR_BOLD);
-        writer.print_line(&format!("KV Context:   {} tokens (Turn #{})", dop_words, turns), 244, 0);
+        writer.print_line(
+            &format!("Throughput:   {:.1} tokens/sec", tok_s),
+            46,
+            ATTR_BOLD,
+        );
+        writer.print_line(
+            &format!("KV Context:   {} tokens (Turn #{})", dop_words, turns),
+            244,
+            0,
+        );
 
         if telem.is_moe {
             let mut parts = Vec::new();
@@ -873,7 +1094,11 @@ pub fn run_interactive_tui(args: &[String]) {
 
             if parts.is_empty() {
                 if telem.vram_hot_blocks > 0 {
-                    writer.print_line("Tier Latency: VRAM Hot Arena Resident (Awaiting First Hit)", 43, 0);
+                    writer.print_line(
+                        "Tier Latency: VRAM Hot Arena Resident (Awaiting First Hit)",
+                        43,
+                        0,
+                    );
                 } else {
                     writer.print_line("Tier Latency: In-DRAM Direct (Zero Spilling)", 43, 0);
                 }
@@ -882,7 +1107,11 @@ pub fn run_interactive_tui(args: &[String]) {
             }
         }
 
-        writer.print_line("Commands: /telemetry [on|off] | /reset | /models | /exit", 246, 0);
+        writer.print_line(
+            "Commands: /telemetry [on|off] | /reset | /models | /exit",
+            246,
+            0,
+        );
 
         // Right Panel: Live Agent Conversation & Tool Stream
         term.draw_box(right, " VersorC Native Agent Stream (64-Byte DOP-TUI) ", 49);
@@ -924,7 +1153,14 @@ pub fn run_interactive_tui(args: &[String]) {
 
             let start_idx = wrapped.len().saturating_sub(max_lines);
             for (row_offset, (col, text)) in wrapped[start_idx..].iter().enumerate() {
-                term.back_buffer.print_str(right.x + 2, right.y + 1 + row_offset as u16, text, *col, 0, 0);
+                term.back_buffer.print_str(
+                    right.x + 2,
+                    right.y + 1 + row_offset as u16,
+                    text,
+                    *col,
+                    0,
+                    0,
+                );
             }
         }
 
@@ -934,11 +1170,20 @@ pub fn run_interactive_tui(args: &[String]) {
         let max_prompt_w = footer.width.saturating_sub(4) as usize;
         let prompt_chars: Vec<char> = prompt_str.chars().collect();
         let visible_prompt: String = if prompt_chars.len() > max_prompt_w {
-            prompt_chars[prompt_chars.len() - max_prompt_w..].iter().collect()
+            prompt_chars[prompt_chars.len() - max_prompt_w..]
+                .iter()
+                .collect()
         } else {
             prompt_str
         };
-        term.back_buffer.print_str(footer.x + 2, footer.y + 1, &visible_prompt, 255, 0, ATTR_BOLD);
+        term.back_buffer.print_str(
+            footer.x + 2,
+            footer.y + 1,
+            &visible_prompt,
+            255,
+            0,
+            ATTR_BOLD,
+        );
 
         let _ = term.render_frame();
     };
@@ -982,7 +1227,13 @@ pub fn run_interactive_tui(args: &[String]) {
         let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut buf = [0u8; 32];
-            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
             if n > 0 {
                 let b0 = buf[0];
                 if b0 == 27 || b0 == 3 {
@@ -997,7 +1248,11 @@ pub fn run_interactive_tui(args: &[String]) {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if trimmed == "/exit" || trimmed == "exit" || trimmed == "/quit" || trimmed == "quit" {
+                    if trimmed == "/exit"
+                        || trimmed == "exit"
+                        || trimmed == "/quit"
+                        || trimmed == "quit"
+                    {
                         break;
                     }
                     if trimmed == "/reset" || trimmed == "reset" {
@@ -1011,13 +1266,20 @@ pub fn run_interactive_tui(args: &[String]) {
                             kv_cache_pos = 0;
                         }
                         latest_telem = backend.telemetry();
-                        chat_log.push((226, "[SYSTEM] Memory & KV-Cache Flushed to Zero".to_string()));
+                        chat_log.push((
+                            226,
+                            "[SYSTEM] Memory & KV-Cache Flushed to Zero".to_string(),
+                        ));
                         continue;
                     }
                     if trimmed.starts_with("/telemetry") {
                         let parts: Vec<&str> = trimmed.split_whitespace().collect();
                         if parts.len() == 1 {
-                            let status = if hw_sampler.is_enabled() { "ENABLED" } else { "DISABLED" };
+                            let status = if hw_sampler.is_enabled() {
+                                "ENABLED"
+                            } else {
+                                "DISABLED"
+                            };
                             chat_log.push((46, format!("[TELEMETRY] Live telemetry is {} (Interval: {:.1}s). Usage: /telemetry [on|off|<secs>]", status, hw_sampler.interval_secs())));
                         } else {
                             match parts[1] {
@@ -1035,7 +1297,11 @@ pub fn run_interactive_tui(args: &[String]) {
                                         hw_sampler.set_enabled(true);
                                         chat_log.push((46, format!("[TELEMETRY] Live telemetry interval updated to {:.1}s.", secs)));
                                     } else {
-                                        chat_log.push((196, "[ERROR] Usage: /telemetry [on|off|<seconds>]".to_string()));
+                                        chat_log.push((
+                                            196,
+                                            "[ERROR] Usage: /telemetry [on|off|<seconds>]"
+                                                .to_string(),
+                                        ));
                                     }
                                 }
                             }
@@ -1055,12 +1321,31 @@ pub fn run_interactive_tui(args: &[String]) {
                                 crate::resolver::ModelFormat::Gguf => ".gguf",
                                 crate::resolver::ModelFormat::Unknown(ref u) => u.as_str(),
                             };
-                            chat_log.push((248, format!("  • {} [{}] ({} MB)", m.name, fmt, m.size_bytes / (1024 * 1024))));
+                            chat_log.push((
+                                248,
+                                format!(
+                                    "  • {} [{}] ({} MB)",
+                                    m.name,
+                                    fmt,
+                                    m.size_bytes / (1024 * 1024)
+                                ),
+                            ));
                         }
                         continue;
                     }
                     if trimmed == "/model" {
-                        chat_log.push((46, format!("[MODEL] Active Model: {} [{}]. Usage: /model <name> | /models", model_filename, if backend.is_moe() { "MoE Multi-Strata" } else { "Dense VRC" })));
+                        chat_log.push((
+                            46,
+                            format!(
+                                "[MODEL] Active Model: {} [{}]. Usage: /model <name> | /models",
+                                model_filename,
+                                if backend.is_moe() {
+                                    "MoE Multi-Strata"
+                                } else {
+                                    "Dense VRC"
+                                }
+                            ),
+                        ));
                         continue;
                     }
                     if trimmed == "/help" {
@@ -1101,18 +1386,27 @@ pub fn run_interactive_tui(args: &[String]) {
                                 gpu_name = backend.gpu_info();
                                 dop_buffer.clear_session();
                                 if !backend.is_moe() {
-                                    system_tokens = tokenizer.encode(&NativeToolRegistry::system_prompt());
-                                    dop_buffer.push_tokens(&system_tokens, DopTokenWord::FLAG_SYSTEM);
+                                    system_tokens =
+                                        tokenizer.encode(&NativeToolRegistry::system_prompt());
+                                    dop_buffer
+                                        .push_tokens(&system_tokens, DopTokenWord::FLAG_SYSTEM);
                                     let _ = backend.prefill(&system_tokens);
                                     kv_cache_pos = system_tokens.len();
                                 } else {
                                     kv_cache_pos = 0;
                                 }
                                 latest_telem = backend.telemetry();
-                                chat_log.push((46, format!("[SYSTEM] Successfully switched model to: {}", model_filename)));
+                                chat_log.push((
+                                    46,
+                                    format!(
+                                        "[SYSTEM] Successfully switched model to: {}",
+                                        model_filename
+                                    ),
+                                ));
                             }
                             Err(e) => {
-                                chat_log.push((196, format!("[ERROR] Failed to switch model: {}", e)));
+                                chat_log
+                                    .push((196, format!("[ERROR] Failed to switch model: {}", e)));
                             }
                         }
                         continue;
@@ -1121,12 +1415,21 @@ pub fn run_interactive_tui(args: &[String]) {
                     chat_log.push((39, format!("You: {}", trimmed)));
                     dop_buffer.curr_turn = dop_buffer.curr_turn.wrapping_add(1);
 
-                    let is_base = model_filename.contains("-base") || (!model_filename.contains("-instruct") && !model_filename.contains("-chat"));
+                    let is_base = model_filename.contains("-base")
+                        || (!model_filename.contains("-instruct")
+                            && !model_filename.contains("-chat"));
                     let is_olmoe = model_filename.to_lowercase().contains("olmoe");
                     let user_turn_str = if is_base {
-                        if trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("import ") || trimmed.contains('{') {
+                        if trimmed.starts_with("def ")
+                            || trimmed.starts_with("class ")
+                            || trimmed.starts_with("import ")
+                            || trimmed.contains('{')
+                        {
                             format!("{}\n", trimmed)
-                        } else if trimmed.ends_with(':') || trimmed.ends_with(" is") || trimmed.ends_with(" are") {
+                        } else if trimmed.ends_with(':')
+                            || trimmed.ends_with(" is")
+                            || trimmed.ends_with(" are")
+                        {
                             format!("{} ", trimmed)
                         } else {
                             format!("User: {}\nAssistant: ", trimmed)
@@ -1134,7 +1437,10 @@ pub fn run_interactive_tui(args: &[String]) {
                     } else if is_olmoe {
                         format!("<|user|>\n{}\n<|assistant|>\n", trimmed)
                     } else {
-                        format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", trimmed)
+                        format!(
+                            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                            trimmed
+                        )
                     };
                     let mut user_turn_tokens = tokenizer.encode(&user_turn_str);
                     if dop_buffer.words.is_empty() {
@@ -1154,12 +1460,13 @@ pub fn run_interactive_tui(args: &[String]) {
                     } else if is_olmoe {
                         SamplingParams::new(0.2, 0.9, 1.1)
                     } else {
-                        params.clone()
+                        params
                     };
 
                     while !turn_completed && loop_count < 5 {
                         loop_count += 1;
-                        status_msg = "⚡ Prefilling prompt tokens in Silicon / Strata...".to_string();
+                        status_msg =
+                            "⚡ Prefilling prompt tokens in Silicon / Strata...".to_string();
                         render_workspace(
                             &mut term,
                             &chat_log,
@@ -1192,17 +1499,26 @@ pub fn run_interactive_tui(args: &[String]) {
                         let mut generated_text = String::new();
                         let mut gen_tokens = 0usize;
 
-                        status_msg = "⚡ Autoregressive Decoding in Silicon / Strata...".to_string();
+                        status_msg =
+                            "⚡ Autoregressive Decoding in Silicon / Strata...".to_string();
                         let t_decode_start = std::time::Instant::now();
                         let mut last_render_t = std::time::Instant::now();
                         let max_gen_steps = if is_base { 256 } else { 2048 };
-                        let mut rng_state = 0x853c49e6748fea9b_u64.wrapping_add(dop_buffer.words.len() as u64);
+                        let mut rng_state =
+                            0x853c49e6748fea9b_u64.wrapping_add(dop_buffer.words.len() as u64);
 
                         for _ in 0..max_gen_steps {
-                            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            rng_state = rng_state
+                                .wrapping_mul(6364136223846793005)
+                                .wrapping_add(1442695040888963407);
                             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
-                            let next_tok = match backend.step_generate(curr_tok, kv_cache_pos, &turn_params, rng_unit) {
+                            let next_tok = match backend.step_generate(
+                                curr_tok,
+                                kv_cache_pos,
+                                &turn_params,
+                                rng_unit,
+                            ) {
                                 Ok(t) => t,
                                 Err(_) => break,
                             };
@@ -1255,7 +1571,12 @@ pub fn run_interactive_tui(args: &[String]) {
                                 break;
                             }
 
-                            if is_base && gen_tokens > 4 && (piece.contains("\nUser:") || piece.contains("\n\n\n") || generated_text.ends_with("\n\n\n")) {
+                            if is_base
+                                && gen_tokens > 4
+                                && (piece.contains("\nUser:")
+                                    || piece.contains("\n\n\n")
+                                    || generated_text.ends_with("\n\n\n"))
+                            {
                                 break;
                             }
 
@@ -1266,7 +1587,10 @@ pub fn run_interactive_tui(args: &[String]) {
 
                             let now = std::time::Instant::now();
                             // Decoupled 10 FPS terminal rendering (every 100ms): eliminates PTY I/O bottleneck
-                            if gen_tokens == 1 || now.duration_since(last_render_t) >= std::time::Duration::from_millis(100) {
+                            if gen_tokens == 1
+                                || now.duration_since(last_render_t)
+                                    >= std::time::Duration::from_millis(100)
+                            {
                                 latest_telem = backend.telemetry();
                                 render_workspace(
                                     &mut term,
@@ -1289,7 +1613,12 @@ pub fn run_interactive_tui(args: &[String]) {
                                 last_render_t = now;
                             }
 
-                            if is_base && gen_tokens > 6 && (piece.contains("\ndef ") || piece.contains("\nclass ") || piece.contains("\n\n\n")) {
+                            if is_base
+                                && gen_tokens > 6
+                                && (piece.contains("\ndef ")
+                                    || piece.contains("\nclass ")
+                                    || piece.contains("\n\n\n"))
+                            {
                                 break;
                             }
 
@@ -1320,9 +1649,15 @@ pub fn run_interactive_tui(args: &[String]) {
                         );
 
                         if !backend.is_moe() {
-                            if let Some((tool_name, tool_args)) = NativeToolRegistry::extract_tool_call(&generated_text) {
-                                chat_log.push((213, format!("⚡ [Tool Call] {}({})", tool_name, tool_args)));
-                                status_msg = format!("⚡ Executing In-Process Tool: {}...", tool_name);
+                            if let Some((tool_name, tool_args)) =
+                                NativeToolRegistry::extract_tool_call(&generated_text)
+                            {
+                                chat_log.push((
+                                    213,
+                                    format!("⚡ [Tool Call] {}({})", tool_name, tool_args),
+                                ));
+                                status_msg =
+                                    format!("⚡ Executing In-Process Tool: {}...", tool_name);
                                 render_workspace(
                                     &mut term,
                                     &chat_log,
@@ -1342,7 +1677,8 @@ pub fn run_interactive_tui(args: &[String]) {
                                     hw_sampler.is_enabled(),
                                 );
 
-                                let tool_output = NativeToolRegistry::execute_tool(&tool_name, &tool_args);
+                                let tool_output =
+                                    NativeToolRegistry::execute_tool(&tool_name, &tool_args);
                                 chat_log.push((244, format!("Result: {}", tool_output.trim())));
 
                                 let tool_resp_str = format!(
@@ -1350,7 +1686,8 @@ pub fn run_interactive_tui(args: &[String]) {
                                     tool_output
                                 );
                                 let tool_resp_tokens = tokenizer.encode(&tool_resp_str);
-                                dop_buffer.push_tokens(&tool_resp_tokens, DopTokenWord::FLAG_TOOL_RESULT);
+                                dop_buffer
+                                    .push_tokens(&tool_resp_tokens, DopTokenWord::FLAG_TOOL_RESULT);
                             } else {
                                 turn_completed = true;
                             }
@@ -1361,14 +1698,16 @@ pub fn run_interactive_tui(args: &[String]) {
                                         dop_buffer.push_token(eos, DopTokenWord::FLAG_ASSISTANT);
                                     }
                                     let nl_tokens = tokenizer.encode("\n");
-                                    dop_buffer.push_tokens(&nl_tokens, DopTokenWord::FLAG_ASSISTANT);
+                                    dop_buffer
+                                        .push_tokens(&nl_tokens, DopTokenWord::FLAG_ASSISTANT);
                                 }
                             }
                             turn_completed = true;
                         }
                     }
 
-                    status_msg = "IDLE | Type your request and press [Enter] | [Esc] to Exit".to_string();
+                    status_msg =
+                        "IDLE | Type your request and press [Enter] | [Esc] to Exit".to_string();
                 } else if let Ok(s) = std::str::from_utf8(&buf[..n as usize]) {
                     for ch in s.chars() {
                         if !ch.is_control() {
@@ -1387,17 +1726,41 @@ mod tests {
 
     #[test]
     fn test_dop_cell_64byte_cache_line_invariants() {
-        assert_eq!(std::mem::size_of::<DopCell>(), 8, "DopCell must be exactly 8 bytes (sizeof(u64))");
-        assert_eq!(std::mem::align_of::<DopCell>(), 8, "DopCell must align to 8 bytes");
-        assert_eq!(std::mem::size_of::<DopCellBlock>(), 64, "DopCellBlock must be exactly 64 bytes (1 CPU cache line)");
-        assert_eq!(std::mem::align_of::<DopCellBlock>(), 64, "DopCellBlock must align to 64 bytes");
+        assert_eq!(
+            std::mem::size_of::<DopCell>(),
+            8,
+            "DopCell must be exactly 8 bytes (sizeof(u64))"
+        );
+        assert_eq!(
+            std::mem::align_of::<DopCell>(),
+            8,
+            "DopCell must align to 8 bytes"
+        );
+        assert_eq!(
+            std::mem::size_of::<DopCellBlock>(),
+            64,
+            "DopCellBlock must be exactly 64 bytes (1 CPU cache line)"
+        );
+        assert_eq!(
+            std::mem::align_of::<DopCellBlock>(),
+            64,
+            "DopCellBlock must align to 64 bytes"
+        );
 
         let c1 = DopCell::new('A', 45, 0, ATTR_BOLD);
         let c2 = DopCell::new('A', 45, 0, ATTR_BOLD);
         let c3 = DopCell::new('B', 45, 0, ATTR_BOLD);
 
-        assert_eq!(c1.as_u64(), c2.as_u64(), "Identical cells must produce identical u64 bit patterns");
-        assert_ne!(c1.as_u64(), c3.as_u64(), "Different glyphs must produce different u64 bit patterns");
+        assert_eq!(
+            c1.as_u64(),
+            c2.as_u64(),
+            "Identical cells must produce identical u64 bit patterns"
+        );
+        assert_ne!(
+            c1.as_u64(),
+            c3.as_u64(),
+            "Different glyphs must produce different u64 bit patterns"
+        );
     }
 
     #[test]

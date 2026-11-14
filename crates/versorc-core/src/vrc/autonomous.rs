@@ -12,8 +12,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use super::{
-    align_to_4096, align_to_64, VrcError, VrcExpertEntry, VrcMoeLayerHeader,
-    VrcMoeLayerPayload,
+    align_to_4096, align_to_64, VrcError, VrcExpertEntry, VrcMoeLayerHeader, VrcMoeLayerPayload,
 };
 
 pub const VRC_MAGIC_V6: [u8; 4] = *b"VRC6";
@@ -59,56 +58,72 @@ pub const VRC_TENSOR_FORMAT_INT8: u32 = 8;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VrcAutonomousHeader {
     // --- Cache Line 0 (64 bytes): Identity & Section Offsets ---
-    pub magic: [u8; 4],               // 0..4:   b"VRC6"
-    pub version: u32,                 // 4..8:   6
-    pub flags: u32,                   // 8..12:  Bit 0: MoE, Bit 1: QK-Norm, Bit 2: SharedExp
-    pub vocab_size: u32,              // 12..16: Vocabulary size
-    pub tokenizer_offset: u64,        // 16..24: Section 1 Offset (4096B/64B aligned)
-    pub global_tensors_offset: u64,   // 24..32: Section 2 Offset (Embeddings + LM Head)
-    pub layer_table_offset: u64,      // 32..40: Section 3 Offset (Attention Descriptors Table)
-    pub moe_strata_offset: u64,       // 40..48: Section 4 Offset (MoE Strata 4096B DMA)
-    pub total_file_bytes: u64,        // 48..56: Total file size for mmap boundary validation
-    pub header_blake3_prefix: u64,    // 56..64: Fast integrity checksum prefix
+    pub magic: [u8; 4],             // 0..4:   b"VRC6"
+    pub version: u32,               // 4..8:   6
+    pub flags: u32,                 // 8..12:  Bit 0: MoE, Bit 1: QK-Norm, Bit 2: SharedExp
+    pub vocab_size: u32,            // 12..16: Vocabulary size
+    pub tokenizer_offset: u64,      // 16..24: Section 1 Offset (4096B/64B aligned)
+    pub global_tensors_offset: u64, // 24..32: Section 2 Offset (Embeddings + LM Head)
+    pub layer_table_offset: u64,    // 32..40: Section 3 Offset (Attention Descriptors Table)
+    pub moe_strata_offset: u64,     // 40..48: Section 4 Offset (MoE Strata 4096B DMA)
+    pub total_file_bytes: u64,      // 48..56: Total file size for mmap boundary validation
+    pub header_blake3_prefix: u64,  // 56..64: Fast integrity checksum prefix
 
     // --- Cache Line 1 (64 bytes): Model Geometry & RoPE Parameters ---
-    pub d_model: u32,                 // 64..68
-    pub n_layers: u32,                // 68..72
-    pub n_heads: u32,                 // 72..76
-    pub n_kv_heads: u32,              // 76..80
-    pub head_dim: u32,                // 80..84
-    pub ffn_hidden_dim: u32,          // 84..88: Dense FFN dimension
-    pub moe_expert_dim: u32,          // 88..92: Intermediate hidden dimension per expert
-    pub n_experts: u32,               // 92..96: Total routed experts per layer
-    pub n_experts_active: u32,        // 96..100: Top-K active experts
-    pub n_shared_experts: u32,        // 100..104: Shared experts (DeepSeek/Qwen)
-    pub rope_freq_base: f32,          // 104..108: RoPE frequency base theta (e.g., 10000.0 or 1000000.0)
-    pub rms_norm_eps: f32,            // 108..112: RMSNorm epsilon (e.g., 1e-6)
-    pub embedding_scale: f32,         // 112..116: Input embedding multiplier (Granite=12.0, default 1.0)
-    pub residual_scale: f32,          // 116..120: Residual connection multiplier (Granite=0.22, default 1.0)
-    pub attention_scale: f32,         // 120..124: Attention scale multiplier (Granite=0.015625, <=0 means 1/sqrt(head_dim))
-    pub logit_scale: f32,             // 124..128: Final logit divisor (Granite=6.0, default 1.0)
+    pub d_model: u32,          // 64..68
+    pub n_layers: u32,         // 68..72
+    pub n_heads: u32,          // 72..76
+    pub n_kv_heads: u32,       // 76..80
+    pub head_dim: u32,         // 80..84
+    pub ffn_hidden_dim: u32,   // 84..88: Dense FFN dimension
+    pub moe_expert_dim: u32,   // 88..92: Intermediate hidden dimension per expert
+    pub n_experts: u32,        // 92..96: Total routed experts per layer
+    pub n_experts_active: u32, // 96..100: Top-K active experts
+    pub n_shared_experts: u32, // 100..104: Shared experts (DeepSeek/Qwen)
+    pub rope_freq_base: f32,   // 104..108: RoPE frequency base theta (e.g., 10000.0 or 1000000.0)
+    pub rms_norm_eps: f32,     // 108..112: RMSNorm epsilon (e.g., 1e-6)
+    pub embedding_scale: f32,  // 112..116: Input embedding multiplier (Granite=12.0, default 1.0)
+    pub residual_scale: f32, // 116..120: Residual connection multiplier (Granite=0.22, default 1.0)
+    pub attention_scale: f32, // 120..124: Attention scale multiplier (Granite=0.015625, <=0 means 1/sqrt(head_dim))
+    pub logit_scale: f32,     // 124..128: Final logit divisor (Granite=6.0, default 1.0)
 }
 const _: () = assert!(std::mem::size_of::<VrcAutonomousHeader>() == 128);
 
 impl VrcAutonomousHeader {
     #[inline(always)]
     pub fn get_embedding_scale(&self) -> f32 {
-        if self.embedding_scale > 0.0 { self.embedding_scale } else { 1.0 }
+        if self.embedding_scale > 0.0 {
+            self.embedding_scale
+        } else {
+            1.0
+        }
     }
 
     #[inline(always)]
     pub fn get_residual_scale(&self) -> f32 {
-        if self.residual_scale > 0.0 { self.residual_scale } else { 1.0 }
+        if self.residual_scale > 0.0 {
+            self.residual_scale
+        } else {
+            1.0
+        }
     }
 
     #[inline(always)]
     pub fn get_attention_scale(&self) -> Option<f32> {
-        if self.attention_scale > 0.0 { Some(self.attention_scale) } else { None }
+        if self.attention_scale > 0.0 {
+            Some(self.attention_scale)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
     pub fn get_logit_scale(&self) -> f32 {
-        if self.logit_scale > 0.0 { self.logit_scale } else { 1.0 }
+        if self.logit_scale > 0.0 {
+            self.logit_scale
+        } else {
+            1.0
+        }
     }
 
     /// Returns the explicitly encoded architecture string when present in `flags`.
@@ -144,17 +159,17 @@ impl VrcAutonomousHeader {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VrcTokenizerHeader {
-    pub string_pool_bytes: u64,       // 0..8
-    pub string_offsets_offset: u64,   // 8..16:  Offset to [u32; vocab_size + 1]
-    pub string_pool_offset: u64,      // 16..24: Offset to [u8; string_pool_bytes]
-    pub merges_table_offset: u64,     // 24..32: Offset to [VrcBpeMergeEntry; n_merges]
-    pub token_scores_offset: u64,     // 32..40: Offset to [f32; vocab_size] (SentencePiece/BPE scores)
-    pub vocab_size: u32,              // 40..44
-    pub n_merges: u32,                // 44..48
-    pub bos_token_id: u32,            // 48..52
-    pub eos_token_id: u32,            // 52..56
-    pub pad_token_id: u32,            // 56..60
-    pub tokenizer_type: u32,          // 60..64: 0 = BPE (GPT2/Qwen), 1 = SentencePiece/WPM
+    pub string_pool_bytes: u64,     // 0..8
+    pub string_offsets_offset: u64, // 8..16:  Offset to [u32; vocab_size + 1]
+    pub string_pool_offset: u64,    // 16..24: Offset to [u8; string_pool_bytes]
+    pub merges_table_offset: u64,   // 24..32: Offset to [VrcBpeMergeEntry; n_merges]
+    pub token_scores_offset: u64, // 32..40: Offset to [f32; vocab_size] (SentencePiece/BPE scores)
+    pub vocab_size: u32,          // 40..44
+    pub n_merges: u32,            // 44..48
+    pub bos_token_id: u32,        // 48..52
+    pub eos_token_id: u32,        // 52..56
+    pub pad_token_id: u32,        // 56..60
+    pub tokenizer_type: u32,      // 60..64: 0 = BPE (GPT2/Qwen), 1 = SentencePiece/WPM
 }
 const _: () = assert!(std::mem::size_of::<VrcTokenizerHeader>() == 64);
 
@@ -162,10 +177,10 @@ const _: () = assert!(std::mem::size_of::<VrcTokenizerHeader>() == 64);
 #[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VrcBpeMergeEntry {
-    pub token_left: u32,              // 0..4
-    pub token_right: u32,             // 4..8
-    pub rank: u32,                    // 8..12
-    pub result_token: u32,            // 12..16
+    pub token_left: u32,   // 0..4
+    pub token_right: u32,  // 4..8
+    pub rank: u32,         // 8..12
+    pub result_token: u32, // 12..16
 }
 const _: () = assert!(std::mem::size_of::<VrcBpeMergeEntry>() == 16);
 
@@ -180,15 +195,15 @@ impl VrcBpeMergeEntry {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VrcGlobalTensorsHeader {
-    pub token_embd_offset: u64,       // 0..8:   Offset to Embeddings
-    pub token_embd_bytes: u64,        // 8..16:  Length in bytes
-    pub output_norm_offset: u64,      // 16..24: Offset to final RMSNorm (FP32)
-    pub output_norm_bytes: u64,       // 24..32: Length in bytes
-    pub output_weight_offset: u64,    // 32..40: Offset to LM Head (output.weight)
-    pub output_weight_bytes: u64,     // 40..48: Length in bytes
-    pub embd_format: u32,             // 48..52: Embedding format (1 = FP16, 8 = INT8, etc.)
-    pub output_format: u32,           // 52..56: Output format (1 = FP16, 5 = VrcAsym64, 8 = INT8)
-    pub versor_seed: u64,             // 56..64: Clifford3 FWHT versor seed (0 => VRC_CLIFFORD3_DEFAULT_SEED)
+    pub token_embd_offset: u64,    // 0..8:   Offset to Embeddings
+    pub token_embd_bytes: u64,     // 8..16:  Length in bytes
+    pub output_norm_offset: u64,   // 16..24: Offset to final RMSNorm (FP32)
+    pub output_norm_bytes: u64,    // 24..32: Length in bytes
+    pub output_weight_offset: u64, // 32..40: Offset to LM Head (output.weight)
+    pub output_weight_bytes: u64,  // 40..48: Length in bytes
+    pub embd_format: u32,          // 48..52: Embedding format (1 = FP16, 8 = INT8, etc.)
+    pub output_format: u32,        // 52..56: Output format (1 = FP16, 5 = VrcAsym64, 8 = INT8)
+    pub versor_seed: u64, // 56..64: Clifford3 FWHT versor seed (0 => VRC_CLIFFORD3_DEFAULT_SEED)
 }
 const _: () = assert!(std::mem::size_of::<VrcGlobalTensorsHeader>() == 64);
 
@@ -207,15 +222,15 @@ impl VrcGlobalTensorsHeader {
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct VrcLayerDenseDescriptor {
-    pub attn_norm_offset: u64,        // 0..8:   FP32 [d_model]
-    pub attn_q_offset: u64,           // 8..16:  VrcAsym64 [n_heads * head_dim, d_model]
-    pub attn_k_offset: u64,           // 16..24: VrcAsym64 [n_kv_heads * head_dim, d_model]
-    pub attn_v_offset: u64,           // 24..32: VrcAsym64 [n_kv_heads * head_dim, d_model]
-    pub attn_out_offset: u64,         // 32..40: VrcAsym64 [d_model, n_heads * head_dim]
-    pub ffn_norm_offset: u64,         // 40..48: FP32 [d_model]
-    pub qk_norm_offset: u64,          // 48..56: FP32 [head_dim * 2] (0 if not applicable)
-    pub layer_idx: u32,               // 56..60: Layer index (0..L)
-    pub format_flags: u32,            // 60..64: Layer quantization bitmask
+    pub attn_norm_offset: u64, // 0..8:   FP32 [d_model]
+    pub attn_q_offset: u64,    // 8..16:  VrcAsym64 [n_heads * head_dim, d_model]
+    pub attn_k_offset: u64,    // 16..24: VrcAsym64 [n_kv_heads * head_dim, d_model]
+    pub attn_v_offset: u64,    // 24..32: VrcAsym64 [n_kv_heads * head_dim, d_model]
+    pub attn_out_offset: u64,  // 32..40: VrcAsym64 [d_model, n_heads * head_dim]
+    pub ffn_norm_offset: u64,  // 40..48: FP32 [d_model]
+    pub qk_norm_offset: u64,   // 48..56: FP32 [head_dim * 2] (0 if not applicable)
+    pub layer_idx: u32,        // 56..60: Layer index (0..L)
+    pub format_flags: u32,     // 60..64: Layer quantization bitmask
 }
 const _: () = assert!(std::mem::size_of::<VrcLayerDenseDescriptor>() == 64);
 
@@ -472,7 +487,12 @@ impl VrcAutonomousModel {
         let count = self.header.d_model as usize;
         let bytes = count * 4;
         if off > 0 && off + bytes <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off) as *const f32, count)) }
+            unsafe {
+                Some(std::slice::from_raw_parts(
+                    self.mmap_ptr.add(off) as *const f32,
+                    count,
+                ))
+            }
         } else {
             None
         }
@@ -552,7 +572,12 @@ impl VrcAutonomousModel {
         let count = self.header.d_model as usize;
         let bytes = count * 4;
         if off > 0 && off + bytes <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off) as *const f32, count)) }
+            unsafe {
+                Some(std::slice::from_raw_parts(
+                    self.mmap_ptr.add(off) as *const f32,
+                    count,
+                ))
+            }
         } else {
             None
         }
@@ -564,10 +589,16 @@ impl VrcAutonomousModel {
         if off == 0 {
             return None;
         }
-        let count = ((self.header.n_heads + self.header.n_kv_heads) * self.header.head_dim) as usize;
+        let count =
+            ((self.header.n_heads + self.header.n_kv_heads) * self.header.head_dim) as usize;
         let bytes = count * 4;
         if off + bytes <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off) as *const f32, count)) }
+            unsafe {
+                Some(std::slice::from_raw_parts(
+                    self.mmap_ptr.add(off) as *const f32,
+                    count,
+                ))
+            }
         } else {
             None
         }
@@ -582,8 +613,8 @@ impl VrcAutonomousModel {
         if l >= self.header.n_layers as usize {
             return None;
         }
-        let off = self.header.moe_strata_offset as usize
-            + l * std::mem::size_of::<VrcMoeLayerHeader>();
+        let off =
+            self.header.moe_strata_offset as usize + l * std::mem::size_of::<VrcMoeLayerHeader>();
         if off + std::mem::size_of::<VrcMoeLayerHeader>() <= self.file_size {
             unsafe { Some(&*(self.mmap_ptr.add(off) as *const VrcMoeLayerHeader)) }
         } else {
@@ -658,6 +689,7 @@ impl Drop for VrcAutonomousModel {
 pub struct VrcAutonomousWriter;
 
 impl VrcAutonomousWriter {
+    #[allow(clippy::too_many_arguments)]
     pub fn write_to_file<P: AsRef<Path>>(
         path: P,
         mut header: VrcAutonomousHeader,
@@ -704,7 +736,7 @@ impl VrcAutonomousWriter {
         current_offset = align_to_64(current_offset);
         tok_header.merges_table_offset = current_offset as u64;
         tok_header.n_merges = merges.len() as u32;
-        current_offset += align_to_64(merges.len() * std::mem::size_of::<VrcBpeMergeEntry>());
+        current_offset += align_to_64(std::mem::size_of_val(merges));
 
         // Token scores
         current_offset = align_to_64(current_offset);
@@ -905,7 +937,10 @@ impl VrcAutonomousWriter {
         // String offsets
         pad_to(&mut writer, tok_header.string_offsets_offset as usize)?;
         let offsets_bytes = unsafe {
-            std::slice::from_raw_parts(string_offsets.as_ptr() as *const u8, string_offsets.len() * 4)
+            std::slice::from_raw_parts(
+                string_offsets.as_ptr() as *const u8,
+                string_offsets.len() * 4,
+            )
         };
         writer.write_all(offsets_bytes)?;
 
@@ -916,10 +951,7 @@ impl VrcAutonomousWriter {
         // Merges table
         pad_to(&mut writer, tok_header.merges_table_offset as usize)?;
         let merges_bytes = unsafe {
-            std::slice::from_raw_parts(
-                merges.as_ptr() as *const u8,
-                merges.len() * std::mem::size_of::<VrcBpeMergeEntry>(),
-            )
+            std::slice::from_raw_parts(merges.as_ptr() as *const u8, std::mem::size_of_val(merges))
         };
         writer.write_all(merges_bytes)?;
 
@@ -1050,7 +1082,9 @@ impl VrcAutonomousWriter {
 fn pad_to<W: Write + Seek>(writer: &mut W, target_offset: usize) -> Result<(), VrcError> {
     let current = writer.stream_position()? as usize;
     if target_offset < current {
-        return Err(VrcError::BoundsViolation("Target offset is behind stream position"));
+        return Err(VrcError::BoundsViolation(
+            "Target offset is behind stream position",
+        ));
     }
     let pad_len = target_offset - current;
     if pad_len > 0 {

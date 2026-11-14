@@ -40,10 +40,10 @@ const _: () = assert!(std::mem::size_of::<BlockQ3K>() == 110);
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BlockQ6K {
-    pub ql: [u8; 128],      // 128 bytes: quants lower 4 bits
-    pub qh: [u8; 64],       // 64 bytes: quants upper 2 bits
-    pub scales: [i8; 16],   // 16 bytes: 16 8-bit scales
-    pub d: u16,             // 2 bytes: FP16 super-block scale
+    pub ql: [u8; 128],    // 128 bytes: quants lower 4 bits
+    pub qh: [u8; 64],     // 64 bytes: quants upper 2 bits
+    pub scales: [i8; 16], // 16 bytes: 16 8-bit scales
+    pub d: u16,           // 2 bytes: FP16 super-block scale
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ6K>() == 210);
@@ -52,8 +52,8 @@ const _: () = assert!(std::mem::size_of::<BlockQ6K>() == 210);
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BlockQ4_0 {
-    pub d: u16,        // FP16 scale delta
-    pub qs: [u8; 16],  // 32 4-bit nibbles (low = j, high = j + 16)
+    pub d: u16,       // FP16 scale delta
+    pub qs: [u8; 16], // 32 4-bit nibbles (low = j, high = j + 16)
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
@@ -63,9 +63,9 @@ const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BlockQ5_0 {
-    pub d: u16,         // FP16 scale delta
-    pub qh: [u8; 4],    // 32 high bits (1 per weight)
-    pub qs: [u8; 16],   // 32 low 4-bit nibbles (low = j, high = j + 16)
+    pub d: u16,       // FP16 scale delta
+    pub qh: [u8; 4],  // 32 high bits (1 per weight)
+    pub qs: [u8; 16], // 32 low 4-bit nibbles (low = j, high = j + 16)
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
@@ -74,8 +74,8 @@ const _: () = assert!(std::mem::size_of::<BlockQ5_0>() == 22);
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BlockQ8_0 {
-    pub d: u16,         // FP16 scale delta
-    pub qs: [i8; 32],   // 32 signed 8-bit quants
+    pub d: u16,       // FP16 scale delta
+    pub qs: [i8; 32], // 32 signed 8-bit quants
 }
 
 const _: () = assert!(std::mem::size_of::<BlockQ8_0>() == 34);
@@ -134,12 +134,12 @@ pub fn dequantize_block_q6_k(block: &BlockQ6K, out: &mut [f32; 256]) {
             let ql32 = block.ql[ql_offset + l + 32];
             let qh_byte = block.qh[qh_offset + l];
 
-            let q1 = ((ql0 & 0xF) | (((qh_byte >> 0) & 3) << 4)) as i8 - 32;
+            let q1 = ((ql0 & 0xF) | ((qh_byte & 3) << 4)) as i8 - 32;
             let q2 = ((ql32 & 0xF) | (((qh_byte >> 2) & 3) << 4)) as i8 - 32;
             let q3 = ((ql0 >> 4) | (((qh_byte >> 4) & 3) << 4)) as i8 - 32;
             let q4 = ((ql32 >> 4) | (((qh_byte >> 6) & 3) << 4)) as i8 - 32;
 
-            let sc1 = block.scales[sc_offset + is + 0] as f32;
+            let sc1 = block.scales[sc_offset + is] as f32;
             let sc2 = block.scales[sc_offset + is + 2] as f32;
             let sc3 = block.scales[sc_offset + is + 4] as f32;
             let sc4 = block.scales[sc_offset + is + 6] as f32;
@@ -293,13 +293,14 @@ struct GgmlTypeTraits {
 
 type GgmlGetTypeTraitsFn = unsafe extern "C" fn(i32) -> *const GgmlTypeTraits;
 
-static GGML_GET_TRAITS_FN: std::sync::OnceLock<Option<GgmlGetTypeTraitsFn>> = std::sync::OnceLock::new();
+static GGML_GET_TRAITS_FN: std::sync::OnceLock<Option<GgmlGetTypeTraitsFn>> =
+    std::sync::OnceLock::new();
 
 #[inline(always)]
 fn get_ggml_traits(t: i32) -> *const GgmlTypeTraits {
     let func_opt = GGML_GET_TRAITS_FN.get_or_init(|| unsafe {
         // 1. Try RTLD_DEFAULT first
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, b"ggml_get_type_traits\0".as_ptr() as *const _);
+        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"ggml_get_type_traits".as_ptr());
         if !sym.is_null() {
             return Some(std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym));
         }
@@ -309,9 +310,11 @@ fn get_ggml_traits(t: i32) -> *const GgmlTypeTraits {
             if let Ok(c_str) = std::ffi::CString::new(p) {
                 let h = libc::dlopen(c_str.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
                 if !h.is_null() {
-                    let sym = libc::dlsym(h, b"ggml_get_type_traits\0".as_ptr() as *const _);
+                    let sym = libc::dlsym(h, c"ggml_get_type_traits".as_ptr());
                     if !sym.is_null() {
-                        return Some(std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym));
+                        return Some(
+                            std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym),
+                        );
                     }
                 }
             }
@@ -326,11 +329,16 @@ fn get_ggml_traits(t: i32) -> *const GgmlTypeTraits {
             "../../target/llama_lib/libggml-base.so.0\0",
         ];
         for &c in &candidates {
-            let h = libc::dlopen(c.as_ptr() as *const libc::c_char, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            let h = libc::dlopen(
+                c.as_ptr() as *const libc::c_char,
+                libc::RTLD_NOW | libc::RTLD_GLOBAL,
+            );
             if !h.is_null() {
-                let sym = libc::dlsym(h, b"ggml_get_type_traits\0".as_ptr() as *const _);
+                let sym = libc::dlsym(h, c"ggml_get_type_traits".as_ptr());
                 if !sym.is_null() {
-                    return Some(std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym));
+                    return Some(
+                        std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym),
+                    );
                 }
             }
         }
@@ -364,23 +372,23 @@ pub fn dequantize_tensor_chunk_into(
     }
 
     // 1. FP32 direct pass
-    if ggml_type == 0 { // GGML_TYPE_F32
+    if ggml_type == 0 {
+        // GGML_TYPE_F32
         let byte_len = num_elements * 4;
         if raw_bytes.len() < byte_len {
             return Err("Buffer too short for FP32 tensor".to_string());
         }
-        let float_slice = unsafe {
-            std::slice::from_raw_parts(raw_bytes.as_ptr() as *const f32, num_elements)
-        };
+        let float_slice =
+            unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr() as *const f32, num_elements) };
         out[..num_elements].copy_from_slice(float_slice);
         return Ok(());
     }
 
     // 2. FP16 direct conversion
-    if ggml_type == 1 { // GGML_TYPE_F16
-        let u16_slice = unsafe {
-            std::slice::from_raw_parts(raw_bytes.as_ptr() as *const u16, num_elements)
-        };
+    if ggml_type == 1 {
+        // GGML_TYPE_F16
+        let u16_slice =
+            unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr() as *const u16, num_elements) };
         for (i, &h) in u16_slice.iter().enumerate() {
             out[i] = fp16_to_fp32(h);
         }
@@ -388,10 +396,10 @@ pub fn dequantize_tensor_chunk_into(
     }
 
     // 2b. BF16 direct conversion
-    if ggml_type == 24 || ggml_type == 30 { // GGML_TYPE_BF16
-        let u16_slice = unsafe {
-            std::slice::from_raw_parts(raw_bytes.as_ptr() as *const u16, num_elements)
-        };
+    if ggml_type == 24 || ggml_type == 30 {
+        // GGML_TYPE_BF16
+        let u16_slice =
+            unsafe { std::slice::from_raw_parts(raw_bytes.as_ptr() as *const u16, num_elements) };
         for (i, &h) in u16_slice.iter().enumerate() {
             out[i] = bf16_to_fp32(h);
         }
@@ -406,7 +414,7 @@ pub fn dequantize_tensor_chunk_into(
             6 => std::mem::size_of::<BlockQ5_0>(),
             _ => std::mem::size_of::<BlockQ8_0>(),
         };
-        if num_elements % 32 != 0 {
+        if !num_elements.is_multiple_of(32) {
             return Err(format!(
                 "ggml type {}: element count {} is not a multiple of the 32-element block size",
                 ggml_type, num_elements
@@ -417,7 +425,9 @@ pub fn dequantize_tensor_chunk_into(
         if raw_bytes.len() < expected {
             return Err(format!(
                 "Buffer too short for ggml type {}: expected {} bytes, got {}",
-                ggml_type, expected, raw_bytes.len()
+                ggml_type,
+                expected,
+                raw_bytes.len()
             ));
         }
         let mut tmp = [0.0f32; 32];
@@ -426,15 +436,21 @@ pub fn dequantize_tensor_chunk_into(
             unsafe {
                 match ggml_type {
                     2 => {
-                        let blk = std::ptr::read_unaligned(raw_bytes.as_ptr().add(off) as *const BlockQ4_0);
+                        let blk = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(off) as *const BlockQ4_0
+                        );
                         dequantize_block_q4_0(&blk, &mut tmp);
                     }
                     6 => {
-                        let blk = std::ptr::read_unaligned(raw_bytes.as_ptr().add(off) as *const BlockQ5_0);
+                        let blk = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(off) as *const BlockQ5_0
+                        );
                         dequantize_block_q5_0(&blk, &mut tmp);
                     }
                     _ => {
-                        let blk = std::ptr::read_unaligned(raw_bytes.as_ptr().add(off) as *const BlockQ8_0);
+                        let blk = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(off) as *const BlockQ8_0
+                        );
                         dequantize_block_q8_0(&blk, &mut tmp);
                     }
                 }
@@ -467,7 +483,8 @@ pub fn dequantize_tensor_chunk_into(
         if raw_bytes.len() < expected_bytes {
             return Err(format!(
                 "Buffer too short for Q4_K: expected {} bytes, got {}",
-                expected_bytes, raw_bytes.len()
+                expected_bytes,
+                raw_bytes.len()
             ));
         }
 
@@ -492,7 +509,8 @@ pub fn dequantize_tensor_chunk_into(
         if raw_bytes.len() < expected_bytes {
             return Err(format!(
                 "Buffer too short for Q5_K: expected {} bytes, got {}",
-                expected_bytes, raw_bytes.len()
+                expected_bytes,
+                raw_bytes.len()
             ));
         }
 
@@ -517,7 +535,8 @@ pub fn dequantize_tensor_chunk_into(
         if raw_bytes.len() < expected_bytes {
             return Err(format!(
                 "Buffer too short for Q6_K: expected {} bytes, got {}",
-                expected_bytes, raw_bytes.len()
+                expected_bytes,
+                raw_bytes.len()
             ));
         }
 
@@ -558,7 +577,7 @@ mod tests {
     #[test]
     fn test_native_q4_k_vs_ggml_ffi_exact_match() {
         let block = BlockQ4K {
-            d: 0x3C00, // 1.0 in FP16
+            d: 0x3C00,    // 1.0 in FP16
             dmin: 0x3C00, // 1.0 in FP16
             scales: [21u8; 12],
             qs: [0x21u8; 128],
@@ -573,16 +592,17 @@ mod tests {
         assert_eq!(native_out[32], 21.0);
 
         // Verify with universal dequantizer
-        let raw_bytes = unsafe {
-            std::slice::from_raw_parts(&block as *const BlockQ4K as *const u8, 144)
-        };
+        let raw_bytes =
+            unsafe { std::slice::from_raw_parts(&block as *const BlockQ4K as *const u8, 144) };
         let ffi_out = dequantize_tensor_bytes(12, raw_bytes, 256).expect("Dequant failed");
 
         for i in 0..256 {
             assert!(
                 (native_out[i] - ffi_out[i]).abs() < 1e-4,
                 "Mismatch at {}: native={}, ffi={}",
-                i, native_out[i], ffi_out[i]
+                i,
+                native_out[i],
+                ffi_out[i]
             );
         }
     }

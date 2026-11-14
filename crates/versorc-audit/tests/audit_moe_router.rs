@@ -16,14 +16,21 @@ fn topk_selection_and_weights_are_consistent() {
     }
     let reader = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".into());
-    let d_model = reader.get_u32_meta(&format!("{}.embedding_length", arch)).unwrap() as usize;
+    let d_model = reader
+        .get_u32_meta(&format!("{}.embedding_length", arch))
+        .unwrap() as usize;
     let n_experts = 8usize;
 
     // First 8 embedding rows = an 8 x d_model matrix of real weights; row 0 is
     // also used as the activation, so expert 0 must win.
     let info = reader.tensors.get("token_embd.weight").expect("embd");
-    let raw = reader.get_tensor_data("token_embd.weight").expect("embd data");
-    let bpr = raw.len() / (reader.get_u32_meta(&format!("{}.vocab_size", arch)).unwrap_or(151936) as usize);
+    let raw = reader
+        .get_tensor_data("token_embd.weight")
+        .expect("embd data");
+    let bpr = raw.len()
+        / (reader
+            .get_u32_meta(&format!("{}.vocab_size", arch))
+            .unwrap_or(151936) as usize);
     let mut rows = vec![0.0f32; n_experts * d_model];
     for r in 0..n_experts {
         dequantize_tensor_chunk_into(
@@ -42,7 +49,11 @@ fn topk_selection_and_weights_are_consistent() {
     assert_eq!(top.len(), 3, "must return exactly k experts");
     assert_eq!(top[0].0, 0, "the expert whose row equals x must rank first");
     let sum: f32 = top.iter().map(|(_, w)| *w).sum();
-    assert!((sum - 1.0).abs() < 1e-5, "weights must sum to 1, got {}", sum);
+    assert!(
+        (sum - 1.0).abs() < 1e-5,
+        "weights must sum to 1, got {}",
+        sum
+    );
     assert!(top.iter().all(|(_, w)| *w > 0.0 && w.is_finite()));
     for w in top.windows(2) {
         assert!(w[0].1 >= w[1].1, "weights must be descending");

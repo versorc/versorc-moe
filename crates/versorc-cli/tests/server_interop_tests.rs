@@ -22,7 +22,10 @@ fn test_wire_protocol_mock_harness() {
     // (the server then exits the process, killing the harness before its skip path).
     let model_path = "../../models/Qwen2.5-0.5B-Instruct-fp16.vrc";
     if !std::path::Path::new(model_path).exists() {
-        eprintln!("SKIP: {} is missing; recompile it to run the wire-protocol test", model_path);
+        eprintln!(
+            "SKIP: {} is missing; recompile it to run the wire-protocol test",
+            model_path
+        );
         return;
     }
     let test_port: u16 = 19434;
@@ -61,7 +64,10 @@ fn test_wire_protocol_mock_harness() {
     let mut reader = BufReader::new(&mut stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line).unwrap();
-    assert!(status_line.contains("200 OK"), "OPTIONS preflight must return 200 OK");
+    assert!(
+        status_line.contains("200 OK"),
+        "OPTIONS preflight must return 200 OK"
+    );
 
     let mut cors_origin_ok = false;
     let mut line = String::new();
@@ -69,7 +75,10 @@ fn test_wire_protocol_mock_harness() {
         if line == "\r\n" || line == "\n" {
             break;
         }
-        if line.to_lowercase().contains("access-control-allow-origin: *") {
+        if line
+            .to_lowercase()
+            .contains("access-control-allow-origin: *")
+        {
             cors_origin_ok = true;
         }
         line.clear();
@@ -78,24 +87,39 @@ fn test_wire_protocol_mock_harness() {
 
     // 2. Verify GET /api/version (Continue.dev probe)
     let mut stream2 = TcpStream::connect(&addr).unwrap();
-    let req2 = format!("GET /api/version HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", test_port);
+    let req2 = format!(
+        "GET /api/version HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        test_port
+    );
     stream2.write_all(req2.as_bytes()).unwrap();
 
     let mut reader2 = BufReader::new(&mut stream2);
     let mut resp2 = String::new();
     reader2.read_to_string(&mut resp2).unwrap();
-    assert!(resp2.contains("\"version\":\"0.0.1\""), "Must return Ollama daemon version 0.0.1");
+    assert!(
+        resp2.contains("\"version\":\"0.0.1\""),
+        "Must return Ollama daemon version 0.0.1"
+    );
 
     // 3. Verify GET /v1/models (OpenAI & LiteLLM catalog)
     let mut stream3 = TcpStream::connect(&addr).unwrap();
-    let req3 = format!("GET /v1/models HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", test_port);
+    let req3 = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        test_port
+    );
     stream3.write_all(req3.as_bytes()).unwrap();
 
     let mut reader3 = BufReader::new(&mut stream3);
     let mut resp3 = String::new();
     reader3.read_to_string(&mut resp3).unwrap();
-    assert!(resp3.contains("\"object\":\"list\""), "OpenAI model catalog must have object: list");
-    assert!(resp3.contains("\"data\":"), "OpenAI model catalog must have data array");
+    assert!(
+        resp3.contains("\"object\":\"list\""),
+        "OpenAI model catalog must have object: list"
+    );
+    assert!(
+        resp3.contains("\"data\":"),
+        "OpenAI model catalog must have data array"
+    );
 
     // 4. Verify POST /v1/chat/completions (OpenAI Chat endpoint)
     let mut stream4 = TcpStream::connect(&addr).unwrap();
@@ -109,7 +133,10 @@ fn test_wire_protocol_mock_harness() {
     let mut reader4 = BufReader::new(&mut stream4);
     let mut resp4 = String::new();
     reader4.read_to_string(&mut resp4).unwrap();
-    assert!(resp4.contains("\"object\":\"chat.completion\""), "Must return chat.completion object");
+    assert!(
+        resp4.contains("\"object\":\"chat.completion\""),
+        "Must return chat.completion object"
+    );
     assert!(resp4.contains("\"choices\":"), "Must contain choices array");
 
     // 5. Verify POST /v1/completions (Continue.dev FIM Tab Autocomplete)
@@ -124,7 +151,10 @@ fn test_wire_protocol_mock_harness() {
     let mut reader5 = BufReader::new(&mut stream5);
     let mut resp5 = String::new();
     reader5.read_to_string(&mut resp5).unwrap();
-    assert!(resp5.contains("\"object\":\"text_completion\""), "Must return text_completion object");
+    assert!(
+        resp5.contains("\"object\":\"text_completion\""),
+        "Must return text_completion object"
+    );
     assert!(resp5.contains("\"text\":"), "Must contain text choices");
 }
 

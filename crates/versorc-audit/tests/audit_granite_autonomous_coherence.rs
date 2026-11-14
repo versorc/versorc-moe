@@ -42,16 +42,16 @@ fn test_granite_autonomous_coherence() {
     let n = ids.len();
     m.prefill_at(&ids[..n - 1], 0).unwrap();
     let mut cur = ids[n - 1];
-    let mut pos = n - 1;
     let mut out = Vec::new();
     let params = SamplingParams::new(0.2, 0.9, 1.1);
     let mut rng = 0x853c49e6748fea9b_u64;
 
-    for _ in 0..60 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    for pos in (n - 1)..(n - 1 + 60) {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((rng >> 33) as f32) / (1u64 << 31) as f32;
         let t = m.step_generate(cur, pos, &params, u).unwrap();
-        pos += 1;
         if Some(t) == m.tokenizer.eos_id {
             break;
         }
@@ -64,9 +64,15 @@ fn test_granite_autonomous_coherence() {
     println!("Prompt: {}", prompt);
     println!("Response:\n{}", decoded);
 
-    assert!(!decoded.trim().is_empty(), "Generated text should not be empty");
+    assert!(
+        !decoded.trim().is_empty(),
+        "Generated text should not be empty"
+    );
     // Ensure no corrupted/random unicode garbage
-    assert!(!decoded.contains("Soft-"), "Should not contain previous garbled text pathology");
+    assert!(
+        !decoded.contains("Soft-"),
+        "Should not contain previous garbled text pathology"
+    );
 }
 
 #[test]
@@ -97,16 +103,16 @@ fn test_granite_clifford3_coherence() {
     assert!(res.is_ok(), "Prefill failed: {:?}", res);
 
     let mut cur = ids[n - 1];
-    let mut pos = n - 1;
     let mut out = Vec::new();
     let params = SamplingParams::new(0.2, 0.9, 1.1);
     let mut rng = 0x853c49e6748fea9b_u64;
 
-    for _ in 0..40 {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    for pos in (n - 1)..(n - 1 + 40) {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((rng >> 33) as f32) / (1u64 << 31) as f32;
         let t = m.step_generate(cur, pos, &params, u).unwrap();
-        pos += 1;
         if Some(t) == m.tokenizer.eos_id {
             break;
         }
@@ -117,5 +123,8 @@ fn test_granite_clifford3_coherence() {
     let decoded = m.tokenizer.decode(&out);
     println!("\n=== GRANITE CLIFFORD3 GENERATION ===");
     println!("Response:\n{}", decoded);
-    assert!(!decoded.trim().is_empty(), "Generated text should not be empty");
+    assert!(
+        !decoded.trim().is_empty(),
+        "Generated text should not be empty"
+    );
 }

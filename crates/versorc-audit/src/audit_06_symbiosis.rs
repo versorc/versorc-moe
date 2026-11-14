@@ -88,7 +88,8 @@ pub fn run_symbiosis_audit(passes: usize) -> Result<SymbiosisAuditReport, String
     let elapsed_concurrent = t_start_thread.elapsed();
     let total_ops = n_threads * ops_per_thread;
     let ops_per_sec = (total_ops as f64) / elapsed_concurrent.as_secs_f64().max(1e-9);
-    let baseline_single = (ops_per_thread as f64) / (elapsed.as_secs_f64().max(1e-9) * (ops_per_thread as f64 / n_iters as f64));
+    let baseline_single = (ops_per_thread as f64)
+        / (elapsed.as_secs_f64().max(1e-9) * (ops_per_thread as f64 / n_iters as f64));
     let scaling = (ops_per_sec / baseline_single.max(1.0)) as f32;
 
     // 3. Empirical Memory Streaming Bandwidth and Mathematical Scale Breakeven Physics
@@ -145,7 +146,11 @@ fn measure_live_memory_bandwidth_bytes_per_sec() -> f64 {
 
 /// Computes the empirical acceleration/breakeven ratio between dense FP16 FFN memory transfer
 /// and VersorC sparse asymmetric execution (15% hot FP16 + 20% active cold 2-bit DualRotor/E8).
-fn compute_model_ffn_breakeven_ratio(d_model: usize, d_ff: usize, live_bw_bytes_per_sec: f64) -> f32 {
+fn compute_model_ffn_breakeven_ratio(
+    d_model: usize,
+    d_ff: usize,
+    live_bw_bytes_per_sec: f64,
+) -> f32 {
     // Dense FP16 FFN per token: Gate, Up, Down = 3 * d_model * d_ff * 2 bytes
     let dense_bytes = (3 * d_model * d_ff * 2) as f64;
     let t_dense = dense_bytes / live_bw_bytes_per_sec;

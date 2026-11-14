@@ -5,7 +5,9 @@
 // ============================================================================
 
 use std::path::Path;
-use versorc_core::clifford::{binarize_input, CliffordBinarizedMatrix, CliffordQuantStrategy};
+use versorc_core::archive_legacy::clifford::{
+    binarize_input, CliffordBinarizedMatrix, CliffordQuantStrategy,
+};
 use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
 use versorc_core::math::ip_rht::IpRht;
 
@@ -94,7 +96,7 @@ pub fn forward_dense_swiglu(
 /// Evaluates 16-entry Nibble LUT emulation (preserving continuous input amplitudes via logic multiplexing)
 pub fn eval_nibble_lut_dot(input: &[f32], bp0: &[u64], bp1: &[u64], d_model: usize) -> f32 {
     let mut acc = 0.0f32;
-    let n_nibbles = (d_model + 3) / 4;
+    let n_nibbles = d_model.div_ceil(4);
 
     for nib in 0..n_nibbles {
         let bit_start = nib * 4;
@@ -137,7 +139,14 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
                 let start = r * bytes_per_row;
                 let end = start + bytes_per_row;
                 let mut row = vec![0.0f32; cols];
-                if dequantize_tensor_chunk_into(info.tensor_type, &bytes[start..end], cols, &mut row).is_err() {
+                if dequantize_tensor_chunk_into(
+                    info.tensor_type,
+                    &bytes[start..end],
+                    cols,
+                    &mut row,
+                )
+                .is_err()
+                {
                     return None;
                 }
                 mat[r * cols..(r + 1) * cols].copy_from_slice(&row);
@@ -153,7 +162,8 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
 
             let gate = load_matrix(&gate_name, df, dm).ok_or(format!("Missing {}", gate_name))?;
             let up = load_matrix(&up_name, df, dm).ok_or(format!("Missing {}", up_name))?;
-            let down_raw = load_matrix(&down_name, dm, df).ok_or(format!("Missing {}", down_name))?;
+            let down_raw =
+                load_matrix(&down_name, dm, df).ok_or(format!("Missing {}", down_name))?;
             let mut down = vec![0.0f32; df * dm];
             for j in 0..dm {
                 for i in 0..df {
@@ -192,7 +202,7 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
     };
 
     let evaluated_layers = layers_data.len();
-    let words_per_row = (d_model + 63) / 64;
+    let words_per_row = d_model.div_ceil(64);
     let mut total_cos_naive = 0.0f32;
     let mut total_cos_nibble = 0.0f32;
     let mut total_scale_retention = 0.0f32;
@@ -228,8 +238,18 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
         ip_rht_kurt_acc += k_rot;
 
         // Binarize gate and up
-        let binarized_gate = CliffordBinarizedMatrix::binarize(gate, d_ff, d_model, CliffordQuantStrategy::DualRotor2Bit);
-        let binarized_up = CliffordBinarizedMatrix::binarize(up, d_ff, d_model, CliffordQuantStrategy::DualRotor2Bit);
+        let binarized_gate = CliffordBinarizedMatrix::binarize(
+            gate,
+            d_ff,
+            d_model,
+            CliffordQuantStrategy::DualRotor2Bit,
+        );
+        let binarized_up = CliffordBinarizedMatrix::binarize(
+            up,
+            d_ff,
+            d_model,
+            CliffordQuantStrategy::DualRotor2Bit,
+        );
 
         let mut y_dense = vec![0.0f32; d_model];
         forward_dense_swiglu(&state_dense, gate, up, down, d_model, d_ff, &mut y_dense);
@@ -237,7 +257,7 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
         // Path A: Naive Sign Binarization on input
         let (input_bits, _beta) = binarize_input(&state_naive);
         let mut h_naive = vec![0.0f32; d_ff];
-        for i in 0..d_ff {
+        for (i, h_slot) in h_naive.iter_mut().enumerate() {
             let row_g0 = &binarized_gate.bitplane_0[i * words_per_row..(i + 1) * words_per_row];
             let row_g1 = &binarized_gate.bitplane_1[i * words_per_row..(i + 1) * words_per_row];
             let mut mg0 = 0u32;
@@ -248,7 +268,8 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
             }
             let dot_g0 = (d_model as i32) - (2 * mg0 as i32);
             let dot_g1 = (d_model as i32) - (2 * mg1 as i32);
-            let gate_approx = ((dot_g0 as f32) + 0.5 * (dot_g1 as f32)) * binarized_gate.row_scales[i];
+            let gate_approx =
+                ((dot_g0 as f32) + 0.5 * (dot_g1 as f32)) * binarized_gate.row_scales[i];
 
             let row_u0 = &binarized_up.bitplane_0[i * words_per_row..(i + 1) * words_per_row];
             let row_u1 = &binarized_up.bitplane_1[i * words_per_row..(i + 1) * words_per_row];
@@ -262,7 +283,7 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
             let dot_u1 = (d_model as i32) - (2 * mu1 as i32);
             let up_approx = ((dot_u0 as f32) + 0.5 * (dot_u1 as f32)) * binarized_up.row_scales[i];
 
-            h_naive[i] = silu(gate_approx) * up_approx;
+            *h_slot = silu(gate_approx) * up_approx;
         }
 
         let mut y_naive = vec![0.0f32; d_model];
@@ -276,16 +297,18 @@ pub fn run_fidelity_audit<P: AsRef<Path>>(
 
         // Path B: Continuous-Input 16-Entry Nibble LUT
         let mut h_nibble = vec![0.0f32; d_ff];
-        for i in 0..d_ff {
+        for (i, h_slot) in h_nibble.iter_mut().enumerate() {
             let row_g0 = &binarized_gate.bitplane_0[i * words_per_row..(i + 1) * words_per_row];
             let row_g1 = &binarized_gate.bitplane_1[i * words_per_row..(i + 1) * words_per_row];
-            let gate_nibble = eval_nibble_lut_dot(&state_protected, row_g0, row_g1, d_model) * binarized_gate.row_scales[i];
+            let gate_nibble = eval_nibble_lut_dot(&state_protected, row_g0, row_g1, d_model)
+                * binarized_gate.row_scales[i];
 
             let row_u0 = &binarized_up.bitplane_0[i * words_per_row..(i + 1) * words_per_row];
             let row_u1 = &binarized_up.bitplane_1[i * words_per_row..(i + 1) * words_per_row];
-            let up_nibble = eval_nibble_lut_dot(&state_protected, row_u0, row_u1, d_model) * binarized_up.row_scales[i];
+            let up_nibble = eval_nibble_lut_dot(&state_protected, row_u0, row_u1, d_model)
+                * binarized_up.row_scales[i];
 
-            h_nibble[i] = silu(gate_nibble) * up_nibble;
+            *h_slot = silu(gate_nibble) * up_nibble;
         }
 
         let mut y_nibble = vec![0.0f32; d_model];

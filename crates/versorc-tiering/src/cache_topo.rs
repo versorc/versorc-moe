@@ -43,22 +43,30 @@ impl CpuCacheTopology {
         // 2. Fallback / verification via Linux sysfs
         #[cfg(target_os = "linux")]
         {
-            if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index0/size") {
+            if let Ok(content) =
+                std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index0/size")
+            {
                 if let Some(b) = parse_sysfs_size(&content) {
                     l1d = b;
                 }
             }
-            if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index2/size") {
+            if let Ok(content) =
+                std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index2/size")
+            {
                 if let Some(b) = parse_sysfs_size(&content) {
                     l2 = b;
                 }
             }
-            if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size") {
+            if let Ok(content) =
+                std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index3/size")
+            {
                 if let Some(b) = parse_sysfs_size(&content) {
                     l3 = b;
                 }
             }
-            if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size") {
+            if let Ok(content) = std::fs::read_to_string(
+                "/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size",
+            ) {
                 if let Ok(ls) = content.trim().parse::<usize>() {
                     line_size = ls;
                 }

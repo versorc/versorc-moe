@@ -8,10 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use versorc_core::gguf::GgufMmapTensorReader;
+use versorc_runtime::engine::VrcRuntimeEngine;
 use versorc_runtime::sampler::SamplingParams;
 use versorc_runtime::tokenizer::VersorCTokenizer;
 use versorc_runtime::transformer::VersorCTransformer;
-use versorc_runtime::engine::VrcRuntimeEngine;
 
 #[derive(Debug, Clone)]
 pub struct ArchitectureCoherenceReport {
@@ -62,7 +62,10 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     if !vrc_p.exists() || !gguf_p.exists() {
         return Err(format!(
             "Model files missing for Audit 07: {:?} (exists: {}) | {:?} (exists: {})",
-            vrc_p, vrc_p.exists(), gguf_p, gguf_p.exists()
+            vrc_p,
+            vrc_p.exists(),
+            gguf_p,
+            gguf_p.exists()
         ));
     }
 
@@ -72,46 +75,72 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // 1. Open Engine and Companion GGUF
     let engine = VrcRuntimeEngine::open(&vrc_str)
         .map_err(|e| format!("Audit 07 failed to open VRC engine: {:?}", e))?;
-    let reader = Arc::new(GgufMmapTensorReader::open(&gguf_str)
-        .map_err(|e| format!("Audit 07 failed to open GGUF reader: {:?}", e))?);
+    let reader = Arc::new(
+        GgufMmapTensorReader::open(&gguf_str)
+            .map_err(|e| format!("Audit 07 failed to open GGUF reader: {:?}", e))?,
+    );
 
-    let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".to_string());
+    let arch = reader
+        .get_architecture()
+        .unwrap_or_else(|| "qwen2".to_string());
     let d_model = engine.d_model();
     let total_layers = engine.total_layers();
     let intermediate_size = engine.intermediate_size();
-    let n_heads = reader.get_u32_meta(&format!("{}.attention.head_count", arch)).unwrap_or(12) as usize;
-    let n_kv_heads = reader.get_u32_meta(&format!("{}.attention.head_count_kv", arch)).unwrap_or(2) as usize;
+    let n_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count", arch))
+        .unwrap_or(12) as usize;
+    let n_kv_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count_kv", arch))
+        .unwrap_or(2) as usize;
     let head_dim = d_model / n_heads.max(1);
-    let rope_theta = reader.get_f32_meta(&format!("{}.rope.freq_base", arch)).unwrap_or(1_000_000.0);
+    let rope_theta = reader
+        .get_f32_meta(&format!("{}.rope.freq_base", arch))
+        .unwrap_or(1_000_000.0);
 
-    let tokenizer = VersorCTokenizer::from_gguf_reader(&reader)
-        .ok_or_else(|| "GGUF companion model missing tokenizer metadata ('tokenizer.ggml.tokens' or merges)".to_string())?;
+    let tokenizer = VersorCTokenizer::from_gguf_reader(&reader).ok_or_else(|| {
+        "GGUF companion model missing tokenizer metadata ('tokenizer.ggml.tokens' or merges)"
+            .to_string()
+    })?;
     let vocab_size = tokenizer.vocab_size();
 
     // 2. Load Weights into Transformer (Strict Zero-Mock Dequantization)
-    let emb_info = reader.tensors.get("token_embd.weight")
+    let emb_info = reader
+        .tensors
+        .get("token_embd.weight")
         .ok_or_else(|| "Missing tensor 'token_embd.weight' in GGUF model".to_string())?;
-    let raw_emb = reader.get_tensor_data("token_embd.weight")
+    let raw_emb = reader
+        .get_tensor_data("token_embd.weight")
         .ok_or_else(|| "Failed to read raw tensor bytes for 'token_embd.weight'".to_string())?;
     let mut token_embd = vec![0.0f32; vocab_size * d_model];
     let bpr = raw_emb.len() / vocab_size;
     for r in 0..vocab_size {
         let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-        versorc_core::gguf::dequantize_tensor_chunk_into(emb_info.tensor_type, &raw_emb[r * bpr..(r + 1) * bpr], d_model, row)
-            .map_err(|e| format!("Failed to dequantize token_embd row {}: {}", r, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            emb_info.tensor_type,
+            &raw_emb[r * bpr..(r + 1) * bpr],
+            d_model,
+            row,
+        )
+        .map_err(|e| format!("Failed to dequantize token_embd row {}: {}", r, e))?;
     }
 
     let mut output_weights = Vec::new();
     if let Some(info) = reader.tensors.get("output.weight") {
         if info.tensor_type != 14 && info.tensor_type != 6 && info.tensor_type != 12 {
-            let raw = reader.get_tensor_data("output.weight")
+            let raw = reader
+                .get_tensor_data("output.weight")
                 .ok_or_else(|| "Failed to read raw bytes for 'output.weight'".to_string())?;
             output_weights.resize(vocab_size * d_model, 0.0f32);
             let bpr_out = raw.len() / vocab_size;
             for r in 0..vocab_size {
                 let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, &raw[r * bpr_out..(r + 1) * bpr_out], d_model, row)
-                    .map_err(|e| format!("Failed to dequantize output.weight row {}: {}", r, e))?;
+                versorc_core::gguf::dequantize_tensor_chunk_into(
+                    info.tensor_type,
+                    &raw[r * bpr_out..(r + 1) * bpr_out],
+                    d_model,
+                    row,
+                )
+                .map_err(|e| format!("Failed to dequantize output.weight row {}: {}", r, e))?;
             }
         }
     } else {
@@ -123,33 +152,58 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     } else if reader.tensors.contains_key("norm.weight") {
         "norm.weight"
     } else {
-        return Err("Missing final layer norm in GGUF model ('output_norm.weight' / 'norm.weight')".to_string());
+        return Err(
+            "Missing final layer norm in GGUF model ('output_norm.weight' / 'norm.weight')"
+                .to_string(),
+        );
     };
     let n_info = reader.tensors.get(norm_name).unwrap();
-    let raw_norm = reader.get_tensor_data(norm_name)
+    let raw_norm = reader
+        .get_tensor_data(norm_name)
         .ok_or_else(|| format!("Failed to read raw data for '{}'", norm_name))?;
     let mut final_norm = vec![0.0f32; d_model];
-    versorc_core::gguf::dequantize_tensor_chunk_into(n_info.tensor_type, raw_norm, d_model, &mut final_norm)
-        .map_err(|e| format!("Failed to dequantize '{}': {}", norm_name, e))?;
+    versorc_core::gguf::dequantize_tensor_chunk_into(
+        n_info.tensor_type,
+        raw_norm,
+        d_model,
+        &mut final_norm,
+    )
+    .map_err(|e| format!("Failed to dequantize '{}': {}", norm_name, e))?;
 
     let mut attn_norm = vec![vec![0.0f32; d_model]; total_layers];
     let mut ffn_norm = vec![vec![0.0f32; d_model]; total_layers];
     for l in 0..total_layers {
         let a_name = format!("blk.{}.attn_norm.weight", l);
-        let a_info = reader.tensors.get(&a_name)
+        let a_info = reader
+            .tensors
+            .get(&a_name)
             .ok_or_else(|| format!("Missing '{}' in GGUF file", a_name))?;
-        let raw_a = reader.get_tensor_data(&a_name)
+        let raw_a = reader
+            .get_tensor_data(&a_name)
             .ok_or_else(|| format!("Failed to read raw data for '{}'", a_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(a_info.tensor_type, raw_a, d_model, &mut attn_norm[l])
-            .map_err(|e| format!("Failed to dequantize '{}': {}", a_name, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            a_info.tensor_type,
+            raw_a,
+            d_model,
+            &mut attn_norm[l],
+        )
+        .map_err(|e| format!("Failed to dequantize '{}': {}", a_name, e))?;
 
         let f_name = format!("blk.{}.ffn_norm.weight", l);
-        let f_info = reader.tensors.get(&f_name)
+        let f_info = reader
+            .tensors
+            .get(&f_name)
             .ok_or_else(|| format!("Missing '{}' in GGUF file", f_name))?;
-        let raw_f = reader.get_tensor_data(&f_name)
+        let raw_f = reader
+            .get_tensor_data(&f_name)
             .ok_or_else(|| format!("Failed to read raw data for '{}'", f_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(f_info.tensor_type, raw_f, d_model, &mut ffn_norm[l])
-            .map_err(|e| format!("Failed to dequantize '{}': {}", f_name, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            f_info.tensor_type,
+            raw_f,
+            d_model,
+            &mut ffn_norm[l],
+        )
+        .map_err(|e| format!("Failed to dequantize '{}': {}", f_name, e))?;
     }
 
     let mut transformer = VersorCTransformer::new(
@@ -160,7 +214,15 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         attn_norm,
         ffn_norm,
         final_norm,
-    ).with_gqa(n_heads, n_kv_heads, head_dim, rope_theta, 2048, Arc::clone(&reader));
+    )
+    .with_gqa(
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_theta,
+        2048,
+        Arc::clone(&reader),
+    );
 
     let params = SamplingParams::new(0.3, 0.9, 1.1);
 
@@ -229,12 +291,11 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let code_text = tokenizer.decode(&code_gen);
 
     // Code coherence check: contains 'fn' and function definition
-    let code_coherent = code_text.contains("fn ") && (code_text.contains("i32") || code_text.contains("+"));
+    let code_coherent =
+        code_text.contains("fn ") && (code_text.contains("i32") || code_text.contains("+"));
 
-    let passed_coherence_boundary = no_math_hallucination
-        && greeting_coherent
-        && code_coherent
-        && kv_cache_isolation_verified;
+    let passed_coherence_boundary =
+        no_math_hallucination && greeting_coherent && code_coherent && kv_cache_isolation_verified;
 
     Ok(ArchitectureCoherenceReport {
         architecture: arch,

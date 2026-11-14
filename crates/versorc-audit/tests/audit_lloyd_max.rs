@@ -30,10 +30,19 @@ fn analytical_scale_is_measured_against_least_squares() {
     }
     let reader = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".into());
-    let d_model = reader.get_u32_meta(&format!("{}.embedding_length", arch)).unwrap() as usize;
-    let d_ff = reader.get_u32_meta(&format!("{}.feed_forward_length", arch)).unwrap() as usize;
-    let info = reader.tensors.get("blk.0.ffn_gate.weight").expect("gate tensor");
-    let raw = reader.get_tensor_data("blk.0.ffn_gate.weight").expect("gate data");
+    let d_model = reader
+        .get_u32_meta(&format!("{}.embedding_length", arch))
+        .unwrap() as usize;
+    let d_ff = reader
+        .get_u32_meta(&format!("{}.feed_forward_length", arch))
+        .unwrap() as usize;
+    let info = reader
+        .tensors
+        .get("blk.0.ffn_gate.weight")
+        .expect("gate tensor");
+    let raw = reader
+        .get_tensor_data("blk.0.ffn_gate.weight")
+        .expect("gate data");
     let bpr = raw.len() / d_ff;
 
     let rows = 32usize;

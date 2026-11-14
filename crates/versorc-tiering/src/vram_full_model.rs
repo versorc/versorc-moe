@@ -15,9 +15,7 @@ use std::sync::Arc;
 
 use crate::tri_attractor::TriAttractorPushConstants;
 use crate::vram_ash::GpuDeviceContext;
-use crate::vram_kv_cache::{
-    AttentionSdpaPushConstants, KvCacheStorePushConstants,
-};
+use crate::vram_kv_cache::{AttentionSdpaPushConstants, KvCacheStorePushConstants};
 use crate::vulkan_dense::{
     RmsNormPushConstants, RopePushConstants, SiluMulPushConstants, RMSNORM_SPV, ROPE_SPV,
     SILU_MUL_SPV,
@@ -304,7 +302,7 @@ impl VramFullModelPipeline {
         pc_size: usize,
         spv_bytes: &[u8],
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
-        let entry_name = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry_name = c"main";
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
         let desc_layout = unsafe {
             device
@@ -432,7 +430,8 @@ impl VramFullModelPipeline {
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_total_bytes =
             (cfg.n_layers * 2 * cfg.max_seq_len * kv_dim * std::mem::size_of::<u16>()) as u64;
-        let (kv_buffer, kv_memory, _) = device.allocate_device_local_buffer(kv_total_bytes, false)?;
+        let (kv_buffer, kv_memory, _) =
+            device.allocate_device_local_buffer(kv_total_bytes, false)?;
 
         // 4. Allocate Intermediate Activation Buffers in pure DEVICE_LOCAL GDDR6
         let d_bytes = (cfg.d_model * 4) as u64;
@@ -446,7 +445,8 @@ impl VramFullModelPipeline {
         let (k_buf, k_mem, _) = device.allocate_device_local_buffer(kv_vec_bytes, false)?;
         let (v_buf, v_mem, _) = device.allocate_device_local_buffer(kv_vec_bytes, false)?;
         let (ctx_buf, ctx_mem, _) = device.allocate_device_local_buffer(q_bytes, false)?;
-        let (gate_buf, gate_mem, _) = device.allocate_device_local_buffer(moe_inter_bytes, false)?;
+        let (gate_buf, gate_mem, _) =
+            device.allocate_device_local_buffer(moe_inter_bytes, false)?;
         let (up_buf, up_mem, _) = device.allocate_device_local_buffer(moe_inter_bytes, false)?;
         let (act_buf, act_mem, _) = device.allocate_device_local_buffer(moe_inter_bytes, false)?;
         let (active_experts_buf, active_experts_mem, _) =
@@ -824,14 +824,14 @@ impl VramFullModelPipeline {
                 &[],
             );
 
-            let wg_q = ((q_dim as u32) + 3) / 4;
-            let wg_kv = ((kv_dim as u32) + 3) / 4;
-            let wg_d = ((d as u32) + 3) / 4;
-            let wg_rope_q = ((nh * (hd / 2)) as u32 + 63) / 64;
-            let wg_rope_k = ((nkv * (hd / 2)) as u32 + 63) / 64;
-            let wg_kv_store = (((kv_dim / 2) as u32) + 63) / 64;
-            let wg_nff = ((n_ff as u32) + 3) / 4;
-            let wg_silu = ((top_k * n_ff) as u32 + 63) / 64;
+            let wg_q = (q_dim as u32).div_ceil(4);
+            let wg_kv = (kv_dim as u32).div_ceil(4);
+            let wg_d = (d as u32).div_ceil(4);
+            let wg_rope_q = ((nh * (hd / 2)) as u32).div_ceil(64);
+            let wg_rope_k = ((nkv * (hd / 2)) as u32).div_ceil(64);
+            let wg_kv_store = ((kv_dim / 2) as u32).div_ceil(64);
+            let wg_nff = (n_ff as u32).div_ceil(4);
+            let wg_silu = ((top_k * n_ff) as u32).div_ceil(64);
             let sdpa_scale = 1.0f32 / (hd as f32).sqrt();
 
             for l in 0..self.cfg.n_layers {
@@ -1365,11 +1365,7 @@ impl VramFullModelPipeline {
                 );
 
                 // 12. Batched Multi-Expert Down Projection + Fused Residual Add into x_buf
-                dev.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.moe_down_pipeline,
-                );
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.moe_down_pipeline);
                 dev.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -1461,7 +1457,7 @@ impl VramFullModelPipeline {
                     0,
                     bytemuck::bytes_of(&pc_lm),
                 );
-                let wg_vocab = ((self.cfg.vocab_size as u32) + 3) / 4;
+                let wg_vocab = (self.cfg.vocab_size as u32).div_ceil(4);
                 dev.cmd_dispatch(cmd, wg_vocab, 1, 1);
             }
 

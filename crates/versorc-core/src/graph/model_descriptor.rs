@@ -22,7 +22,7 @@ pub enum AttentionTopology {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerExecutionTier {
-    Tier1HotCore,   // 100% densa (VRAM o GEMM denso host)
+    Tier1HotCore,    // 100% densa (VRAM o GEMM denso host)
     Tier2WarmStrata, // 50% superbloques activos (BCSR)
     Tier3ColdValley, // 20-25% superbloques activos (BCSR + E8/MADDNESS)
 }
@@ -76,6 +76,6 @@ impl ModelGraphDescriptor {
 
     #[inline(always)]
     pub fn total_clusters_per_layer(&self, cluster_size: usize) -> usize {
-        (self.d_expansion + cluster_size - 1) / cluster_size
+        self.d_expansion.div_ceil(cluster_size)
     }
 }

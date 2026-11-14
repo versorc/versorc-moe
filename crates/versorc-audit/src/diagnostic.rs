@@ -39,7 +39,8 @@ pub fn run_cli(kind: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "profile-dispatch" => {
-            let vrc = arg(args, "--vrc").ok_or("profile-dispatch requires --vrc <container.vrc>")?;
+            let vrc =
+                arg(args, "--vrc").ok_or("profile-dispatch requires --vrc <container.vrc>")?;
             let device = arg(args, "--device").unwrap_or("igpu");
             let layers = arg(args, "--layers").unwrap_or("0..27");
             let iters: usize = arg(args, "--iters").unwrap_or("10").parse().unwrap_or(10);
@@ -100,9 +101,16 @@ pub fn autopsy(vrc: &str, device: &str, iters: usize) -> Result<String, String> 
     let parts = [
         ("t_ip_rht (rotation)", p.ip_rht_us),
         ("t_act_quant (INT8 blocks)", p.act_quant_us),
-        ("t_router (ridge + hash + prefetch)", p.router_us + p.prefetch_us),
         (
-            if gpu { "t_hot_gpu (INT4 dispatch)" } else { "t_hot_cpu (INT4 AVX2)" },
+            "t_router (ridge + hash + prefetch)",
+            p.router_us + p.prefetch_us,
+        ),
+        (
+            if gpu {
+                "t_hot_gpu (INT4 dispatch)"
+            } else {
+                "t_hot_cpu (INT4 AVX2)"
+            },
             p.hot_cpu_us + p.hot_gpu_us,
         ),
         ("  . gpu copy_in", p.gpu_copy_in_us),
@@ -124,15 +132,23 @@ pub fn autopsy(vrc: &str, device: &str, iters: usize) -> Result<String, String> 
         + p.cold_down_us;
 
     let mut out = String::new();
-    out.push_str("================================================================================\n");
+    out.push_str(
+        "================================================================================\n",
+    );
     out.push_str("COMMAND 1.1 — SUB-STAGE AUTOPSY (per layer, mean of ");
     out.push_str(&format!("{} calls)\n", calls));
-    out.push_str("================================================================================\n");
+    out.push_str(
+        "================================================================================\n",
+    );
     out.push_str(&format!("container   : {}\n", vrc));
     out.push_str(&format!(
         "device      : {} ({})\n",
         gpu_name,
-        if gpu { "INT4 GPU hot stratum" } else { "CPU AVX2" }
+        if gpu {
+            "INT4 GPU hot stratum"
+        } else {
+            "CPU AVX2"
+        }
     ));
     out.push_str(&format!(
         "layers      : {} | d_model {} | TSC {:.3} GHz\n",
@@ -151,7 +167,11 @@ pub fn autopsy(vrc: &str, device: &str, iters: usize) -> Result<String, String> 
     ));
     out.push_str(&format!("{}\n", "-".repeat(62)));
     for (name, us) in parts {
-        let pct = if p.total_us > 0.0 { us / p.total_us * 100.0 } else { 0.0 };
+        let pct = if p.total_us > 0.0 {
+            us / p.total_us * 100.0
+        } else {
+            0.0
+        };
         out.push_str(&format!("{:<38} {:>12.1} {:>8.1}%\n", name, us, pct));
     }
     out.push_str(&format!("{}\n", "-".repeat(62)));
@@ -166,7 +186,11 @@ pub fn autopsy(vrc: &str, device: &str, iters: usize) -> Result<String, String> 
         "{:<38} {:>12.1} {:>8.1}%\n",
         "unaccounted (residual/branch)",
         unacc,
-        if p.total_us > 0.0 { unacc / p.total_us * 100.0 } else { 0.0 }
+        if p.total_us > 0.0 {
+            unacc / p.total_us * 100.0
+        } else {
+            0.0
+        }
     ));
     Ok(out)
 }
@@ -179,7 +203,12 @@ struct Matrix {
     data: Vec<f32>,
 }
 
-fn load_matrix(reader: &GgufMmapTensorReader, name: &str, rows: usize, cols: usize) -> Result<Matrix, String> {
+fn load_matrix(
+    reader: &GgufMmapTensorReader,
+    name: &str,
+    rows: usize,
+    cols: usize,
+) -> Result<Matrix, String> {
     let info = reader
         .tensors
         .get(name)
@@ -217,8 +246,17 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 /// Packs a 100 %-hot HOT8 INT4 block: header + 3*n interleaved scale arrays +
 /// gate/up/down nibble rows (each d_model/2 bytes).
-fn pack_hot_int4(d_model: usize, n_hot: usize, gate: &[u8], up: &[u8], down: &[u8],
-                 sg: &[f32], su: &[f32], sd: &[f32]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn pack_hot_int4(
+    d_model: usize,
+    n_hot: usize,
+    gate: &[u8],
+    up: &[u8],
+    down: &[u8],
+    sg: &[f32],
+    su: &[f32],
+    sd: &[f32],
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(HOT_HEADER_BYTES + 12 * n_hot + 3 * n_hot * (d_model / 2));
     buf.extend_from_slice(&HOT_BLOCK_MAGIC.to_le_bytes());
     buf.extend_from_slice(&(n_hot as u32).to_le_bytes());
@@ -236,22 +274,42 @@ fn pack_hot_int4(d_model: usize, n_hot: usize, gate: &[u8], up: &[u8], down: &[u
 
 pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<String, String> {
     let reader = GgufMmapTensorReader::open(gguf).map_err(|e| e.to_string())?;
-    let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".to_string());
+    let arch = reader
+        .get_architecture()
+        .unwrap_or_else(|| "qwen2".to_string());
     let d_model = reader
         .get_u32_meta(&format!("{}.embedding_length", arch))
         .ok_or("missing embedding_length")? as usize;
     let d_ff = reader
         .get_u32_meta(&format!("{}.feed_forward_length", arch))
         .ok_or("missing feed_forward_length")? as usize;
-    if d_model % 2 != 0 {
-        return Err(format!("d_model {} is odd; INT4 hot blocks need even", d_model));
+    if !d_model.is_multiple_of(2) {
+        return Err(format!(
+            "d_model {} is odd; INT4 hot blocks need even",
+            d_model
+        ));
     }
 
-    let gate = load_matrix(&reader, &format!("blk.{}.ffn_gate.weight", layer), d_ff, d_model)?;
-    let up = load_matrix(&reader, &format!("blk.{}.ffn_up.weight", layer), d_ff, d_model)?;
+    let gate = load_matrix(
+        &reader,
+        &format!("blk.{}.ffn_gate.weight", layer),
+        d_ff,
+        d_model,
+    )?;
+    let up = load_matrix(
+        &reader,
+        &format!("blk.{}.ffn_up.weight", layer),
+        d_ff,
+        d_model,
+    )?;
     // down_proj is [d_model, d_ff] in GGUF; the hot block stores its transpose as
     // n_hot rows of length d_model (one column per neuron).
-    let down_raw = load_matrix(&reader, &format!("blk.{}.ffn_down.weight", layer), d_model, d_ff)?;
+    let down_raw = load_matrix(
+        &reader,
+        &format!("blk.{}.ffn_down.weight", layer),
+        d_model,
+        d_ff,
+    )?;
     let mut down_t = vec![0.0f32; d_ff * d_model];
     for j in 0..d_model {
         for i in 0..d_ff {
@@ -291,23 +349,23 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
     // Gate/up are computed once per neuron (O(d_ff*d_model)), then the down
     // projection is a single f64 accumulation over the same hidden vector.
     let mut h_ref = vec![0.0f64; d_ff];
-    for i in 0..d_ff {
+    for (i, h_slot) in h_ref.iter_mut().enumerate() {
         let mut g = 0.0f64;
         let mut u = 0.0f64;
-        for k in 0..d_model {
-            let xk = x_raw[k] as f64;
+        for (k, &xk_raw) in x_raw.iter().enumerate().take(d_model) {
+            let xk = xk_raw as f64;
             g += gate.data[i * d_model + k] as f64 * xk;
             u += up.data[i * d_model + k] as f64 * xk;
         }
-        h_ref[i] = (g / (1.0 + (-g).exp())) * u;
+        *h_slot = (g / (1.0 + (-g).exp())) * u;
     }
     let mut y_ref = vec![0.0f64; d_model];
-    for j in 0..d_model {
+    for (j, y_slot) in y_ref.iter_mut().enumerate() {
         let mut acc = 0.0f64;
-        for i in 0..d_ff {
-            acc += h_ref[i] * down_raw.data[j * d_ff + i] as f64;
+        for (i, &hi) in h_ref.iter().enumerate().take(d_ff) {
+            acc += hi * down_raw.data[j * d_ff + i] as f64;
         }
-        y_ref[j] = acc;
+        *y_slot = acc;
     }
     let y_ref32: Vec<f32> = y_ref.iter().map(|v| *v as f32).collect();
 
@@ -326,12 +384,18 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
         for i in 0..d_ff {
             let off = i * (d_model / 2);
             versorc_runtime::unpack_int4_row(&g_nib[off..off + d_model / 2], &mut row_i8, d_model);
-            let g = int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2) * g_s[i];
+            let g = unsafe {
+                int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2)
+            } * g_s[i];
             versorc_runtime::unpack_int4_row(&u_nib[off..off + d_model / 2], &mut row_i8, d_model);
-            let u = int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2) * u_s[i];
+            let u = unsafe {
+                int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2)
+            } * u_s[i];
             let h = (g / (1.0 + (-g).exp())) * u;
             versorc_runtime::unpack_int4_row(&d_nib[off..off + d_model / 2], &mut row_i8, d_model);
-            saxpy_i8_to_f32(h * d_s[i], row_i8.as_ptr(), &mut y_cpu, d_model);
+            unsafe {
+                saxpy_i8_to_f32(h * d_s[i], row_i8.as_ptr(), &mut y_cpu, d_model);
+            }
         }
     }
     let cpu_us = cpu_t.elapsed().as_secs_f64() * 1e6 / iters as f64;
@@ -341,38 +405,56 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
     let prefer_nvidia = device.eq_ignore_ascii_case("dgpu");
     let mut gpu_us = f64::NAN;
     let mut cos_gpu = f64::NAN;
-    let gpu_report = match VulkanInt4Executor::new(d_model, &[(block.as_slice(), d_ff as u32)], prefer_nvidia) {
-        Ok(mut exec) => {
-            let mut y_gpu = vec![0.0f32; d_model];
-            exec.execute_layer(0, &x_rot, &mut y_gpu)?; // warm-up dispatch
-            let t = Instant::now();
-            for _ in 0..iters {
-                exec.execute_layer(0, &x_rot, &mut y_gpu)?;
-            }
-            gpu_us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
-            cos_gpu = cosine(&y_ref32, &y_gpu);
-            let lt = exec.last_timings;
-            format!(
+    let gpu_report =
+        match VulkanInt4Executor::new(d_model, &[(block.as_slice(), d_ff as u32)], prefer_nvidia) {
+            Ok(mut exec) => {
+                let mut y_gpu = vec![0.0f32; d_model];
+                exec.execute_layer(0, &x_rot, &mut y_gpu)?; // warm-up dispatch
+                let t = Instant::now();
+                for _ in 0..iters {
+                    exec.execute_layer(0, &x_rot, &mut y_gpu)?;
+                }
+                gpu_us = t.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                cos_gpu = cosine(&y_ref32, &y_gpu);
+                let lt = exec.last_timings;
+                format!(
                 "device         : {} | copy_in {:.0} us | submit+wait {:.0} us | copy_out {:.0} us",
                 exec.device_name, lt.copy_in_us, lt.submit_us, lt.copy_out_us
             )
-        }
-        Err(e) => format!("device         : UNAVAILABLE ({})", e),
-    };
+            }
+            Err(e) => format!("device         : UNAVAILABLE ({})", e),
+        };
 
     let layers = reader
         .get_u32_meta(&format!("{}.block_count", arch))
         .unwrap_or(28) as f64;
     let mut out = String::new();
-    out.push_str("================================================================================\n");
-    out.push_str(&format!("COMMAND 1.2 — 100% HOT INT4 CEILING (layer {}, real weights)\n", layer));
-    out.push_str("================================================================================\n");
+    out.push_str(
+        "================================================================================\n",
+    );
+    out.push_str(&format!(
+        "COMMAND 1.2 — 100% HOT INT4 CEILING (layer {}, real weights)\n",
+        layer
+    ));
+    out.push_str(
+        "================================================================================\n",
+    );
     out.push_str(&format!("model          : {}\n", gguf));
-    out.push_str(&format!("shape          : d_model {} | d_ff {} | n_hot {} (100%), n_cold 0\n", d_model, d_ff, d_ff));
-    out.push_str(&format!("block size     : {} B ({:.2} bpw, header+scales included)\n", block.len(), bpw));
+    out.push_str(&format!(
+        "shape          : d_model {} | d_ff {} | n_hot {} (100%), n_cold 0\n",
+        d_model, d_ff, d_ff
+    ));
+    out.push_str(&format!(
+        "block size     : {} B ({:.2} bpw, header+scales included)\n",
+        block.len(),
+        bpw
+    ));
     out.push_str(&gpu_report);
     out.push_str("\n\n");
-    out.push_str(&format!("{:<28} {:>12} {:>10} {:>14}\n", "path", "us/layer", "cosine", "proj. tok/s"));
+    out.push_str(&format!(
+        "{:<28} {:>12} {:>10} {:>14}\n",
+        "path", "us/layer", "cosine", "proj. tok/s"
+    ));
     out.push_str(&format!("{}\n", "-".repeat(68)));
     out.push_str(&format!(
         "{:<28} {:>12.1} {:>10.6} {:>14.2}\n",
@@ -405,7 +487,6 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
     Ok(out)
 }
 
-
 // ---------------------------------------------------------------------------
 // 3. Dispatch-latency profiler (Vulkan timestamp queries + host spans)
 // ---------------------------------------------------------------------------
@@ -429,11 +510,19 @@ impl DispatchRow {
     }
 }
 
-pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> Result<String, String> {
+pub fn profile_dispatch(
+    vrc: &str,
+    device: &str,
+    layers: &str,
+    iters: usize,
+) -> Result<String, String> {
     let mut engine = VrcRuntimeEngine::open(vrc).map_err(|e| e.to_string())?;
     engine.set_device_target(DeviceTarget::from_str(device)?)?;
     if !engine.int4_gpu_active() {
-        return Err(format!("no INT4 GPU executor bound for device '{}'", device));
+        return Err(format!(
+            "no INT4 GPU executor bound for device '{}'",
+            device
+        ));
     }
     let d = engine.d_model();
     let x: Vec<f32> = (0..d)
@@ -444,8 +533,10 @@ pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> 
     let range = layers.trim();
     let (lo, hi) = if let Some((a, b)) = range.split_once("..") {
         (
-            a.parse::<usize>().map_err(|e| format!("--layers start: {}", e))?,
-            b.parse::<usize>().map_err(|e| format!("--layers end: {}", e))?,
+            a.parse::<usize>()
+                .map_err(|e| format!("--layers start: {}", e))?,
+            b.parse::<usize>()
+                .map_err(|e| format!("--layers end: {}", e))?,
         )
     } else {
         let one: usize = range.parse().map_err(|e| format!("--layers: {}", e))?;
@@ -459,9 +550,13 @@ pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> 
 
     let n = iters.max(1);
     let mut out = String::new();
-    out.push_str("================================================================================\n");
+    out.push_str(
+        "================================================================================\n",
+    );
     out.push_str("VULKAN DISPATCH ORCHESTRATION PROFILE\n");
-    out.push_str("================================================================================\n");
+    out.push_str(
+        "================================================================================\n",
+    );
     out.push_str(&format!("container : {}\n", vrc));
     out.push_str(&format!(
         "device    : {}\n",
@@ -476,9 +571,7 @@ pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> 
     for &blocking in &[false, true] {
         let mut rows: Vec<DispatchRow> = Vec::new();
         {
-            let exec = engine
-                .int4_executor_mut()
-                .ok_or("executor disappeared")?;
+            let exec = engine.int4_executor_mut().ok_or("executor disappeared")?;
             exec.wait_blocking = blocking;
             for layer in lo..=hi {
                 // warm-up dispatch (paging, pipeline residency)
@@ -517,18 +610,37 @@ pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> 
 
         out.push_str(&format!(
             "---- host wait: {} ----\n",
-            if blocking { "BLOCKING vkWaitForFences" } else { "SPIN on vkGetFenceStatus" }
+            if blocking {
+                "BLOCKING vkWaitForFences"
+            } else {
+                "SPIN on vkGetFenceStatus"
+            }
         ));
         out.push_str(&format!(
             "{:>6} {:>9} {:>9} {:>11} {:>11} {:>10} {:>9} {:>8} {:>10}\n",
-            "layer", "copy_in", "submit", "gpu_shader", "gpu_barrier", "host_wait", "copy_out", "query", "wall"
+            "layer",
+            "copy_in",
+            "submit",
+            "gpu_shader",
+            "gpu_barrier",
+            "host_wait",
+            "copy_out",
+            "query",
+            "wall"
         ));
         out.push_str(&format!("{}\n", "-".repeat(90)));
         for r in &rows {
             out.push_str(&format!(
                 "{:>6} {:>9.1} {:>9.1} {:>11.1} {:>11.1} {:>10.1} {:>9.1} {:>8.1} {:>10.1}\n",
-                r.layer, r.copy_in, r.submit, r.gpu_shader, r.gpu_barrier, r.host_wait, r.copy_out,
-                r.query_read, r.wall()
+                r.layer,
+                r.copy_in,
+                r.submit,
+                r.gpu_shader,
+                r.gpu_barrier,
+                r.host_wait,
+                r.copy_out,
+                r.query_read,
+                r.wall()
             ));
         }
         let m = rows.len().max(1) as f64;
@@ -583,9 +695,7 @@ pub fn profile_dispatch(vrc: &str, device: &str, layers: &str, iters: usize) -> 
     // not ping-ponged, so the numbers this produces are meaningless — the timing is not.
     {
         let layer_list: Vec<usize> = (lo..=hi).collect();
-        let exec = engine
-            .int4_executor_mut()
-            .ok_or("executor disappeared")?;
+        let exec = engine.int4_executor_mut().ok_or("executor disappeared")?;
         let (b_submit, b_wait) = exec.probe_batched_submit(&layer_list, iters)?;
         let n = layer_list.len() as f64;
         let per_layer_path = spin_wall_per_layer * n;

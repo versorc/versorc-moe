@@ -16,10 +16,9 @@ pub struct GgufTensorInfo {
     pub n_dims: u32,
     pub dims: Vec<u64>,
     pub tensor_type: u32,
-    pub offset: u64, // Offset relative to tensor data start
+    pub offset: u64,       // Offset relative to tensor data start
     pub size_bytes: usize, // Actual byte length of tensor
 }
-
 
 #[derive(Debug, Clone)]
 pub enum GgufMetadataValue {
@@ -91,7 +90,11 @@ impl GgufMmapTensorReader {
 
         unsafe {
             libc::madvise(mmap_ptr, file_len, libc::MADV_HUGEPAGE);
-            libc::madvise(mmap_ptr, file_len.min(1024 * 1024 * 512), libc::MADV_WILLNEED);
+            libc::madvise(
+                mmap_ptr,
+                file_len.min(1024 * 1024 * 512),
+                libc::MADV_WILLNEED,
+            );
         }
 
         let slice = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, file_len) };
@@ -116,9 +119,14 @@ impl GgufMmapTensorReader {
         cursor.read_exact(&mut magic)?;
         if &magic != b"GGUF" {
             if is_mmap_owned && !raw_ptr.is_null() {
-                unsafe { libc::munmap(raw_ptr as *mut libc::c_void, total_len); }
+                unsafe {
+                    libc::munmap(raw_ptr as *mut libc::c_void, total_len);
+                }
             }
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Magic signature does not match GGUF"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Magic signature does not match GGUF",
+            ));
         }
 
         let mut buf_u32 = [0u8; 4];
@@ -191,7 +199,7 @@ impl GgufMmapTensorReader {
         // 4. Calculate start of aligned binary data
         let header_end = cursor.position();
         let data_offset = if alignment > 0 {
-            ((header_end + alignment - 1) / alignment) * alignment
+            header_end.div_ceil(alignment) * alignment
         } else {
             header_end
         };
@@ -205,7 +213,10 @@ impl GgufMmapTensorReader {
         let mut tensors = HashMap::with_capacity(n_tensors);
         for t in raw_tensors {
             let next_offset = match sorted_offsets.binary_search(&t.offset) {
-                Ok(pos) => sorted_offsets.get(pos + 1).copied().unwrap_or(data_total_bytes),
+                Ok(pos) => sorted_offsets
+                    .get(pos + 1)
+                    .copied()
+                    .unwrap_or(data_total_bytes),
                 Err(_) => data_total_bytes,
             };
             let max_available = (next_offset.saturating_sub(t.offset)) as usize;
@@ -225,7 +236,6 @@ impl GgufMmapTensorReader {
                 },
             );
         }
-
 
         Ok(Self {
             mmap_ptr: raw_ptr,
@@ -248,50 +258,63 @@ impl GgufMmapTensorReader {
         Ok(String::from_utf8_lossy(&buf).to_string())
     }
 
-    fn read_metadata_value<R: Read + Seek>(r: &mut R, val_type: u32) -> io::Result<GgufMetadataValue> {
+    fn read_metadata_value<R: Read + Seek>(
+        r: &mut R,
+        val_type: u32,
+    ) -> io::Result<GgufMetadataValue> {
         let mut buf_u8 = [0u8; 1];
         let mut buf_u16 = [0u8; 2];
         let mut buf_u32 = [0u8; 4];
         let mut buf_u64 = [0u8; 8];
 
         match val_type {
-            0 => { // UINT8
+            0 => {
+                // UINT8
                 r.read_exact(&mut buf_u8)?;
                 Ok(GgufMetadataValue::Uint8(buf_u8[0]))
             }
-            1 => { // INT8
+            1 => {
+                // INT8
                 r.read_exact(&mut buf_u8)?;
                 Ok(GgufMetadataValue::Int8(buf_u8[0] as i8))
             }
-            2 => { // UINT16
+            2 => {
+                // UINT16
                 r.read_exact(&mut buf_u16)?;
                 Ok(GgufMetadataValue::Uint16(u16::from_le_bytes(buf_u16)))
             }
-            3 => { // INT16
+            3 => {
+                // INT16
                 r.read_exact(&mut buf_u16)?;
                 Ok(GgufMetadataValue::Int16(i16::from_le_bytes(buf_u16)))
             }
-            4 => { // UINT32
+            4 => {
+                // UINT32
                 r.read_exact(&mut buf_u32)?;
                 Ok(GgufMetadataValue::Uint32(u32::from_le_bytes(buf_u32)))
             }
-            5 => { // INT32
+            5 => {
+                // INT32
                 r.read_exact(&mut buf_u32)?;
                 Ok(GgufMetadataValue::Int32(i32::from_le_bytes(buf_u32)))
             }
-            6 => { // FLOAT32
+            6 => {
+                // FLOAT32
                 r.read_exact(&mut buf_u32)?;
                 Ok(GgufMetadataValue::Float32(f32::from_le_bytes(buf_u32)))
             }
-            7 => { // BOOL
+            7 => {
+                // BOOL
                 r.read_exact(&mut buf_u8)?;
                 Ok(GgufMetadataValue::Bool(buf_u8[0] != 0))
             }
-            8 => { // STRING
+            8 => {
+                // STRING
                 let s = Self::read_string(r)?;
                 Ok(GgufMetadataValue::String(s))
             }
-            9 => { // ARRAY
+            9 => {
+                // ARRAY
                 r.read_exact(&mut buf_u32)?;
                 let elem_type = u32::from_le_bytes(buf_u32);
                 r.read_exact(&mut buf_u64)?;
@@ -302,19 +325,25 @@ impl GgufMmapTensorReader {
                 }
                 Ok(GgufMetadataValue::Array(arr))
             }
-            10 => { // UINT64
+            10 => {
+                // UINT64
                 r.read_exact(&mut buf_u64)?;
                 Ok(GgufMetadataValue::Uint64(u64::from_le_bytes(buf_u64)))
             }
-            11 => { // INT64
+            11 => {
+                // INT64
                 r.read_exact(&mut buf_u64)?;
                 Ok(GgufMetadataValue::Int64(i64::from_le_bytes(buf_u64)))
             }
-            12 => { // FLOAT64
+            12 => {
+                // FLOAT64
                 r.read_exact(&mut buf_u64)?;
                 Ok(GgufMetadataValue::Float64(f64::from_le_bytes(buf_u64)))
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("Tipo GGUF desconocido: {}", val_type))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Tipo GGUF desconocido: {}", val_type),
+            )),
         }
     }
 
@@ -326,26 +355,26 @@ impl GgufMmapTensorReader {
         let num_elements: u64 = dims.iter().product();
         let n = num_elements as usize;
         let size = match tensor_type {
-            0 => n.checked_mul(4)?,                             // GGML_TYPE_F32
-            1 => n.checked_mul(2)?,                             // GGML_TYPE_F16
-            2 => ((n + 31) / 32).checked_mul(18)?,              // GGML_TYPE_Q4_0
-            3 => ((n + 31) / 32).checked_mul(20)?,              // GGML_TYPE_Q4_1
-            6 => ((n + 31) / 32).checked_mul(22)?,              // GGML_TYPE_Q5_0
-            7 => ((n + 31) / 32).checked_mul(24)?,              // GGML_TYPE_Q5_1
-            8 => ((n + 31) / 32).checked_mul(34)?,              // GGML_TYPE_Q8_0
-            9 => ((n + 31) / 32).checked_mul(36)?,              // GGML_TYPE_Q8_1
-            10 => ((n + 255) / 256).checked_mul(84)?,           // GGML_TYPE_Q2_K
-            11 => ((n + 255) / 256).checked_mul(110)?,          // GGML_TYPE_Q3_K
-            12 => ((n + 255) / 256).checked_mul(144)?,          // GGML_TYPE_Q4_K
-            13 => ((n + 255) / 256).checked_mul(176)?,          // GGML_TYPE_Q5_K
-            14 => ((n + 255) / 256).checked_mul(210)?,          // GGML_TYPE_Q6_K
-            15 => ((n + 255) / 256).checked_mul(292)?,          // GGML_TYPE_Q8_K
-            16 => n,                                            // GGML_TYPE_I8
-            17 => n.checked_mul(2)?,                            // GGML_TYPE_I16
-            18 => n.checked_mul(4)?,                            // GGML_TYPE_I32
-            19 => n.checked_mul(8)?,                            // GGML_TYPE_I64
-            20 => n.checked_mul(8)?,                            // GGML_TYPE_F64
-            24 | 30 => n.checked_mul(2)?,                       // GGML_TYPE_BF16 (types 24 and 30)
+            0 => n.checked_mul(4)?,                  // GGML_TYPE_F32
+            1 => n.checked_mul(2)?,                  // GGML_TYPE_F16
+            2 => n.div_ceil(32).checked_mul(18)?,    // GGML_TYPE_Q4_0
+            3 => n.div_ceil(32).checked_mul(20)?,    // GGML_TYPE_Q4_1
+            6 => n.div_ceil(32).checked_mul(22)?,    // GGML_TYPE_Q5_0
+            7 => n.div_ceil(32).checked_mul(24)?,    // GGML_TYPE_Q5_1
+            8 => n.div_ceil(32).checked_mul(34)?,    // GGML_TYPE_Q8_0
+            9 => n.div_ceil(32).checked_mul(36)?,    // GGML_TYPE_Q8_1
+            10 => n.div_ceil(256).checked_mul(84)?,  // GGML_TYPE_Q2_K
+            11 => n.div_ceil(256).checked_mul(110)?, // GGML_TYPE_Q3_K
+            12 => n.div_ceil(256).checked_mul(144)?, // GGML_TYPE_Q4_K
+            13 => n.div_ceil(256).checked_mul(176)?, // GGML_TYPE_Q5_K
+            14 => n.div_ceil(256).checked_mul(210)?, // GGML_TYPE_Q6_K
+            15 => n.div_ceil(256).checked_mul(292)?, // GGML_TYPE_Q8_K
+            16 => n,                                 // GGML_TYPE_I8
+            17 => n.checked_mul(2)?,                 // GGML_TYPE_I16
+            18 => n.checked_mul(4)?,                 // GGML_TYPE_I32
+            19 => n.checked_mul(8)?,                 // GGML_TYPE_I64
+            20 => n.checked_mul(8)?,                 // GGML_TYPE_F64
+            24 | 30 => n.checked_mul(2)?,            // GGML_TYPE_BF16 (types 24 and 30)
             _ => return None,
         };
         Some(size)
@@ -369,7 +398,6 @@ impl GgufMmapTensorReader {
         }
         None
     }
-
 
     /// Returns the raw base pointer of the mmap mapping.
     #[inline(always)]
@@ -466,7 +494,8 @@ impl GgufMmapTensorReader {
         self.get_u32_meta("llama.embedding_length")
             .or_else(|| self.get_u32_meta("qwen2.embedding_length"))
             .or_else(|| {
-                self.tensors.get("blk.0.ffn_gate.weight")
+                self.tensors
+                    .get("blk.0.ffn_gate.weight")
                     .or_else(|| self.tensors.get("blk.0.attn_q.weight"))
                     .or_else(|| self.tensors.get("token_embd.weight"))
                     .and_then(|t| t.dims.first().copied().map(|d| d as u32))
@@ -484,7 +513,9 @@ impl GgufMmapTensorReader {
         self.get_u32_meta("llama.feed_forward_length")
             .or_else(|| self.get_u32_meta("qwen2.feed_forward_length"))
             .or_else(|| {
-                if let Some(t) = self.tensors.get("blk.0.ffn_gate.weight")
+                if let Some(t) = self
+                    .tensors
+                    .get("blk.0.ffn_gate.weight")
                     .or_else(|| self.tensors.get("blk.0.ffn_up.weight"))
                 {
                     if t.dims.len() >= 2 {
@@ -496,7 +527,9 @@ impl GgufMmapTensorReader {
                         return Some(t.dims[0] as u32);
                     }
                 }
-                if let Some(t) = self.tensors.get("blk.0.ffn_gate_exps.weight")
+                if let Some(t) = self
+                    .tensors
+                    .get("blk.0.ffn_gate_exps.weight")
                     .or_else(|| self.tensors.get("blk.0.ffn_up_exps.weight"))
                 {
                     if t.dims.len() >= 2 {
@@ -524,7 +557,8 @@ impl GgufMmapTensorReader {
             .or_else(|| self.get_u32_meta("qwen2_moe.expert_count"))
             .or_else(|| self.get_u32_meta("deepseek2.expert_count"))
             .or_else(|| {
-                self.tensors.get("blk.0.ffn_gate_exps.weight")
+                self.tensors
+                    .get("blk.0.ffn_gate_exps.weight")
                     .and_then(|t| t.dims.get(2).copied().map(|d| d as u32))
             })
     }
@@ -547,7 +581,7 @@ impl GgufMmapTensorReader {
     pub fn infer_model_architecture(&self) -> (usize, usize, usize) {
         let mut layers = self.get_block_count().map(|c| c as usize).unwrap_or(0);
         if layers == 0 {
-            for (name, _) in &self.tensors {
+            for name in self.tensors.keys() {
                 if let Some(pos) = name.find("blk.") {
                     let rest = &name[pos + 4..];
                     if let Some(dot) = rest.find('.') {
@@ -562,13 +596,18 @@ impl GgufMmapTensorReader {
             layers = 32;
         }
 
-        let d_model = self.get_embedding_length().map(|d| d as usize).unwrap_or(4096);
-        let d_ff = self.get_feed_forward_length().map(|f| f as usize).unwrap_or(14336);
+        let d_model = self
+            .get_embedding_length()
+            .map(|d| d as usize)
+            .unwrap_or(4096);
+        let d_ff = self
+            .get_feed_forward_length()
+            .map(|f| f as usize)
+            .unwrap_or(14336);
 
         (layers, d_model, d_ff)
     }
 }
-
 
 impl Drop for GgufMmapTensorReader {
     fn drop(&mut self) {
@@ -641,7 +680,7 @@ mod tests {
 
         // 4. Padding for 64-byte alignment
         let header_len = stream.len();
-        let target_aligned = ((header_len + 63) / 64) * 64;
+        let target_aligned = header_len.div_ceil(64) * 64;
         stream.resize(target_aligned, 0x00);
 
         // 5. Raw binary tensor payload
@@ -649,7 +688,8 @@ mod tests {
         stream.extend_from_slice(&[0xCD; 2048]); // Tensor 2 payload
 
         // Parse stream with GgufMmapTensorReader
-        let reader = GgufMmapTensorReader::from_bytes(&stream).expect("Must parse GGUF binary stream");
+        let reader =
+            GgufMmapTensorReader::from_bytes(&stream).expect("Must parse GGUF binary stream");
 
         assert_eq!(reader.version, 3);
         assert_eq!(reader.alignment, 64);
@@ -657,14 +697,21 @@ mod tests {
         assert_eq!(reader.get_block_count(), Some(32));
         assert_eq!(reader.tensors.len(), 2);
 
-        let t1 = reader.tensors.get("blk.0.ffn_gate.weight").expect("Debe existir Tensor 1");
+        let t1 = reader
+            .tensors
+            .get("blk.0.ffn_gate.weight")
+            .expect("Debe existir Tensor 1");
         assert_eq!(t1.dims, vec![4096, 14336]);
         assert_eq!(t1.tensor_type, 12);
 
-        let data1 = reader.get_tensor_data("blk.0.ffn_gate.weight").expect("Debe devolver datos");
+        let data1 = reader
+            .get_tensor_data("blk.0.ffn_gate.weight")
+            .expect("Debe devolver datos");
         assert_eq!(data1[0], 0xAB);
 
-        let data2 = reader.get_tensor_data("blk.0.ffn_up.weight").expect("Debe devolver datos");
+        let data2 = reader
+            .get_tensor_data("blk.0.ffn_up.weight")
+            .expect("Debe devolver datos");
         assert_eq!(data2[0], 0xCD);
     }
 
@@ -724,7 +771,7 @@ mod tests {
 
         // 64-byte alignment
         let header_len = stream.len();
-        let target_aligned = ((header_len + 63) / 64) * 64;
+        let target_aligned = header_len.div_ceil(64) * 64;
         stream.resize(target_aligned, 0x00);
 
         // Dummy payload
@@ -741,18 +788,34 @@ mod tests {
     #[test]
     fn test_inspect_qwen35_ssm_params() {
         let path = "../../models/Qwen3.5-9B-abliterated-F16.gguf";
-        let target = if std::path::Path::new(path).exists() { path } else { "models/Qwen3.5-9B-abliterated-F16.gguf" };
+        let target = if std::path::Path::new(path).exists() {
+            path
+        } else {
+            "models/Qwen3.5-9B-abliterated-F16.gguf"
+        };
         if !std::path::Path::new(target).exists() {
             return;
         }
         let reader = GgufMmapTensorReader::open(target).expect("Failed to open GGUF");
         if let Some(a_data) = reader.get_tensor_data("blk.0.ssm_a") {
-            let ssm_a: &[f32] = unsafe { std::slice::from_raw_parts(a_data.as_ptr() as *const f32, a_data.len() / 4) };
-            println!(">>> blk.0.ssm_a (len={}): {:?}", ssm_a.len(), &ssm_a[..8.min(ssm_a.len())]);
+            let ssm_a: &[f32] = unsafe {
+                std::slice::from_raw_parts(a_data.as_ptr() as *const f32, a_data.len() / 4)
+            };
+            println!(
+                ">>> blk.0.ssm_a (len={}): {:?}",
+                ssm_a.len(),
+                &ssm_a[..8.min(ssm_a.len())]
+            );
         }
         if let Some(dt_data) = reader.get_tensor_data("blk.0.ssm_dt.bias") {
-            let ssm_dt: &[f32] = unsafe { std::slice::from_raw_parts(dt_data.as_ptr() as *const f32, dt_data.len() / 4) };
-            println!(">>> blk.0.ssm_dt.bias (len={}): {:?}", ssm_dt.len(), &ssm_dt[..8.min(ssm_dt.len())]);
+            let ssm_dt: &[f32] = unsafe {
+                std::slice::from_raw_parts(dt_data.as_ptr() as *const f32, dt_data.len() / 4)
+            };
+            println!(
+                ">>> blk.0.ssm_dt.bias (len={}): {:?}",
+                ssm_dt.len(),
+                &ssm_dt[..8.min(ssm_dt.len())]
+            );
         }
     }
 }
@@ -781,11 +844,7 @@ impl GgufMmapTensorReader {
     /// `bytes_per_expert` is `in_dims * out_dims * block_bytes / block_weights`, i.e.
     /// the whole expert matrix in its stored quantization, taken from the tensor's
     /// own byte length so no block geometry is assumed here.
-    pub fn expert_slice(
-        &self,
-        name: &str,
-        expert: usize,
-    ) -> Option<(&[u8], usize, usize)> {
+    pub fn expert_slice(&self, name: &str, expert: usize) -> Option<(&[u8], usize, usize)> {
         self.tensors.get(name)?;
         let raw = self.get_tensor_data(name)?;
         let (_, _, n_experts) = self.expert_shape(name)?;

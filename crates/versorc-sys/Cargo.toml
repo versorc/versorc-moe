@@ -11,43 +11,15 @@ homepage.workspace = true
 keywords = ["telemetry", "sysfs", "drm", "nvml", "hardware"]
 categories = ["hardware-support"]
 autobins = false
-exclude = [
-    "src/bin/*",
-    "!src/bin/versorc_monitor.rs",
-    "src/batch_aggregator.rs",
-    "src/cpu_simd_topological.rs",
-    "src/cuda_intrinsic_interceptor.rs",
-    "src/cuda_jit_compiler.rs",
-    "src/cuda_pingpong_streamer.rs",
-    "src/exponential_diastole.rs",
-    "src/gpu_omni.rs",
-    "src/hybrid_dispatch_engine.rs",
-    "src/hysteresis_router_2bit.rs",
-    "src/instruction_gate.rs",
-    "src/poincare_geometry.rs",
-    "src/poincare_neuron_tree.rs",
-    "src/posix_shm_channel.rs",
-    "src/silicon_traffic_orchestrator.rs",
-    "src/simd_quantizer.rs",
-    "src/staccato_ipc_compression.rs",
-    "src/topological_gemm.rs",
-    "src/vulkan_compute_bridge.rs",
-]
-
 
 [features]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
 moe = []
-# Synthetic / unwired prototypes. Off by default: these modules either read
-# fabricated inputs or dlopen a library that does not exist on the target host.
 default = []
-experimental_sys_prototypes = []
 
 [dependencies]
 libc = "0.2"
 sysinfo = "0.30"
-ctrlc = "3.4"
-chrono = "0.4"
 
 # Production System Binaries
 [[bin]]
@@ -57,99 +29,3 @@ path = "src/main.rs"
 [[bin]]
 name = "versorc-monitor"
 path = "src/bin/versorc_monitor.rs"
-
-# Experimental / Historical Research Benchmarks (Gated)
-[[bin]]
-name = "diastole_daemon"
-path = "src/bin/diastole_daemon.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "quant_audit"
-path = "src/bin/quant_audit.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "turbo_omni_benchmark"
-path = "src/bin/turbo_omni_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "topological_friction_test"
-path = "src/bin/topological_friction_test.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "softmax_domain_audit"
-path = "src/bin/softmax_domain_audit.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "cpu_simd_benchmark"
-path = "src/bin/cpu_simd_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "hybrid_dispatch_test"
-path = "src/bin/hybrid_dispatch_test.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "hardware_integrity_tracker"
-path = "src/bin/hardware_integrity_tracker.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "traffic_orchestrator_benchmark"
-path = "src/bin/traffic_orchestrator_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "simd_quant_benchmark"
-path = "src/bin/simd_quant_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "full_ecosystem_trinity_test"
-path = "src/bin/full_ecosystem_trinity_test.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "instruction_gate_benchmark"
-path = "src/bin/instruction_gate_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "a_b_production_audit_benchmark"
-path = "src/bin/a_b_production_audit_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "versorc_sys_jagged_gemm_benchmark"
-path = "src/bin/jagged_sliced_gemm_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "versorc_benchmark"
-path = "src/bin/versorc_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "versorc_online_test"
-path = "src/bin/versorc_online_test.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "sparsity_stress_test"
-path = "src/bin/sparsity_stress_test.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "pingpong_streamer_benchmark"
-path = "src/bin/pingpong_streamer_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]
-
-[[bin]]
-name = "intrinsic_benchmark"
-path = "src/bin/intrinsic_benchmark.rs"
-required-features = ["experimental_sys_prototypes"]

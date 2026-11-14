@@ -8,8 +8,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 use versorc_tiering::{
-    vram_ash::DualGpuVulkanContext,
-    vulkan_dense::VulkanDensePrimitivesPipeline,
+    vram_ash::DualGpuVulkanContext, vulkan_dense::VulkanDensePrimitivesPipeline,
 };
 
 #[derive(Debug, Clone)]
@@ -65,7 +64,10 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
     // ------------------------------------------------------------------------
     // STAGE 1: RMSNorm GPU vs CPU Parity
     // ------------------------------------------------------------------------
-    println!("\x1b[1m── Stage 1: RMSNorm Numerical Parity (d_model={}) ──\x1b[0m", d_model);
+    println!(
+        "\x1b[1m── Stage 1: RMSNorm Numerical Parity (d_model={}) ──\x1b[0m",
+        d_model
+    );
 
     // Deterministic pseudo-random input vector
     let mut x = vec![0.0f32; d_model];
@@ -111,10 +113,17 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
 
     println!("  * RMSNorm Max Absolute Error:  {:.2e}", rms_max_err);
     println!("  * RMSNorm Mean Absolute Error: {:.2e}", rms_mean_err);
-    println!("  * RMSNorm Dispatch Latency:    {:.2} µs/dispatch", rmsnorm_latency_us);
+    println!(
+        "  * RMSNorm Dispatch Latency:    {:.2} µs/dispatch",
+        rmsnorm_latency_us
+    );
     println!(
         "  * RMSNorm Parity Status:       {}",
-        if rmsnorm_passed { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" }
+        if rmsnorm_passed {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     // ------------------------------------------------------------------------
@@ -130,8 +139,8 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
 
     // Test 2A: NeoX style (OLMoE, Qwen)
     let mut v_neox_cpu = vec![0.0f32; n_heads * head_dim];
-    for i in 0..v_neox_cpu.len() {
-        v_neox_cpu[i] = ((i as f32 * 0.11 + 0.5).sin() * 1.8) + ((i as f32 * 0.23).cos() * 0.4);
+    for (i, slot) in v_neox_cpu.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.11 + 0.5).sin() * 1.8) + ((i as f32 * 0.23).cos() * 0.4);
     }
     let v_neox_initial = v_neox_cpu.clone();
     let mut v_neox_gpu = v_neox_initial.clone();
@@ -172,16 +181,23 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
 
     println!("  * RoPE (NeoX) Max Abs Error:   {:.2e}", neox_max_err);
     println!("  * RoPE (NeoX) Mean Abs Error:  {:.2e}", neox_mean_err);
-    println!("  * RoPE (NeoX) Latency:         {:.2} µs/dispatch", rope_neox_latency_us);
+    println!(
+        "  * RoPE (NeoX) Latency:         {:.2} µs/dispatch",
+        rope_neox_latency_us
+    );
     println!(
         "  * RoPE (NeoX) Status:          {}",
-        if rope_neox_passed { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" }
+        if rope_neox_passed {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     // Test 2B: LLaMA interleaved style
     let mut v_llama_cpu = vec![0.0f32; n_heads * head_dim];
-    for i in 0..v_llama_cpu.len() {
-        v_llama_cpu[i] = ((i as f32 * 0.19 + 0.3).cos() * 1.5) - ((i as f32 * 0.07).sin() * 0.6);
+    for (i, slot) in v_llama_cpu.iter_mut().enumerate() {
+        *slot = ((i as f32 * 0.19 + 0.3).cos() * 1.5) - ((i as f32 * 0.07).sin() * 0.6);
     }
     let mut v_llama_gpu = v_llama_cpu.clone();
 
@@ -215,7 +231,11 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
     println!("  * RoPE (LLaMA) Mean Abs Error: {:.2e}", llama_mean_err);
     println!(
         "  * RoPE (LLaMA) Status:         {}",
-        if rope_llama_passed { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" }
+        if rope_llama_passed {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     // ------------------------------------------------------------------------
@@ -255,16 +275,27 @@ pub fn run_audit_14_vulkan_dense() -> Result<VulkanDensePrimitivesAuditReport, S
 
     println!("  * SiLU-Mul Max Absolute Error: {:.2e}", silu_max_err);
     println!("  * SiLU-Mul Mean Absolute Error:{:.2e}", silu_mean_err);
-    println!("  * SiLU-Mul Dispatch Latency:   {:.2} µs/dispatch", silu_mul_latency_us);
+    println!(
+        "  * SiLU-Mul Dispatch Latency:   {:.2} µs/dispatch",
+        silu_mul_latency_us
+    );
     println!(
         "  * SiLU-Mul Status:             {}",
-        if silu_mul_passed { "\x1b[32m[PASS]\x1b[0m" } else { "\x1b[31m[FAIL]\x1b[0m" }
+        if silu_mul_passed {
+            "\x1b[32m[PASS]\x1b[0m"
+        } else {
+            "\x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     let all_passed = rmsnorm_passed && rope_neox_passed && rope_llama_passed && silu_mul_passed;
     println!(
         "\n\x1b[1m=== AUDIT 14 OVERALL RESULT: {} ===\x1b[0m\n",
-        if all_passed { "\x1b[32mALL PRIMITIVES VERIFIED (100% PARITY)\x1b[0m" } else { "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m" }
+        if all_passed {
+            "\x1b[32mALL PRIMITIVES VERIFIED (100% PARITY)\x1b[0m"
+        } else {
+            "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m"
+        }
     );
 
     Ok(VulkanDensePrimitivesAuditReport {

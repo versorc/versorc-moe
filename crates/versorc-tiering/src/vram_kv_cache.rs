@@ -8,9 +8,9 @@
 // 3. Online Softmax (FlashAttention) SDPA with zero score buffer allocations
 // ============================================================================
 
+use crate::vram_ash::GpuDeviceContext;
 use ash::vk;
 use std::sync::Arc;
-use crate::vram_ash::GpuDeviceContext;
 
 pub static KV_CACHE_STORE_SPV: &[u8] = include_bytes!("../shaders/kv_cache_store.spv");
 pub static ATTENTION_SDPA_SPV: &[u8] = include_bytes!("../shaders/attention_sdpa.spv");
@@ -97,7 +97,7 @@ impl VramKvCacheAttentionPipeline {
         nkv: usize,
         head_dim: usize,
     ) -> Result<Self, String> {
-        let entry_name = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry_name = c"main";
         let kv_dim = nkv * head_dim;
 
         // Total memory: n_layers * 2 * max_seq_len * kv_dim * sizeof(f32)
@@ -105,7 +105,8 @@ impl VramKvCacheAttentionPipeline {
         let kv_total_bytes = (total_floats * std::mem::size_of::<f32>()) as u64;
 
         // 1. Allocate main persistent KV-Cache buffer in RTX 4050 GDDR6 VRAM
-        let (kv_buffer, kv_memory, _) = device.allocate_device_local_buffer(kv_total_bytes, false)?;
+        let (kv_buffer, kv_memory, _) =
+            device.allocate_device_local_buffer(kv_total_bytes, false)?;
 
         // 2. Allocate Descriptor Pool
         let pool_sizes = [vk::DescriptorPoolSize::default()
@@ -139,7 +140,8 @@ impl VramKvCacheAttentionPipeline {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let store_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&store_bindings);
+        let store_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&store_bindings);
         let store_desc_layout = unsafe {
             device
                 .device
@@ -182,7 +184,9 @@ impl VramKvCacheAttentionPipeline {
                 .device
                 .create_compute_pipelines(vk::PipelineCache::null(), &[store_pipe_info], None)
                 .map_err(|(_, e)| format!("create_compute_pipelines for store failed: {}", e))?;
-            device.device.destroy_shader_module(store_shader_module, None);
+            device
+                .device
+                .destroy_shader_module(store_shader_module, None);
             pipes[0]
         };
 
@@ -204,7 +208,8 @@ impl VramKvCacheAttentionPipeline {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let sdpa_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&sdpa_bindings);
+        let sdpa_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&sdpa_bindings);
         let sdpa_desc_layout = unsafe {
             device
                 .device
@@ -247,7 +252,9 @@ impl VramKvCacheAttentionPipeline {
                 .device
                 .create_compute_pipelines(vk::PipelineCache::null(), &[sdpa_pipe_info], None)
                 .map_err(|(_, e)| format!("create_compute_pipelines for sdpa failed: {}", e))?;
-            device.device.destroy_shader_module(sdpa_shader_module, None);
+            device
+                .device
+                .destroy_shader_module(sdpa_shader_module, None);
             pipes[0]
         };
 
@@ -266,16 +273,20 @@ impl VramKvCacheAttentionPipeline {
         let sdpa_desc_set = sets[1];
 
         // 6. Scratch Device-Local ReBAR/UMA Buffers
-        let (q_buf, q_mem, q_ptr_opt) = device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
+        let (q_buf, q_mem, q_ptr_opt) =
+            device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
         let q_ptr = q_ptr_opt.ok_or_else(|| "Failed to map scratch Q buffer".to_string())?;
 
-        let (k_buf, k_mem, k_ptr_opt) = device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
+        let (k_buf, k_mem, k_ptr_opt) =
+            device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
         let k_ptr = k_ptr_opt.ok_or_else(|| "Failed to map scratch K buffer".to_string())?;
 
-        let (v_buf, v_mem, v_ptr_opt) = device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
+        let (v_buf, v_mem, v_ptr_opt) =
+            device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
         let v_ptr = v_ptr_opt.ok_or_else(|| "Failed to map scratch V buffer".to_string())?;
 
-        let (ctx_buf, ctx_mem, ctx_ptr_opt) = device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
+        let (ctx_buf, ctx_mem, ctx_ptr_opt) =
+            device.allocate_device_local_buffer(ATTN_SCRATCH_BYTES as u64, true)?;
         let ctx_ptr = ctx_ptr_opt.ok_or_else(|| "Failed to map scratch Ctx buffer".to_string())?;
 
         // 7. Command Pool, Buffer and Fence
@@ -346,10 +357,21 @@ impl VramKvCacheAttentionPipeline {
     }
 
     /// Stores K and V vectors for a given layer and token position directly into VRAM.
-    pub fn store_kv(&self, layer_idx: usize, pos: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
+    pub fn store_kv(
+        &self,
+        layer_idx: usize,
+        pos: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), String> {
         let kv_dim = self.nkv * self.head_dim;
         if k.len() != kv_dim || v.len() != kv_dim {
-            return Err(format!("Dimension mismatch in store_kv: k={} v={} expected={}", k.len(), v.len(), kv_dim));
+            return Err(format!(
+                "Dimension mismatch in store_kv: k={} v={} expected={}",
+                k.len(),
+                v.len(),
+                kv_dim
+            ));
         }
         let bytes = kv_dim * std::mem::size_of::<f32>();
 
@@ -358,9 +380,18 @@ impl VramKvCacheAttentionPipeline {
             std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, self.v_ptr, bytes);
         }
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(self.k_buf).offset(0).range(bytes as u64);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(self.v_buf).offset(0).range(bytes as u64);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(self.kv_buffer).offset(0).range(self.kv_total_bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(self.k_buf)
+            .offset(0)
+            .range(bytes as u64);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(self.v_buf)
+            .offset(0)
+            .range(bytes as u64);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(self.kv_buffer)
+            .offset(0)
+            .range(self.kv_total_bytes);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -387,19 +418,28 @@ impl VramKvCacheAttentionPipeline {
             max_seq_len: self.max_seq_len as u32,
         };
 
-        let wg_x = ((kv_dim as u32) + 63) / 64;
+        let wg_x = (kv_dim as u32).div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
 
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.store_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.store_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -416,18 +456,29 @@ impl VramKvCacheAttentionPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             Ok(())
@@ -438,7 +489,11 @@ impl VramKvCacheAttentionPipeline {
     pub fn eval_sdpa(&self, layer_idx: usize, pos: usize, q: &[f32]) -> Result<Vec<f32>, String> {
         let q_dim = self.nh * self.head_dim;
         if q.len() != q_dim {
-            return Err(format!("Dimension mismatch in eval_sdpa: q={} expected={}", q.len(), q_dim));
+            return Err(format!(
+                "Dimension mismatch in eval_sdpa: q={} expected={}",
+                q.len(),
+                q_dim
+            ));
         }
         let q_bytes = q_dim * std::mem::size_of::<f32>();
 
@@ -446,9 +501,18 @@ impl VramKvCacheAttentionPipeline {
             std::ptr::copy_nonoverlapping(q.as_ptr() as *const u8, self.q_ptr, q_bytes);
         }
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(self.q_buf).offset(0).range(q_bytes as u64);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(self.kv_buffer).offset(0).range(self.kv_total_bytes);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(self.ctx_buf).offset(0).range(q_bytes as u64);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(self.q_buf)
+            .offset(0)
+            .range(q_bytes as u64);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(self.kv_buffer)
+            .offset(0)
+            .range(self.kv_total_bytes);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(self.ctx_buf)
+            .offset(0)
+            .range(q_bytes as u64);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -486,14 +550,23 @@ impl VramKvCacheAttentionPipeline {
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
 
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.sdpa_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.sdpa_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -510,18 +583,29 @@ impl VramKvCacheAttentionPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             let mut out = vec![0.0f32; q_dim];
@@ -541,9 +625,18 @@ impl VramKvCacheAttentionPipeline {
         let kv_dim = self.nkv * self.head_dim;
         let bytes = (kv_dim * std::mem::size_of::<f32>()) as u64;
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(in_k).offset(0).range(bytes);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(in_v).offset(0).range(bytes);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(self.kv_buffer).offset(0).range(self.kv_total_bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(in_k)
+            .offset(0)
+            .range(bytes);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(in_v)
+            .offset(0)
+            .range(bytes);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(self.kv_buffer)
+            .offset(0)
+            .range(self.kv_total_bytes);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -570,18 +663,27 @@ impl VramKvCacheAttentionPipeline {
             max_seq_len: self.max_seq_len as u32,
         };
 
-        let wg_x = ((kv_dim as u32) + 63) / 64;
+        let wg_x = (kv_dim as u32).div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.store_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.store_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -598,18 +700,29 @@ impl VramKvCacheAttentionPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             Ok(())
@@ -627,9 +740,18 @@ impl VramKvCacheAttentionPipeline {
         let q_dim = self.nh * self.head_dim;
         let q_bytes = (q_dim * std::mem::size_of::<f32>()) as u64;
 
-        let b0 = vk::DescriptorBufferInfo::default().buffer(in_q).offset(0).range(q_bytes);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(self.kv_buffer).offset(0).range(self.kv_total_bytes);
-        let b2 = vk::DescriptorBufferInfo::default().buffer(out_ctx).offset(0).range(q_bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(in_q)
+            .offset(0)
+            .range(q_bytes);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(self.kv_buffer)
+            .offset(0)
+            .range(self.kv_total_bytes);
+        let b2 = vk::DescriptorBufferInfo::default()
+            .buffer(out_ctx)
+            .offset(0)
+            .range(q_bytes);
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -665,14 +787,23 @@ impl VramKvCacheAttentionPipeline {
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.sdpa_pipeline);
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.sdpa_pipeline,
+            );
             self.device.device.cmd_bind_descriptor_sets(
                 self.command_buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -689,18 +820,29 @@ impl VramKvCacheAttentionPipeline {
                 bytemuck::bytes_of(&pc),
             );
 
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer)
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence])
+            self.device
+                .device
+                .reset_fences(&[self.fence])
                 .map_err(|e| format!("reset_fences: {}", e))?;
 
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence)
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
                 .map_err(|e| format!("queue_submit: {}", e))?;
 
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000)
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|e| format!("wait_for_fences: {}", e))?;
 
             Ok(())
@@ -714,8 +856,12 @@ impl Drop for VramKvCacheAttentionPipeline {
             let _ = self.device.device.device_wait_idle();
 
             self.device.device.destroy_fence(self.fence, None);
-            self.device.device.free_command_buffers(self.command_pool, &[self.command_buffer]);
-            self.device.device.destroy_command_pool(self.command_pool, None);
+            self.device
+                .device
+                .free_command_buffers(self.command_pool, &[self.command_buffer]);
+            self.device
+                .device
+                .destroy_command_pool(self.command_pool, None);
 
             self.device.device.destroy_buffer(self.kv_buffer, None);
             self.device.device.free_memory(self.kv_memory, None);
@@ -736,15 +882,29 @@ impl Drop for VramKvCacheAttentionPipeline {
             self.device.device.destroy_buffer(self.ctx_buf, None);
             self.device.device.free_memory(self.ctx_mem, None);
 
-            self.device.device.destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
 
-            self.device.device.destroy_pipeline(self.store_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.store_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.store_desc_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.store_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.store_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.store_desc_layout, None);
 
-            self.device.device.destroy_pipeline(self.sdpa_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.sdpa_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.sdpa_desc_layout, None);
+            self.device
+                .device
+                .destroy_pipeline(self.sdpa_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.sdpa_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.sdpa_desc_layout, None);
         }
     }
 }

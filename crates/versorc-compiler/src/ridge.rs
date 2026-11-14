@@ -36,7 +36,10 @@ pub fn solve_cholesky_ridge(
             if i == j {
                 let diag = a_cov[i_row + i] - sum;
                 if diag <= 1e-15 {
-                    return Err(format!("Matrix not strictly positive definite at index {}: diag={:e}", i, diag));
+                    return Err(format!(
+                        "Matrix not strictly positive definite at index {}: diag={:e}",
+                        i, diag
+                    ));
                 }
                 l[i_row + j] = diag.sqrt();
             } else {
@@ -115,11 +118,11 @@ impl AnalyticRidgeSolver {
                 y_mean[c] += target_energies[i][c] as f64;
             }
         }
-        for j in 0..d_model {
-            x_mean[j] /= n as f64;
+        for x in &mut x_mean {
+            *x /= n as f64;
         }
-        for c in 0..k_clusters {
-            y_mean[c] /= n as f64;
+        for y in &mut y_mean {
+            *y /= n as f64;
         }
 
         // 2. Pre-center X and Y
@@ -243,16 +246,10 @@ mod tests {
             vec![-1.0, 0.0],
             vec![0.0, -1.0],
         ];
-        let targets = vec![
-            vec![3.0],
-            vec![-2.0],
-            vec![0.0],
-            vec![-1.0],
-            vec![4.0],
-        ];
+        let targets = vec![vec![3.0], vec![-2.0], vec![0.0], vec![-1.0], vec![4.0]];
 
-        let (w, bias) = AnalyticRidgeSolver::fit(&probes, &targets, d, k, 1e-4)
-            .expect("Ridge fit failed");
+        let (w, bias) =
+            AnalyticRidgeSolver::fit(&probes, &targets, d, k, 1e-4).expect("Ridge fit failed");
 
         assert_eq!(w.len(), 2);
         assert!((w[0] - 2.0).abs() < 1e-2, "w[0] = {}", w[0]);

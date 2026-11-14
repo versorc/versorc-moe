@@ -9,11 +9,11 @@
 //!
 //! Everything here is measured from the tensor in the file: no analytic estimate, no
 //! quoted number from a previous report is reused.
+use versorc_core::gguf::matvec::dot_row_q8_0;
 use versorc_core::gguf::vrc_asym64::{
     asym64_size, block_sums, cosine, dequantize_asym64, dequantize_sym64, dot_row_asym64,
     quantize_asym64, quantize_asym64_refined, quantize_sym64, ASYM64_BYTES, ASYM64_WEIGHTS,
 };
-use versorc_core::gguf::matvec::dot_row_q8_0;
 use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
@@ -98,9 +98,16 @@ fn measure_down() -> Option<DownMeasure> {
         let row_len = dims[0] as usize; // ne0 = contiguous row length (1408 for down)
         let x = probe_vector(row_len, 0x5eed_1234);
         let repo_dot = dot_row_q8_0(&slab[0..row_len / 32 * 34], &x);
-        let elem_dot: f32 = reference[0..row_len].iter().zip(&x).map(|(w, v)| w * v).sum();
+        let elem_dot: f32 = reference[0..row_len]
+            .iter()
+            .zip(&x)
+            .map(|(w, v)| w * v)
+            .sum();
         let rel = (repo_dot - elem_dot).abs() / elem_dot.abs().max(1e-6);
-        assert!(rel < 1e-5, "Q8_0 reference disagrees with dot_row_q8_0 by {rel}");
+        assert!(
+            rel < 1e-5,
+            "Q8_0 reference disagrees with dot_row_q8_0 by {rel}"
+        );
     }
     let bytes = quantize_asym64(&reference).expect("quantize asym64");
     let mut asym = Vec::new();
@@ -169,7 +176,10 @@ fn asym64_down_exps_parity() {
         m.asym_bytes,
         (m.asym_bytes as f64 * 8.0) / (m.q8_bytes as f64 / 34.0 * 32.0)
     );
-    assert_eq!(m.asym_bytes, 1_622_016, "asym64 must be exactly 1,622,016 B");
+    assert_eq!(
+        m.asym_bytes, 1_622_016,
+        "asym64 must be exactly 1,622,016 B"
+    );
     assert_eq!(m.asym_bytes % ASYM64_BYTES, 0, "zero padding");
     // 2048 * 1408 weights / 64 per block * 36 B, and the geometry divides exactly
     assert_eq!(m.asym_bytes / ASYM64_BYTES * ASYM64_WEIGHTS, 2048 * 1408);
@@ -221,7 +231,10 @@ fn asym64_composed_expert_cosine() {
     assert_eq!(down_dims[0] as usize, n_ff, "down ne0 must be d_ff_exp");
     assert_eq!(down_dims[1] as usize, n_embd, "down ne1 must be d_model");
     assert_eq!(down_per, 3_063_808, "down Q8_0 slab");
-    println!("layout: gate/up dims={:?} down dims={:?} (ne0 = contiguous row length)", gate_dims, down_dims);
+    println!(
+        "layout: gate/up dims={:?} down dims={:?} (ne0 = contiguous row length)",
+        gate_dims, down_dims
+    );
 
     let gate = dequant(gate_type, gate_slab, n_embd * n_ff);
     let up = dequant(up_type, up_slab, n_embd * n_ff);

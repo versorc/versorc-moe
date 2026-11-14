@@ -3,10 +3,10 @@
 // Dynamic Continuous Virtual Address Allocation & Strict W^X Enforcement
 // ============================================================================
 
+use crate::vmm::provider::{default_vmm_provider, MemoryAllocationAdvice, VirtualMemoryProvider};
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use crate::vmm::provider::{default_vmm_provider, MemoryAllocationAdvice, VirtualMemoryProvider};
 
 #[derive(Debug)]
 pub enum VmmError {
@@ -25,7 +25,11 @@ impl fmt::Display for VmmError {
             VmmError::MprotectFailed(code) => write!(f, "mprotect failed with errno={}", code),
             VmmError::MadviseFailed(code) => write!(f, "madvise failed with errno={}", code),
             VmmError::CapacityExceeded { requested, max } => {
-                write!(f, "Virtual capacity exceeded: requested={}, max={}", requested, max)
+                write!(
+                    f,
+                    "Virtual capacity exceeded: requested={}, max={}",
+                    requested, max
+                )
             }
             VmmError::InvalidAlignment => write!(f, "Alignment does not match page size"),
             VmmError::AllocationZero => write!(f, "Attempted zero-size virtual memory allocation"),
@@ -181,7 +185,9 @@ impl VmmElasticArena {
 impl Drop for VmmElasticArena {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.provider.release(self.base_ptr.as_ptr(), self.max_virtual_capacity);
+            let _ = self
+                .provider
+                .release(self.base_ptr.as_ptr(), self.max_virtual_capacity);
         }
     }
 }
@@ -201,7 +207,9 @@ mod tests {
 
         // Expand to 2 MB (triggers MADV_HUGEPAGE and MADV_WILLNEED on Linux)
         let commit_size = 2 * 1024 * 1024;
-        arena.expand_committed_bytes(commit_size).expect("Failed to commit 2MB");
+        arena
+            .expand_committed_bytes(commit_size)
+            .expect("Failed to commit 2MB");
         assert!(arena.committed_bytes() >= commit_size);
 
         // Verify write and read in committed memory
@@ -212,7 +220,9 @@ mod tests {
         assert_eq!(arena.as_slice()[commit_size - 1], 99);
 
         // Shrink back to 0
-        arena.shrink_committed_bytes(0).expect("Failed to shrink arena");
+        arena
+            .shrink_committed_bytes(0)
+            .expect("Failed to shrink arena");
         assert_eq!(arena.committed_bytes(), 0);
     }
 
@@ -226,7 +236,9 @@ mod tests {
         assert_eq!(arena.page_size(), 64);
         assert_eq!(arena.committed_bytes(), 0);
 
-        arena.expand_committed_bytes(1024).expect("Failed to commit 1KB");
+        arena
+            .expand_committed_bytes(1024)
+            .expect("Failed to commit 1KB");
         assert_eq!(arena.committed_bytes(), 1024);
 
         let slice = arena.as_mut_slice();
@@ -237,4 +249,3 @@ mod tests {
         assert_eq!(arena.committed_bytes(), 0);
     }
 }
-

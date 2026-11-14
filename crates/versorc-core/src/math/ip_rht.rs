@@ -34,12 +34,16 @@ impl IpRht {
         } else {
             let mut b = 256;
             while b >= 64 {
-                if dim % b == 0 {
+                if dim.is_multiple_of(b) {
                     break;
                 }
                 b /= 2;
             }
-            assert!(b >= 64 && dim % b == 0, "Dimension {} must be divisible by at least 64", dim);
+            assert!(
+                b >= 64 && dim.is_multiple_of(b),
+                "Dimension {} must be divisible by at least 64",
+                dim
+            );
             b
         };
 
@@ -104,6 +108,10 @@ impl IpRht {
     }
 
     /// AVX2-accelerated FWHT utilizing 8-lane SIMD for butterfly stages h >= 8.
+    ///
+    /// # Safety
+    ///
+    /// Requires `avx2` support; `data.len()` must be a power of 2 matching the transform block size.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn fwht_avx2(data: &mut [f32]) {
@@ -192,8 +200,11 @@ impl IpRht {
         }
 
         // 2. Apply Rademacher signs S
-        for i in 0..self.dim {
-            output[i] *= self.rademacher_signs[i];
+        for (slot, &sign) in output[..self.dim]
+            .iter_mut()
+            .zip(&self.rademacher_signs[..self.dim])
+        {
+            *slot *= sign;
         }
     }
 }
@@ -209,8 +220,8 @@ mod tests {
 
         // Generate synthetic vector with a massive outlier
         let mut x = vec![0.0f32; dim];
-        for i in 0..dim {
-            x[i] = (i as f32 * 0.1).sin();
+        for (i, slot) in x.iter_mut().enumerate() {
+            *slot = (i as f32 * 0.1).sin();
         }
         x[42] = 100.0; // Sharp outlier
 
@@ -227,7 +238,11 @@ mod tests {
 
         // Outlier smearing check: the outlier of 100.0 is dispersed across all 256 coordinates
         let max_val = y.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        assert!(max_val < 15.0, "Outlier was not smeared: max_val = {}", max_val);
+        assert!(
+            max_val < 15.0,
+            "Outlier was not smeared: max_val = {}",
+            max_val
+        );
     }
 
     #[test]
@@ -244,7 +259,13 @@ mod tests {
 
         for i in 0..dim {
             let diff = (original[i] - reconstructed[i]).abs();
-            assert!(diff < 1e-5, "Inversion error at [{}]: orig={}, rec={}", i, original[i], reconstructed[i]);
+            assert!(
+                diff < 1e-5,
+                "Inversion error at [{}]: orig={}, rec={}",
+                i,
+                original[i],
+                reconstructed[i]
+            );
         }
     }
 
@@ -266,7 +287,12 @@ mod tests {
         let dot_rurv: f32 = ru.iter().zip(rv.iter()).map(|(&a, &b)| a * b).sum();
 
         let diff = (dot_uv - dot_rurv).abs();
-        assert!(diff < 1e-4, "Inner product discrepancy: before={}, after={}", dot_uv, dot_rurv);
+        assert!(
+            diff < 1e-4,
+            "Inner product discrepancy: before={}, after={}",
+            dot_uv,
+            dot_rurv
+        );
     }
 
     #[test]
@@ -280,7 +306,13 @@ mod tests {
 
         for i in 0..dim {
             let diff = (data_scalar[i] - data_avx2[i]).abs();
-            assert!(diff < 1e-5, "Mismatch between scalar and AVX2 FWHT at [{}]: {} vs {}", i, data_scalar[i], data_avx2[i]);
+            assert!(
+                diff < 1e-5,
+                "Mismatch between scalar and AVX2 FWHT at [{}]: {} vs {}",
+                i,
+                data_scalar[i],
+                data_avx2[i]
+            );
         }
     }
 
@@ -300,10 +332,17 @@ mod tests {
         rht.inverse(&y, &mut rec);
 
         let norm_after: f32 = y.iter().map(|&v| v * v).sum::<f32>().sqrt();
-        assert!((norm_before - norm_after).abs() < 1e-4, "Norm mismatch on 896");
+        assert!(
+            (norm_before - norm_after).abs() < 1e-4,
+            "Norm mismatch on 896"
+        );
 
         for i in 0..dim {
-            assert!((x[i] - rec[i]).abs() < 1e-4, "Inversion error on 896 at [{}]", i);
+            assert!(
+                (x[i] - rec[i]).abs() < 1e-4,
+                "Inversion error on 896 at [{}]",
+                i
+            );
         }
     }
 }

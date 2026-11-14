@@ -25,7 +25,8 @@ pub fn f32_to_f16(val: f32) -> u16 {
 
     if exp == 255 {
         // Inf / NaN
-        ((sign << 15) | (0x1f << 10) | (mant >> 13).min(0x3ff).max(if mant != 0 { 1 } else { 0 })) as u16
+        ((sign << 15) | (0x1f << 10) | (mant >> 13).min(0x3ff).max(if mant != 0 { 1 } else { 0 }))
+            as u16
     } else {
         let new_exp = exp - 127 + 15;
         if new_exp >= 31 {
@@ -37,7 +38,7 @@ pub fn f32_to_f16(val: f32) -> u16 {
                 (sign << 15) as u16
             } else {
                 let m = (mant | 0x800000) >> shift;
-                ((sign << 15) | (m as u32)) as u16
+                ((sign << 15) | m) as u16
             }
         } else {
             let m = mant >> 13;
@@ -94,7 +95,17 @@ mod tests {
 
     #[test]
     fn test_f16_roundtrip_precision() {
-        let test_vals = [0.0f32, -0.0, 1.0, -1.0, 0.5, -0.5, 0.001953125, 65504.0, -65504.0];
+        let test_vals = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            0.001953125,
+            65504.0,
+            -65504.0,
+        ];
         for &v in &test_vals {
             let h = f32_to_f16(v);
             let back = f16_to_f32(h);

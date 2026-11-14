@@ -11,7 +11,9 @@ fn lcg_x(d: usize) -> Vec<f32> {
     let mut s = 0x0BAD_C0DE_1234_5678u64;
     (0..d)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 2.0
         })
         .collect()
@@ -27,7 +29,12 @@ fn gate2_layer0_moe_forward_real_weights() {
     let shape = MoeShape::from_reader(&reader).expect("MoE shape");
     println!(
         "shape: L={} d_model={} E={} top_k={} d_ff_exp={} shared={}",
-        shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert, shape.has_shared_expert
+        shape.n_layers,
+        shape.d_model,
+        shape.n_experts,
+        shape.top_k,
+        shape.d_ff_expert,
+        shape.has_shared_expert
     );
 
     let ranges = madvise_expert_banks(&reader, &shape).expect("madvise");
@@ -50,12 +57,19 @@ fn gate2_layer0_moe_forward_real_weights() {
     );
     println!(
         "experts: {:?}",
-        r.experts.iter().map(|(e, w)| (*e, (*w * 1e6).round() / 1e6)).collect::<Vec<_>>()
+        r.experts
+            .iter()
+            .map(|(e, w)| (*e, (*w * 1e6).round() / 1e6))
+            .collect::<Vec<_>>()
     );
 
     let wsum: f32 = r.experts.iter().map(|(_, w)| *w).sum();
     assert_eq!(r.experts.len(), shape.top_k, "expert count");
-    assert!((wsum - 1.0).abs() < 1e-5, "weights must sum to 1, got {}", wsum);
+    assert!(
+        (wsum - 1.0).abs() < 1e-5,
+        "weights must sum to 1, got {}",
+        wsum
+    );
     assert!(r.out.iter().all(|v| v.is_finite()), "non-finite output");
     let norm: f32 = r.out.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!(norm > 1e-3, "output norm {} too small", norm);
@@ -83,7 +97,11 @@ fn gate2_layer0_moe_forward_real_weights() {
     std::fs::write(out_dir.join("out.f32"), bytes(&r.out)).unwrap();
     std::fs::write(
         out_dir.join("experts.txt"),
-        r.experts.iter().map(|(e, w)| format!("{} {:.9}", e, w)).collect::<Vec<_>>().join("\n"),
+        r.experts
+            .iter()
+            .map(|(e, w)| format!("{} {:.9}", e, w))
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
     .unwrap();
     println!("artifacts: target/moe_gate2/{{x.f32,out.f32,experts.txt}}");

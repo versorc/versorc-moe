@@ -207,7 +207,8 @@ pub fn run_libdis_comprehensive_audit() -> Result<LibdisAuditMetrics, String> {
         if std::is_x86_feature_detected!("sse4.2") {
             let t_asm = Instant::now();
             for _ in 0..crc_iters {
-                crc_acc ^= unsafe { crate::u64_universal_asm::checksum_u64_asm_x86_64(payload_bytes) };
+                crc_acc ^=
+                    unsafe { crate::u64_universal_asm::checksum_u64_asm_x86_64(payload_bytes) };
             }
             let asm_elapsed = t_asm.elapsed().as_secs_f64().max(1e-9);
             checksum_asm_gbps = (total_crc_bytes / asm_elapsed) / 1e9;
@@ -265,7 +266,9 @@ pub fn run_libdis_comprehensive_audit() -> Result<LibdisAuditMetrics, String> {
         auth_token: [0u8; 32],
     };
     if MoeWireHeader::from_bytes(&bad_layer_header.to_bytes()).is_ok() {
-        return Err("Stage 3 Security Failure: CWE-125 out-of-bounds layer was not rejected".into());
+        return Err(
+            "Stage 3 Security Failure: CWE-125 out-of-bounds layer was not rejected".into(),
+        );
     }
 
     // CWE-306: Keyed BLAKE3 MAC verification gate
@@ -288,7 +291,9 @@ pub fn run_libdis_comprehensive_audit() -> Result<LibdisAuditMetrics, String> {
     }
     let rogue_key = [0x33u8; 32];
     if authed_header.verify_key(&rogue_key, payload_bytes) {
-        return Err("Stage 3 Security Failure: CWE-306 rogue key passed BLAKE3 authentication".into());
+        return Err(
+            "Stage 3 Security Failure: CWE-306 rogue key passed BLAKE3 authentication".into(),
+        );
     }
 
     // ------------------------------------------------------------------------

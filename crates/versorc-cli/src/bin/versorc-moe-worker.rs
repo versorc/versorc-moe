@@ -29,7 +29,11 @@ fn main() {
         .position(|a| a == "--model" || a == "-m")
         .and_then(|i| args.get(i + 1))
         .cloned()
-        .or_else(|| env::var("VERSORC_MODEL_PATH").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| {
+            env::var("VERSORC_MODEL_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
 
     let model_path = match explicit_model {
         Some(p) => p,
@@ -44,7 +48,9 @@ fn main() {
                     MoeShape::from_reader(&r).map(|_| p_str)
                 })
                 .unwrap_or_else(|| {
-                    eprintln!("[Worker] Error: no --model provided and no MoE GGUF found automatically.");
+                    eprintln!(
+                        "[Worker] Error: no --model provided and no MoE GGUF found automatically."
+                    );
                     eprintln!("Usage: versorc-moe-worker --model <path.gguf> [--bind <addr:port>]");
                     std::process::exit(1);
                 })
@@ -98,7 +104,10 @@ fn main() {
         "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
         shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
     );
-    println!("  * Wire Protocol:  VMOE (32B header, 64B cacheline aligned, {} KB activation payload)", (shape.d_model * 4) / 1024);
+    println!(
+        "  * Wire Protocol:  VMOE (32B header, 64B cacheline aligned, {} KB activation payload)",
+        (shape.d_model * 4) / 1024
+    );
     println!("\n\x1b[32m[Worker] Daemon initialized. Listening for remote expert GEMV requests...\x1b[0m\n");
 
     let server = MoeWorkerServer::new(reader, shape, bind_addr);

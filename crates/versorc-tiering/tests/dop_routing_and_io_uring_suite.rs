@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use versorc_tiering::{
     cooling::MemoryTier,
-    id::{BlockDescriptor, BlockId, BlockKind, DopExpertTagTable, ProcessingAttractor, WeightDigest},
+    id::{
+        BlockDescriptor, BlockId, BlockKind, DopExpertTagTable, ProcessingAttractor, WeightDigest,
+    },
     store::{IoUringNvmeDirectReader, NvmeBackingReader, NvmeExtent, PhysicalTierStore},
 };
 
@@ -80,13 +82,13 @@ fn test_io_uring_direct_reader_real_file_reads() {
 
     // Write 64 KiB of deterministic binary data
     let mut data = vec![0u8; 65536];
-    for i in 0..data.len() {
-        data[i] = ((i * 31 + 7) & 0xFF) as u8;
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) & 0xFF) as u8;
     }
     std::fs::write(&test_file, &data).expect("Failed to write test file");
 
-    let reader = IoUringNvmeDirectReader::open(&test_file, 32)
-        .expect("Failed to open file with io_uring");
+    let reader =
+        IoUringNvmeDirectReader::open(&test_file, 32).expect("Failed to open file with io_uring");
 
     // 1. Single synchronous range read via io_uring
     let mut out = vec![0u8; 2048];
@@ -123,14 +125,13 @@ fn test_io_uring_integrated_with_physical_tier_store() {
 
     let expert_len = 8192;
     let mut dummy_expert = vec![0u8; expert_len];
-    for i in 0..expert_len {
-        dummy_expert[i] = ((i ^ 0xAA) & 0xFF) as u8;
+    for (i, b) in dummy_expert.iter_mut().enumerate() {
+        *b = ((i ^ 0xAA) & 0xFF) as u8;
     }
     std::fs::write(&test_file, &dummy_expert).expect("Failed to write expert file");
 
     let uring_reader = Arc::new(
-        IoUringNvmeDirectReader::open(&test_file, 16)
-            .expect("Failed to open io_uring reader"),
+        IoUringNvmeDirectReader::open(&test_file, 16).expect("Failed to open io_uring reader"),
     );
 
     let store = PhysicalTierStore::with_zram_and_backing(

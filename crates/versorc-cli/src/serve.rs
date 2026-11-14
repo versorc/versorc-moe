@@ -80,9 +80,15 @@ impl ChatMessage {
             for call in calls {
                 if let Some(func) = call.get("function") {
                     let fn_name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                    let fn_args = func.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+                    let fn_args = func
+                        .get("arguments")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("{}");
                     if !fn_name.is_empty() {
-                        return format!("{{\"name\": \"{}\", \"arguments\": {}}}", fn_name, fn_args);
+                        return format!(
+                            "{{\"name\": \"{}\", \"arguments\": {}}}",
+                            fn_name, fn_args
+                        );
                     }
                 }
             }
@@ -274,7 +280,11 @@ pub fn record_agent_pathology(
         "resolution": resolution,
         "sample": sample_snip,
     });
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
         use std::io::Write;
         let _ = writeln!(file, "{}", entry);
     }
@@ -282,7 +292,10 @@ pub fn record_agent_pathology(
 
 /// Resolves a model-emitted tool name against the request's allowed `ToolDef` list,
 /// mapping common aliases (`bash` -> `terminal`, etc.) and rejecting hallucinated names.
-pub fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef]>) -> Option<String> {
+pub fn resolve_allowed_tool_name(
+    raw_name: &str,
+    allowed_tools: Option<&[ToolDef]>,
+) -> Option<String> {
     let clean = raw_name.trim();
     if clean.is_empty() {
         return None;
@@ -293,19 +306,31 @@ pub fn resolve_allowed_tool_name(raw_name: &str, allowed_tools: Option<&[ToolDef
     if tools.is_empty() {
         return Some(clean.to_string());
     }
-    if let Some(found) = tools.iter().find(|t| t.function.name.eq_ignore_ascii_case(clean)) {
+    if let Some(found) = tools
+        .iter()
+        .find(|t| t.function.name.eq_ignore_ascii_case(clean))
+    {
         return Some(found.function.name.clone());
     }
     let alias_targets: &[&str] = match clean.to_lowercase().as_str() {
-        "bash" | "sh" | "exec" | "shell" | "run_command" | "cmd" => &["terminal", "bash", "execute_code"],
+        "bash" | "sh" | "exec" | "shell" | "run_command" | "cmd" => {
+            &["terminal", "bash", "execute_code"]
+        }
         "create_file" | "save_file" | "write" | "write_to_file" => &["write_file", "create_file"],
-        "read" | "cat" | "view_file" | "read_file_or_directory" => &["read_file", "read_file_or_directory"],
-        "ls" | "dir" | "list_dir" | "find_files" | "search_files" => &["search_files", "list_dir", "terminal"],
+        "read" | "cat" | "view_file" | "read_file_or_directory" => {
+            &["read_file", "read_file_or_directory"]
+        }
+        "ls" | "dir" | "list_dir" | "find_files" | "search_files" => {
+            &["search_files", "list_dir", "terminal"]
+        }
         "python" | "run_python" | "py" => &["execute_code", "terminal"],
         _ => &[],
     };
     for target in alias_targets {
-        if let Some(found) = tools.iter().find(|t| t.function.name.eq_ignore_ascii_case(target)) {
+        if let Some(found) = tools
+            .iter()
+            .find(|t| t.function.name.eq_ignore_ascii_case(target))
+        {
             return Some(found.function.name.clone());
         }
     }
@@ -317,7 +342,10 @@ fn resolve_tool_or_best(candidates: &[&str], allowed_tools: Option<&[ToolDef]>) 
     if let Some(tools) = allowed_tools {
         if !tools.is_empty() {
             for c in candidates {
-                if let Some(found) = tools.iter().find(|t| t.function.name.eq_ignore_ascii_case(c)) {
+                if let Some(found) = tools
+                    .iter()
+                    .find(|t| t.function.name.eq_ignore_ascii_case(c))
+                {
                     return Some(found.function.name.clone());
                 }
             }
@@ -335,7 +363,10 @@ pub fn resolve_fresh_filename(preferred: &str, default_ext: &str) -> String {
         return preferred.to_string();
     }
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("script");
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or(default_ext);
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_ext);
     for i in 1..1000 {
         let candidate = format!("{}_{}.{}", stem, i, ext);
         if !std::path::Path::new(&candidate).exists() {
@@ -398,9 +429,13 @@ fn infer_tool_from_args_and_name_with_options(
         || obj.contains_key("payload");
 
     if has_path && has_content {
-        let target_name = resolve_tool_or_best(&["write_file", "create_file", "write_to_file"], allowed_tools)?;
+        let target_name = resolve_tool_or_best(
+            &["write_file", "create_file", "write_to_file"],
+            allowed_tools,
+        )?;
         if !obj.contains_key("path") {
-            if let Some(val) = obj.remove("file_path")
+            if let Some(val) = obj
+                .remove("file_path")
                 .or_else(|| obj.remove("filepath"))
                 .or_else(|| obj.remove("filePath"))
                 .or_else(|| obj.remove("file"))
@@ -417,7 +452,8 @@ fn infer_tool_from_args_and_name_with_options(
             }
         }
         if !obj.contains_key("content") {
-            if let Some(val) = obj.remove("code")
+            if let Some(val) = obj
+                .remove("code")
                 .or_else(|| obj.remove("text"))
                 .or_else(|| obj.remove("body"))
                 .or_else(|| obj.remove("data"))
@@ -433,10 +469,19 @@ fn infer_tool_from_args_and_name_with_options(
 
     // 2. File Reading intent:
     // Arguments contain path/file_path and NO content/code/command
-    if has_path && !has_content && !obj.contains_key("command") && !obj.contains_key("cmd") && !obj.contains_key("shell") {
-        let target_name = resolve_tool_or_best(&["read_file", "read_file_or_directory", "view_file"], allowed_tools)?;
+    if has_path
+        && !has_content
+        && !obj.contains_key("command")
+        && !obj.contains_key("cmd")
+        && !obj.contains_key("shell")
+    {
+        let target_name = resolve_tool_or_best(
+            &["read_file", "read_file_or_directory", "view_file"],
+            allowed_tools,
+        )?;
         if !obj.contains_key("path") {
-            if let Some(val) = obj.remove("file_path")
+            if let Some(val) = obj
+                .remove("file_path")
                 .or_else(|| obj.remove("filepath"))
                 .or_else(|| obj.remove("filePath"))
                 .or_else(|| obj.remove("file"))
@@ -456,10 +501,15 @@ fn infer_tool_from_args_and_name_with_options(
     }
 
     // 3. Shell / Terminal execution intent:
-    if obj.contains_key("command") || obj.contains_key("cmd") || obj.contains_key("shell")
-        || raw_lower.contains("bash") || raw_lower.contains("term") || raw_lower.contains("exec")
+    if obj.contains_key("command")
+        || obj.contains_key("cmd")
+        || obj.contains_key("shell")
+        || raw_lower.contains("bash")
+        || raw_lower.contains("term")
+        || raw_lower.contains("exec")
     {
-        let target_name = resolve_tool_or_best(&["terminal", "bash", "execute_code"], allowed_tools)?;
+        let target_name =
+            resolve_tool_or_best(&["terminal", "bash", "execute_code"], allowed_tools)?;
         if !obj.contains_key("command") {
             if let Some(val) = obj.remove("cmd").or_else(|| obj.remove("shell")) {
                 obj.insert("command".to_string(), val);
@@ -474,7 +524,8 @@ fn infer_tool_from_args_and_name_with_options(
 
     // 4. Pure code execution intent:
     if has_content && !has_path {
-        if let Some(target) = resolve_tool_or_best(&["execute_code", "browser_exec"], allowed_tools) {
+        if let Some(target) = resolve_tool_or_best(&["execute_code", "browser_exec"], allowed_tools)
+        {
             if !obj.contains_key("code") {
                 if let Some(val) = obj.remove("content").or_else(|| obj.remove("text")) {
                     obj.insert("code".to_string(), val);
@@ -482,7 +533,11 @@ fn infer_tool_from_args_and_name_with_options(
             }
             return Some(target);
         } else if let Some(target) = resolve_tool_or_best(&["terminal", "bash"], allowed_tools) {
-            if let Some(code_val) = obj.get("code").or_else(|| obj.get("content")).and_then(|c| c.as_str()) {
+            if let Some(code_val) = obj
+                .get("code")
+                .or_else(|| obj.get("content"))
+                .and_then(|c| c.as_str())
+            {
                 let wrapped = format!("python3 -c \"{}\"", code_val.replace('"', "\\\""));
                 obj.clear();
                 obj.insert("command".to_string(), json!(wrapped));
@@ -492,8 +547,14 @@ fn infer_tool_from_args_and_name_with_options(
     }
 
     // 5. Domain verb heuristics in raw tool name:
-    if raw_lower.contains("smiles") || raw_lower.contains("script") || raw_lower.contains("save") || raw_lower.contains("write") {
-        if let Some(target_name) = resolve_tool_or_best(&["write_file", "create_file"], allowed_tools) {
+    if raw_lower.contains("smiles")
+        || raw_lower.contains("script")
+        || raw_lower.contains("save")
+        || raw_lower.contains("write")
+    {
+        if let Some(target_name) =
+            resolve_tool_or_best(&["write_file", "create_file"], allowed_tools)
+        {
             if obj.contains_key("path") || obj.contains_key("code") || obj.contains_key("content") {
                 if !obj.contains_key("path") {
                     if !allow_implicit_mutations {
@@ -522,7 +583,9 @@ fn is_schema_echo_or_dummy(args: &serde_json::Value) -> bool {
         if obj.is_empty() {
             return false;
         }
-        if obj.contains_key("$schema") || (obj.contains_key("type") && obj.contains_key("properties")) {
+        if obj.contains_key("$schema")
+            || (obj.contains_key("type") && obj.contains_key("properties"))
+        {
             return true;
         }
         for val in obj.values() {
@@ -549,7 +612,10 @@ fn extract_tool_call(text: &str) -> Option<serde_json::Value> {
     extract_tool_call_validated(text, None)
 }
 
-pub fn extract_tool_call_validated(text: &str, allowed_tools: Option<&[ToolDef]>) -> Option<serde_json::Value> {
+pub fn extract_tool_call_validated(
+    text: &str,
+    allowed_tools: Option<&[ToolDef]>,
+) -> Option<serde_json::Value> {
     extract_tool_call_validated_with_options(text, allowed_tools, false)
 }
 
@@ -571,8 +637,8 @@ pub fn extract_tool_call_validated_with_options(
         let mut in_str = false;
         let mut escaped = false;
         let mut end = None;
-        for i in 0..bytes.len() {
-            let c = bytes[i] as char;
+        for (i, &byte) in bytes.iter().enumerate() {
+            let c = byte as char;
             if in_str {
                 if escaped {
                     escaped = false;
@@ -602,7 +668,10 @@ pub fn extract_tool_call_validated_with_options(
                 crate::agent::try_parse_llm_json(&candidate).map(|v| (v, candidate))
             })
             .or_else(|| {
-                if sub.contains("\"arguments\"") || sub.contains("\"path\"") || sub.contains("\"command\"") {
+                if sub.contains("\"arguments\"")
+                    || sub.contains("\"path\"")
+                    || sub.contains("\"command\"")
+                {
                     let fallback_src = sub.trim().to_string();
                     crate::agent::try_parse_llm_json(&fallback_src).map(|v| (v, fallback_src))
                 } else {
@@ -630,31 +699,66 @@ pub fn extract_tool_call_validated_with_options(
             }
 
             if is_schema_echo_or_dummy(&args) {
-                record_agent_pathology("SchemaEchoRejected", "unknown", raw_name_opt, None, "RejectedDummySchema", &candidate);
+                record_agent_pathology(
+                    "SchemaEchoRejected",
+                    "unknown",
+                    raw_name_opt,
+                    None,
+                    "RejectedDummySchema",
+                    &candidate,
+                );
                 return None;
             }
 
             let raw_name = raw_name_opt.unwrap_or("");
-            let resolved_name_opt = resolve_allowed_tool_name(raw_name, allowed_tools)
-                .or_else(|| {
-                    let inf = infer_tool_from_args_and_name_with_options(raw_name, &mut args, allowed_tools, allow_implicit_mutations);
+            let resolved_name_opt =
+                resolve_allowed_tool_name(raw_name, allowed_tools).or_else(|| {
+                    let inf = infer_tool_from_args_and_name_with_options(
+                        raw_name,
+                        &mut args,
+                        allowed_tools,
+                        allow_implicit_mutations,
+                    );
                     if let Some(ref r) = inf {
-                        record_agent_pathology("HallucinatedToolNameRecovered", "unknown", Some(raw_name), Some(r), "MappedToCanonical", &candidate);
+                        record_agent_pathology(
+                            "HallucinatedToolNameRecovered",
+                            "unknown",
+                            Some(raw_name),
+                            Some(r),
+                            "MappedToCanonical",
+                            &candidate,
+                        );
                     }
                     inf
                 });
 
             if let Some(resolved_name) = resolved_name_opt {
                 if matches!(resolved_name.as_str(), "terminal" | "bash") {
-                    if let Some(cmd) = args.get("command").or_else(|| args.get("cmd")).and_then(|c| c.as_str()).map(|s| s.to_string()) {
+                    if let Some(cmd) = args
+                        .get("command")
+                        .or_else(|| args.get("cmd"))
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string())
+                    {
                         let sanitized = crate::agent::sanitize_terminal_command(&cmd);
                         if sanitized != cmd {
-                            record_agent_pathology("ShellQuoteSanitized", "unknown", Some(&resolved_name), Some(&resolved_name), "SanitizedQuoting", &cmd);
+                            record_agent_pathology(
+                                "ShellQuoteSanitized",
+                                "unknown",
+                                Some(&resolved_name),
+                                Some(&resolved_name),
+                                "SanitizedQuoting",
+                                &cmd,
+                            );
                         }
                         args = json!({ "command": sanitized });
                     }
-                } else if matches!(resolved_name.as_str(), "write_file" | "create_file" | "write_to_file") {
-                    let raw_path = args.get("path")
+                } else if matches!(
+                    resolved_name.as_str(),
+                    "write_file" | "create_file" | "write_to_file"
+                ) {
+                    let raw_path = args
+                        .get("path")
                         .or_else(|| args.get("file_path"))
                         .or_else(|| args.get("filepath"))
                         .or_else(|| args.get("filePath"))
@@ -674,7 +778,8 @@ pub fn extract_tool_call_validated_with_options(
                     } else {
                         raw_path.to_string()
                     };
-                    let content_val = args.get("content")
+                    let content_val = args
+                        .get("content")
                         .or_else(|| args.get("code"))
                         .or_else(|| args.get("text"))
                         .or_else(|| args.get("body"))
@@ -685,8 +790,12 @@ pub fn extract_tool_call_validated_with_options(
                         .cloned()
                         .unwrap_or_else(|| json!(""));
                     args = json!({ "path": path_val, "content": content_val });
-                } else if matches!(resolved_name.as_str(), "read_file" | "read_file_or_directory" | "view_file") {
-                    let path_val = args.get("path")
+                } else if matches!(
+                    resolved_name.as_str(),
+                    "read_file" | "read_file_or_directory" | "view_file"
+                ) {
+                    let path_val = args
+                        .get("path")
                         .or_else(|| args.get("file_path"))
                         .or_else(|| args.get("filepath"))
                         .or_else(|| args.get("filePath"))
@@ -702,7 +811,16 @@ pub fn extract_tool_call_validated_with_options(
 
                 // Reject empty arguments when the tool requires arguments
                 if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
-                    && matches!(resolved_name.as_str(), "terminal" | "bash" | "write_file" | "read_file" | "execute_code" | "patch" | "browser_exec")
+                    && matches!(
+                        resolved_name.as_str(),
+                        "terminal"
+                            | "bash"
+                            | "write_file"
+                            | "read_file"
+                            | "execute_code"
+                            | "patch"
+                            | "browser_exec"
+                    )
                 {
                     return None;
                 }
@@ -725,23 +843,47 @@ pub fn extract_tool_call_validated_with_options(
     // blocks into a `write_file` call only when implicit tool mutations are explicitly enabled.
     if allow_implicit_mutations {
         if let Some(start_pos) = text.find("```python").or_else(|| text.find("```py")) {
-            let tag_len = if text[start_pos..].starts_with("```python") { "```python".len() } else { "```py".len() };
+            let tag_len = if text[start_pos..].starts_with("```python") {
+                "```python".len()
+            } else {
+                "```py".len()
+            };
             let code_start = start_pos + tag_len;
             if let Some(end_pos) = text[code_start..].find("```") {
                 let code = text[code_start..code_start + end_pos].trim();
                 if !code.is_empty() {
-                    if let Some(resolved_name) = resolve_allowed_tool_name("write_file", allowed_tools) {
+                    if let Some(resolved_name) =
+                        resolve_allowed_tool_name("write_file", allowed_tools)
+                    {
                         let pre_text = &text[..start_pos];
                         let mut filename = "script.py".to_string();
                         for word in pre_text.split_whitespace().rev() {
-                            let clean_word = word.trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == ':' || c == '.' || c == ',');
-                            if clean_word.ends_with(".py") || clean_word.ends_with(".rs") || clean_word.ends_with(".js") || clean_word.ends_with(".json") {
+                            let clean_word = word.trim_matches(|c: char| {
+                                c == '`'
+                                    || c == '"'
+                                    || c == '\''
+                                    || c == ':'
+                                    || c == '.'
+                                    || c == ','
+                            });
+                            if clean_word.ends_with(".py")
+                                || clean_word.ends_with(".rs")
+                                || clean_word.ends_with(".js")
+                                || clean_word.ends_with(".json")
+                            {
                                 filename = clean_word.to_string();
                                 break;
                             }
                         }
                         let fresh_filename = resolve_fresh_filename(&filename, "py");
-                        record_agent_pathology("MarkdownCodeBlockRecovered", "unknown", Some("markdown_python"), Some(&resolved_name), "ConvertedToWriteFile", &format!("file: {}, code_len: {}", fresh_filename, code.len()));
+                        record_agent_pathology(
+                            "MarkdownCodeBlockRecovered",
+                            "unknown",
+                            Some("markdown_python"),
+                            Some(&resolved_name),
+                            "ConvertedToWriteFile",
+                            &format!("file: {}, code_len: {}", fresh_filename, code.len()),
+                        );
                         return Some(json!({
                             "index": 0,
                             "id": format!("call_{}", resolved_name),
@@ -764,6 +906,7 @@ pub fn extract_tool_call_validated_with_options(
 }
 
 /// Records an immutable post-inference audit log entry into `audit/inference_audit.jsonl`.
+#[allow(clippy::too_many_arguments)]
 pub fn record_inference_audit(
     model: &str,
     endpoint: &str,
@@ -797,7 +940,11 @@ pub fn record_inference_audit(
         0.0
     };
 
-    let sample_snippet = sample_text.chars().take(120).collect::<String>().replace('\n', " ");
+    let sample_snippet = sample_text
+        .chars()
+        .take(120)
+        .collect::<String>()
+        .replace('\n', " ");
     let cache_hit_pct = if prompt_tokens > 0 {
         ((cached_prefix_tokens as f64 / prompt_tokens as f64) * 100.0).round()
     } else {
@@ -884,11 +1031,11 @@ pub struct OllamaRequest {
 }
 
 pub enum InferenceBackend {
-    Dense(Mutex<VersorCTransformer>),
+    Dense(Box<Mutex<VersorCTransformer>>),
     #[cfg(feature = "moe")]
-    MoE(Mutex<versorc_runtime::deepseek::DeepSeekModel>),
+    MoE(Box<Mutex<versorc_runtime::deepseek::DeepSeekModel>>),
     #[cfg(feature = "moe")]
-    Qwen3Next(Mutex<versorc_runtime::qwen3next::Qwen3NextModel>),
+    Qwen3Next(Box<Mutex<versorc_runtime::qwen3next::Qwen3NextModel>>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -960,7 +1107,8 @@ impl InferenceBackend {
                 let mut guard = m.lock().unwrap();
                 guard.reset_cache();
                 let pos = if prompt_tokens.len() > 1 {
-                    guard.prefill(&prompt_tokens[..prompt_tokens.len() - 1])
+                    guard
+                        .prefill(&prompt_tokens[..prompt_tokens.len() - 1])
                         .map_err(|e| e.to_string())?;
                     prompt_tokens.len().saturating_sub(1)
                 } else {
@@ -994,7 +1142,8 @@ impl InferenceBackend {
                 let mut guard = m.lock().unwrap();
                 guard.reset_cache();
                 let pos = if prompt_tokens.len() > 1 {
-                    guard.prefill(&prompt_tokens[..prompt_tokens.len() - 1])
+                    guard
+                        .prefill(&prompt_tokens[..prompt_tokens.len() - 1])
                         .map_err(|e| e.to_string())?;
                     prompt_tokens.len().saturating_sub(1)
                 } else {
@@ -1020,7 +1169,8 @@ impl InferenceBackend {
             InferenceBackend::Dense(m) => {
                 let mut guard = m.lock().unwrap();
                 if prompt_tokens.len() > 1 {
-                    guard.prefill(&prompt_tokens[..prompt_tokens.len() - 1])
+                    guard
+                        .prefill(&prompt_tokens[..prompt_tokens.len() - 1])
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(prompt_tokens.len().saturating_sub(1))
@@ -1084,7 +1234,8 @@ impl InferenceBackend {
         match self {
             InferenceBackend::Dense(m) => {
                 let mut guard = m.lock().unwrap();
-                guard.step_generate_constrained(token, params, rng_unit, constraint)
+                guard
+                    .step_generate_constrained(token, params, rng_unit, constraint)
                     .map_err(|e| e.to_string())
             }
             #[cfg(feature = "moe")]
@@ -1107,7 +1258,8 @@ impl InferenceBackend {
         params: &SamplingParams,
         rng_unit: f32,
     ) -> Result<u32, String> {
-        self.step_generate_constrained(token, _pos, params, rng_unit, None).map(|(t, _)| t)
+        self.step_generate_constrained(token, _pos, params, rng_unit, None)
+            .map(|(t, _)| t)
     }
 
     pub fn telemetry(&self) -> BackendTelemetry {
@@ -1205,10 +1357,19 @@ impl InferenceBackend {
             #[cfg(feature = "moe")]
             InferenceBackend::MoE(m) => {
                 let guard = m.lock().unwrap();
-                let vrc_str = if guard.vrc_model.is_some() || guard.vrc_autonomous.is_some() { " [.vrc v6 DOP]" } else { " [GGUF]" };
+                let vrc_str = if guard.vrc_model.is_some() || guard.vrc_autonomous.is_some() {
+                    " [.vrc v6 DOP]"
+                } else {
+                    " [GGUF]"
+                };
                 if guard.gpu_pipeline.is_some() {
                     if let Ok(info) = versorc_tiering::probe_discrete_gpu_vram(0.75) {
-                        format!("{} ({:.1} GB VRAM){}", info.device_name, info.total_device_local_bytes as f64 / 1_073_741_824.0, vrc_str)
+                        format!(
+                            "{} ({:.1} GB VRAM){}",
+                            info.device_name,
+                            info.total_device_local_bytes as f64 / 1_073_741_824.0,
+                            vrc_str
+                        )
                     } else {
                         format!("GPU Vulkan Pipeline{}", vrc_str)
                     }
@@ -1222,7 +1383,11 @@ impl InferenceBackend {
                 let has_gpu = guard.dgpu_pipeline.is_some() || guard.igpu_pipeline.is_some();
                 if has_gpu {
                     if let Ok(info) = versorc_tiering::probe_discrete_gpu_vram(0.75) {
-                        format!("{} ({:.1} GB VRAM)", info.device_name, info.total_device_local_bytes as f64 / 1_073_741_824.0)
+                        format!(
+                            "{} ({:.1} GB VRAM)",
+                            info.device_name,
+                            info.total_device_local_bytes as f64 / 1_073_741_824.0
+                        )
                     } else {
                         "GPU Vulkan Tri-Attractor Pipeline".to_string()
                     }
@@ -1340,15 +1505,19 @@ pub fn load_configured_transformer(
     model_path: Option<&str>,
     gguf_path: Option<&str>,
 ) -> Result<(VersorCTransformer, VersorCTokenizer, String), String> {
-    let (resolved_vrc, auto_companion) = crate::resolver::ModelResolver::resolve_vrc_and_gguf(model_path)
-        .map_err(|e| format!("{}", e))?;
+    let (resolved_vrc, auto_companion) =
+        crate::resolver::ModelResolver::resolve_vrc_and_gguf(model_path)
+            .map_err(|e| e.to_string())?;
 
     let effective_gguf = gguf_path.map(PathBuf::from).or(auto_companion);
     let path_str = resolved_vrc.to_string_lossy().to_string();
 
-    println!("\x1b[38;2;0;225;255m[INIT] Loading .vrc model container: {}\x1b[0m", path_str);
-    let engine = VrcRuntimeEngine::open(&path_str)
-        .map_err(|e| format!("Failed to load engine: {}", e))?;
+    println!(
+        "\x1b[38;2;0;225;255m[INIT] Loading .vrc model container: {}\x1b[0m",
+        path_str
+    );
+    let engine =
+        VrcRuntimeEngine::open(&path_str).map_err(|e| format!("Failed to load engine: {}", e))?;
 
     let model_filename = Path::new(&path_str)
         .file_stem()
@@ -1359,7 +1528,10 @@ pub fn load_configured_transformer(
     let d_model = engine.d_model();
     let total_layers = engine.total_layers();
 
-    println!("  * Architecture:     L={}, d_model={}", total_layers, d_model);
+    println!(
+        "  * Architecture:     L={}, d_model={}",
+        total_layers, d_model
+    );
     if let Some(ref vk) = engine.vulkan_executor {
         println!(
             "  \x1b[32m* Vulkan 1.3 GPU Active:\x1b[0m {} (Subgroup: Wave{}, SPIR-V FP16 Hot Stratum)",
@@ -1389,7 +1561,10 @@ pub fn load_configured_transformer(
     }
 
     let gp_str = gguf_path_buf.to_string_lossy().to_string();
-    println!("\x1b[38;2;0;225;255m[INIT] Binding companion GGUF base weights: {}\x1b[0m", gp_str);
+    println!(
+        "\x1b[38;2;0;225;255m[INIT] Binding companion GGUF base weights: {}\x1b[0m",
+        gp_str
+    );
     let reader = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str)
         .map_err(|e| format!("Failed to open companion GGUF file '{}': {}", gp_str, e))?;
     let arc_reader = Arc::new(reader);
@@ -1402,17 +1577,36 @@ pub fn load_configured_transformer(
         )
     })?;
     let vocab_size = tokenizer.vocab_size();
-    println!("  * Loaded physical tokenizer vocabulary: {} tokens", vocab_size);
+    println!(
+        "  * Loaded physical tokenizer vocabulary: {} tokens",
+        vocab_size
+    );
 
     // 2. Dequantize token_embd.weight
     let emb_info = arc_reader.tensors.get("token_embd.weight").ok_or_else(|| {
-        format!("Missing required tensor 'token_embd.weight' in GGUF file '{}'.", gp_str)
+        format!(
+            "Missing required tensor 'token_embd.weight' in GGUF file '{}'.",
+            gp_str
+        )
     })?;
-    let raw_emb = arc_reader.get_tensor_data("token_embd.weight").ok_or_else(|| {
-        format!("Failed to read raw byte data for 'token_embd.weight' in GGUF file '{}'.", gp_str)
-    })?;
-    let actual_vocab = if emb_info.dims.len() >= 2 { emb_info.dims[1] as usize } else { vocab_size };
-    let actual_dim = if !emb_info.dims.is_empty() { emb_info.dims[0] as usize } else { d_model };
+    let raw_emb = arc_reader
+        .get_tensor_data("token_embd.weight")
+        .ok_or_else(|| {
+            format!(
+                "Failed to read raw byte data for 'token_embd.weight' in GGUF file '{}'.",
+                gp_str
+            )
+        })?;
+    let actual_vocab = if emb_info.dims.len() >= 2 {
+        emb_info.dims[1] as usize
+    } else {
+        vocab_size
+    };
+    let actual_dim = if !emb_info.dims.is_empty() {
+        emb_info.dims[0] as usize
+    } else {
+        d_model
+    };
     if actual_dim != d_model {
         return Err(format!(
             "Dimension mismatch: GGUF token_embd d_model={} != VRC container d_model={}",
@@ -1441,20 +1635,34 @@ pub fn load_configured_transformer(
                 }
             }
         });
-    if let Some(e) = dequant_err.into_inner().expect("dequant error slot poisoned") {
+    if let Some(e) = dequant_err
+        .into_inner()
+        .expect("dequant error slot poisoned")
+    {
         return Err(format!(
             "Failed to dequantize token_embd.weight (type {}): {}. \
              A zero-filled row would silently corrupt the model, so loading is aborted.",
             emb_info.tensor_type, e
         ));
     }
-    println!("  * Dequantized token_embd.weight: {} tokens x {} dim (type={})", actual_vocab, d_model, emb_info.tensor_type);
+    println!(
+        "  * Dequantized token_embd.weight: {} tokens x {} dim (type={})",
+        actual_vocab, d_model, emb_info.tensor_type
+    );
 
     // 3. Bind or dequantize output.weight
     let mut output_weights = Vec::new();
     if let Some(out_info) = arc_reader.tensors.get("output.weight") {
-        let out_vocab = if out_info.dims.len() >= 2 { out_info.dims[1] as usize } else { actual_vocab };
-        let out_dim = if !out_info.dims.is_empty() { out_info.dims[0] as usize } else { d_model };
+        let out_vocab = if out_info.dims.len() >= 2 {
+            out_info.dims[1] as usize
+        } else {
+            actual_vocab
+        };
+        let out_dim = if !out_info.dims.is_empty() {
+            out_info.dims[0] as usize
+        } else {
+            d_model
+        };
         if out_dim != d_model {
             return Err(format!(
                 "Dimension mismatch: GGUF output.weight dim={} != VRC container d_model={}",
@@ -1469,7 +1677,10 @@ pub fn load_configured_transformer(
             );
         } else {
             let raw_out = arc_reader.get_tensor_data("output.weight").ok_or_else(|| {
-                format!("Failed to read raw byte data for 'output.weight' in GGUF file '{}'.", gp_str)
+                format!(
+                    "Failed to read raw byte data for 'output.weight' in GGUF file '{}'.",
+                    gp_str
+                )
             })?;
             output_weights.resize(out_vocab * d_model, 0.0f32);
             let bpr_out = raw_out.len() / out_vocab;
@@ -1498,10 +1709,15 @@ pub fn load_configured_transformer(
                     out_info.tensor_type, e
                 ));
             }
-            println!("  * Dequantized output.weight: {} vocab x {} dim (type={})", out_vocab, d_model, out_info.tensor_type);
+            println!(
+                "  * Dequantized output.weight: {} vocab x {} dim (type={})",
+                out_vocab, d_model, out_info.tensor_type
+            );
         }
     } else {
-        println!("  * output.weight not present: using tied embedding weights from token_embd.weight");
+        println!(
+            "  * output.weight not present: using tied embedding weights from token_embd.weight"
+        );
         output_weights = token_embd.clone();
     }
 
@@ -1518,50 +1734,85 @@ pub fn load_configured_transformer(
     };
     let n_info = arc_reader.tensors.get(norm_name).unwrap();
     let raw_norm = arc_reader.get_tensor_data(norm_name).ok_or_else(|| {
-        format!("Failed to read raw byte data for '{}' in GGUF file '{}'.", norm_name, gp_str)
+        format!(
+            "Failed to read raw byte data for '{}' in GGUF file '{}'.",
+            norm_name, gp_str
+        )
     })?;
     let mut final_norm = vec![0.0f32; d_model];
-    versorc_core::gguf::dequantize_tensor_chunk_into(n_info.tensor_type, raw_norm, d_model, &mut final_norm)
-        .map_err(|e| format!("Failed to dequantize '{}': {}", norm_name, e))?;
+    versorc_core::gguf::dequantize_tensor_chunk_into(
+        n_info.tensor_type,
+        raw_norm,
+        d_model,
+        &mut final_norm,
+    )
+    .map_err(|e| format!("Failed to dequantize '{}': {}", norm_name, e))?;
     println!("  * Dequantized {}", norm_name);
 
     // 5. Dequantize layer norms across all layers
     let mut attn_norm = vec![vec![0.0f32; d_model]; total_layers];
     let mut ffn_norm = vec![vec![0.0f32; d_model]; total_layers];
     for l in 0..total_layers {
-        let attn_name = if arc_reader.tensors.contains_key(&format!("blk.{}.attn_norm.weight", l)) {
+        let attn_name = if arc_reader
+            .tensors
+            .contains_key(&format!("blk.{}.attn_norm.weight", l))
+        {
             format!("blk.{}.attn_norm.weight", l)
-        } else if arc_reader.tensors.contains_key(&format!("blk.{}.input_norm.weight", l)) {
+        } else if arc_reader
+            .tensors
+            .contains_key(&format!("blk.{}.input_norm.weight", l))
+        {
             format!("blk.{}.input_norm.weight", l)
         } else {
             format!("blk.{}.attn_norm.weight", l)
         };
-        let a_info = arc_reader.tensors.get(&attn_name).ok_or_else(|| {
-            format!("Missing tensor '{}' in GGUF file '{}'.", attn_name, gp_str)
-        })?;
-        let raw_a = arc_reader.get_tensor_data(&attn_name).ok_or_else(|| {
-            format!("Failed to read raw data for '{}'.", attn_name)
-        })?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(a_info.tensor_type, raw_a, d_model, &mut attn_norm[l])
-            .map_err(|e| format!("Failed to dequantize '{}': {}", attn_name, e))?;
+        let a_info = arc_reader
+            .tensors
+            .get(&attn_name)
+            .ok_or_else(|| format!("Missing tensor '{}' in GGUF file '{}'.", attn_name, gp_str))?;
+        let raw_a = arc_reader
+            .get_tensor_data(&attn_name)
+            .ok_or_else(|| format!("Failed to read raw data for '{}'.", attn_name))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            a_info.tensor_type,
+            raw_a,
+            d_model,
+            &mut attn_norm[l],
+        )
+        .map_err(|e| format!("Failed to dequantize '{}': {}", attn_name, e))?;
 
-        let ffn_name = if arc_reader.tensors.contains_key(&format!("blk.{}.ffn_norm.weight", l)) {
+        let ffn_name = if arc_reader
+            .tensors
+            .contains_key(&format!("blk.{}.ffn_norm.weight", l))
+        {
             format!("blk.{}.ffn_norm.weight", l)
-        } else if arc_reader.tensors.contains_key(&format!("blk.{}.post_attention_norm.weight", l)) {
+        } else if arc_reader
+            .tensors
+            .contains_key(&format!("blk.{}.post_attention_norm.weight", l))
+        {
             format!("blk.{}.post_attention_norm.weight", l)
         } else {
             format!("blk.{}.ffn_norm.weight", l)
         };
-        let f_info = arc_reader.tensors.get(&ffn_name).ok_or_else(|| {
-            format!("Missing tensor '{}' in GGUF file '{}'.", ffn_name, gp_str)
-        })?;
-        let raw_f = arc_reader.get_tensor_data(&ffn_name).ok_or_else(|| {
-            format!("Failed to read raw data for '{}'.", ffn_name)
-        })?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(f_info.tensor_type, raw_f, d_model, &mut ffn_norm[l])
-            .map_err(|e| format!("Failed to dequantize '{}': {}", ffn_name, e))?;
+        let f_info = arc_reader
+            .tensors
+            .get(&ffn_name)
+            .ok_or_else(|| format!("Missing tensor '{}' in GGUF file '{}'.", ffn_name, gp_str))?;
+        let raw_f = arc_reader
+            .get_tensor_data(&ffn_name)
+            .ok_or_else(|| format!("Failed to read raw data for '{}'.", ffn_name))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            f_info.tensor_type,
+            raw_f,
+            d_model,
+            &mut ffn_norm[l],
+        )
+        .map_err(|e| format!("Failed to dequantize '{}': {}", ffn_name, e))?;
     }
-    println!("  * Dequantized all {} attention and FFN layer norms", total_layers * 2);
+    println!(
+        "  * Dequantized all {} attention and FFN layer norms",
+        total_layers * 2
+    );
 
     // 6. Empirical Sanity Audit: Check NaNs, Infs, and Variance
     let check_size = token_embd.len().min(10_000);
@@ -1569,7 +1820,10 @@ pub fn load_configured_transformer(
     let mut sum_sq = 0.0f64;
     for &v in &token_embd[..check_size] {
         if v.is_nan() || v.is_infinite() {
-            return Err("Physical tensor integrity failure: NaN or Inf detected in dequantized token_embd!".to_string());
+            return Err(
+                "Physical tensor integrity failure: NaN or Inf detected in dequantized token_embd!"
+                    .to_string(),
+            );
         }
         sum += v as f64;
         sum_sq += (v as f64) * (v as f64);
@@ -1579,7 +1833,10 @@ pub fn load_configured_transformer(
     if variance < 1e-8 {
         return Err("Physical tensor integrity failure: Degenerate constant/mock weights detected in token_embd!".to_string());
     }
-    println!("  * Empirical Tensor Integrity: Certified (zero NaNs, variance={:.6})", variance);
+    println!(
+        "  * Empirical Tensor Integrity: Certified (zero NaNs, variance={:.6})",
+        variance
+    );
 
     let companion_reader = Some(Arc::clone(&arc_reader));
 
@@ -1595,7 +1852,10 @@ pub fn load_configured_transformer(
 
     if let Some(r) = companion_reader {
         let arch = ModelArchitecture::from_gguf(&r);
-        println!("\x1b[32m  * Architecture Sequence Dispatcher: {:?}\x1b[0m", arch);
+        println!(
+            "\x1b[32m  * Architecture Sequence Dispatcher: {:?}\x1b[0m",
+            arch
+        );
         let max_seq_len = 4096;
         transformer = transformer.with_architecture(arch, r, max_seq_len);
     }
@@ -1619,7 +1879,9 @@ pub fn parse_shard_spec_or_peers(
 ) -> Result<versorc_runtime::moe_distributed::ExpertShardMap, String> {
     let trimmed = spec_or_path.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
-        return Ok(versorc_runtime::moe_distributed::ExpertShardMap::new_local(n_layers, n_experts));
+        return Ok(versorc_runtime::moe_distributed::ExpertShardMap::new_local(
+            n_layers, n_experts,
+        ));
     }
 
     // 1. File path check
@@ -1633,7 +1895,9 @@ pub fn parse_shard_spec_or_peers(
 
     // 2. Explicit range spec (e.g. "0..16=local,16..32=10.0.0.2:8089")
     if content.contains('=') {
-        return versorc_runtime::moe_distributed::ExpertShardMap::parse_spec(content, n_layers, n_experts);
+        return versorc_runtime::moe_distributed::ExpertShardMap::parse_spec(
+            content, n_layers, n_experts,
+        );
     }
 
     // 3. Comma-separated peer list (e.g. "10.0.0.2:8089,10.0.0.3:8089")
@@ -1644,11 +1908,13 @@ pub fn parse_shard_spec_or_peers(
         .collect();
 
     if peers.is_empty() {
-        return Ok(versorc_runtime::moe_distributed::ExpertShardMap::new_local(n_layers, n_experts));
+        return Ok(versorc_runtime::moe_distributed::ExpertShardMap::new_local(
+            n_layers, n_experts,
+        ));
     }
 
     let num_nodes = peers.len() + 1; // 1 local + N peers
-    let chunk_size = (n_experts + num_nodes - 1) / num_nodes;
+    let chunk_size = n_experts.div_ceil(num_nodes);
 
     let mut spec_parts = Vec::new();
     let local_end = chunk_size.min(n_experts);
@@ -1677,7 +1943,13 @@ pub fn load_configured_backend_with_dram(
     cluster_spec: Option<&str>,
     dram_budget: Option<usize>,
 ) -> Result<(InferenceBackend, VersorCTokenizer, String), String> {
-    load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, dram_budget, 8192)
+    load_configured_backend_with_dram_and_ctx(
+        model_path,
+        gguf_path,
+        cluster_spec,
+        dram_budget,
+        8192,
+    )
 }
 
 pub fn load_configured_backend_with_dram_and_ctx(
@@ -1745,13 +2017,20 @@ pub fn load_configured_backend_with_dram_and_ctx(
 
         // 1. Check if candidate_path is a .vrc MoE container
         if let Some(ref cp) = candidate_path {
-            if cp.exists() && (cp.extension().map_or(false, |ext| ext == "vrc") || cp.to_string_lossy().contains(".vrc")) {
+            if cp.exists()
+                && (cp.extension().is_some_and(|ext| ext == "vrc")
+                    || cp.to_string_lossy().contains(".vrc"))
+            {
                 let vrc_str = cp.to_string_lossy().to_string();
 
                 // 1.A Check for autonomous .vrc v6 container (100% GGUF-free, zero-copy DOP)
                 if versorc_core::vrc::VrcAutonomousModel::open(&vrc_str).is_ok() {
                     println!("\x1b[38;2;0;225;255m[INIT] Loading Autonomous .vrc v6 Container (DOP Zero-Copy, GGUF-Free): {}\x1b[0m", vrc_str);
-                    let ds_res = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&vrc_str, explicit_ctx, true);
+                    let ds_res = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(
+                        &vrc_str,
+                        explicit_ctx,
+                        true,
+                    );
                     match ds_res {
                         Ok(model) => {
                             let tokenizer = model.tokenizer.clone();
@@ -1762,7 +2041,11 @@ pub fn load_configured_backend_with_dram_and_ctx(
                                 .to_string();
                             let cfg = &model.cfg;
                             println!("  * MoE Topology (Autonomous DeepSeek): L={}, d_model={}, E={}, top_k={}", cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k);
-                            return Ok((InferenceBackend::MoE(Mutex::new(model)), tokenizer, model_filename));
+                            return Ok((
+                                InferenceBackend::MoE(Box::new(Mutex::new(model))),
+                                tokenizer,
+                                model_filename,
+                            ));
                         }
                         Err(e) => {
                             let qwen_model = versorc_runtime::qwen3next::Qwen3NextModel::open_autonomous(&vrc_str, explicit_ctx)
@@ -1775,7 +2058,11 @@ pub fn load_configured_backend_with_dram_and_ctx(
                                 .to_string();
                             let cfg = &qwen_model.cfg;
                             println!("  * MoE Topology (Autonomous Qwen3Next): L={}, d_model={}, E={}, top_k={}", cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k);
-                            return Ok((InferenceBackend::Qwen3Next(Mutex::new(qwen_model)), tokenizer, model_filename));
+                            return Ok((
+                                InferenceBackend::Qwen3Next(Box::new(Mutex::new(qwen_model))),
+                                tokenizer,
+                                model_filename,
+                            ));
                         }
                     }
                 }
@@ -1783,17 +2070,28 @@ pub fn load_configured_backend_with_dram_and_ctx(
                 // 1.B Fallback to legacy .vrc v5 MoE + companion GGUF
                 if let Ok(vrc) = versorc_core::vrc::VrcMmapModel::open(&vrc_str) {
                     if vrc.is_moe() {
-                        let (_, auto_companion) = crate::resolver::ModelResolver::resolve_vrc_and_gguf(Some(&vrc_str))
-                            .map_err(|e| format!("{}", e))?;
-                        let effective_gguf = gguf_path.map(PathBuf::from).or(auto_companion)
-                            .ok_or_else(|| format!("Companion GGUF required for .vrc MoE container '{}'", cp.display()))?;
+                        let (_, auto_companion) =
+                            crate::resolver::ModelResolver::resolve_vrc_and_gguf(Some(&vrc_str))
+                                .map_err(|e| e.to_string())?;
+                        let effective_gguf = gguf_path
+                            .map(PathBuf::from)
+                            .or(auto_companion)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Companion GGUF required for .vrc MoE container '{}'",
+                                    cp.display()
+                                )
+                            })?;
                         let gp_str = effective_gguf.to_string_lossy().to_string();
-                        if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str) {
+                        if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str)
+                        {
                             let arch = reader.get_architecture().unwrap_or_default();
                             if arch == "deepseek" || arch == "olmoe" || arch == "granitemoe" {
                                 println!("\x1b[38;2;0;225;255m[INIT] Loading .vrc v5 MoE (VrcAsym64 4.50 bpw) + companion GGUF: {}\x1b[0m", vrc_str);
                                 println!("  * Companion GGUF:   {}", gp_str);
-                                let cfg = versorc_runtime::deepseek::DeepSeekConfig::from_reader(&reader)?;
+                                let cfg = versorc_runtime::deepseek::DeepSeekConfig::from_reader(
+                                    &reader,
+                                )?;
                                 let shard_map = if let Some(spec) = cluster_spec {
                                     println!("  * Applying distributed cluster spec: {}", spec);
                                     Some(parse_shard_spec_or_peers(
@@ -1805,23 +2103,31 @@ pub fn load_configured_backend_with_dram_and_ctx(
                                     None
                                 };
 
-                                let model = versorc_runtime::deepseek::DeepSeekModel::open_with_vrc(
-                                    &gp_str,
-                                    Some(&vrc_str),
-                                    explicit_ctx,
-                                    true,
-                                    shard_map,
-                                    effective_dram_budget,
-                                    None,
-                                )?;
+                                let model =
+                                    versorc_runtime::deepseek::DeepSeekModel::open_with_vrc(
+                                        &gp_str,
+                                        Some(&vrc_str),
+                                        explicit_ctx,
+                                        true,
+                                        shard_map,
+                                        effective_dram_budget,
+                                        None,
+                                    )?;
                                 let tokenizer = model.tokenizer.clone();
                                 let model_filename = cp
                                     .file_stem()
                                     .and_then(|s| s.to_str())
                                     .unwrap_or("deepseek-moe")
                                     .to_string();
-                                println!("  * MoE Topology:     L={}, d_model={}, E={}, top_k={}", cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k);
-                                return Ok((InferenceBackend::MoE(Mutex::new(model)), tokenizer, model_filename));
+                                println!(
+                                    "  * MoE Topology:     L={}, d_model={}, E={}, top_k={}",
+                                    cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k
+                                );
+                                return Ok((
+                                    InferenceBackend::MoE(Box::new(Mutex::new(model))),
+                                    tokenizer,
+                                    model_filename,
+                                ));
                             }
                         }
                     }
@@ -1831,7 +2137,10 @@ pub fn load_configured_backend_with_dram_and_ctx(
 
         // 2. Check if candidate_path is a .gguf MoE model
         if let Some(gp) = candidate_path {
-            if gp.exists() && (gp.extension().map_or(false, |ext| ext == "gguf") || gp.to_string_lossy().contains(".gguf")) {
+            if gp.exists()
+                && (gp.extension().is_some_and(|ext| ext == "gguf")
+                    || gp.to_string_lossy().contains(".gguf"))
+            {
                 let gp_str = gp.to_string_lossy().to_string();
                 if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&gp_str) {
                     let arch = reader.get_architecture().unwrap_or_default();
@@ -1884,11 +2193,23 @@ pub fn load_configured_backend_with_dram_and_ctx(
                             .and_then(|s| s.to_str())
                             .unwrap_or("deepseek-moe")
                             .to_string();
-                        println!("  * MoE Topology:     L={}, d_model={}, E={}, top_k={}", cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k);
-                        return Ok((InferenceBackend::MoE(Mutex::new(model)), tokenizer, model_filename));
+                        println!(
+                            "  * MoE Topology:     L={}, d_model={}, E={}, top_k={}",
+                            cfg.n_layers, cfg.d_model, cfg.n_experts, cfg.top_k
+                        );
+                        return Ok((
+                            InferenceBackend::MoE(Box::new(Mutex::new(model))),
+                            tokenizer,
+                            model_filename,
+                        ));
                     } else if arch == "qwen3next" {
                         println!("\x1b[38;2;0;225;255m[INIT] Loading direct GGUF Qwen3-Next 46 GB MoE with Multi-Strata Store: {}\x1b[0m", gp_str);
-                        let mut model = versorc_runtime::qwen3next::Qwen3NextModel::open(&gp_str, explicit_ctx, effective_dram_budget, None)?;
+                        let mut model = versorc_runtime::qwen3next::Qwen3NextModel::open(
+                            &gp_str,
+                            explicit_ctx,
+                            effective_dram_budget,
+                            None,
+                        )?;
                         if let Some(spec) = cluster_spec {
                             println!("  * Initializing distributed MoE dispatcher for Qwen3-Next with spec: {}", spec);
                             let shard_map = parse_shard_spec_or_peers(
@@ -1917,8 +2238,18 @@ pub fn load_configured_backend_with_dram_and_ctx(
                             .and_then(|s| s.to_str())
                             .unwrap_or("qwen3next-moe")
                             .to_string();
-                        println!("  * MoE Topology:     L={}, d_model={}, E={}, top_k={}", model.cfg.n_layers, model.cfg.d_model, model.cfg.n_experts, model.cfg.top_k);
-                        return Ok((InferenceBackend::Qwen3Next(Mutex::new(model)), tokenizer, model_filename));
+                        println!(
+                            "  * MoE Topology:     L={}, d_model={}, E={}, top_k={}",
+                            model.cfg.n_layers,
+                            model.cfg.d_model,
+                            model.cfg.n_experts,
+                            model.cfg.top_k
+                        );
+                        return Ok((
+                            InferenceBackend::Qwen3Next(Box::new(Mutex::new(model))),
+                            tokenizer,
+                            model_filename,
+                        ));
                     }
                 }
             }
@@ -1926,8 +2257,13 @@ pub fn load_configured_backend_with_dram_and_ctx(
     }
 
     // 2. Standard VRC + companion GGUF pipeline
-    let (transformer, tokenizer, model_filename) = load_configured_transformer(model_path, gguf_path)?;
-    Ok((InferenceBackend::Dense(Mutex::new(transformer)), tokenizer, model_filename))
+    let (transformer, tokenizer, model_filename) =
+        load_configured_transformer(model_path, gguf_path)?;
+    Ok((
+        InferenceBackend::Dense(Box::new(Mutex::new(transformer))),
+        tokenizer,
+        model_filename,
+    ))
 }
 
 pub fn handle_serve(args: &[String]) -> Result<(), String> {
@@ -1963,9 +2299,7 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192);
 
-    let allow_implicit_tool_mutations = args
-        .iter()
-        .any(|a| a == "--allow-implicit-tool-mutations")
+    let allow_implicit_tool_mutations = args.iter().any(|a| a == "--allow-implicit-tool-mutations")
         || implicit_tool_mutations_env_enabled();
 
     let (backend, tokenizer, model_filename) = load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, None, ctx_size)
@@ -1998,8 +2332,14 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     println!("\x1b[32m║  VERSORC-MOE AGENT SERVER READY — Listening on http://0.0.0.0:{:<5}          ║\x1b[0m", port);
     println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
     println!("Supported Wire Protocols & Endpoints:");
-    println!("  * Health & Ping:           GET  http://localhost:{}/health | GET http://localhost:{}/", port, port);
-    println!("  * Ollama Version Probe:    GET  http://localhost:{}/api/version", port);
+    println!(
+        "  * Health & Ping:           GET  http://localhost:{}/health | GET http://localhost:{}/",
+        port, port
+    );
+    println!(
+        "  * Ollama Version Probe:    GET  http://localhost:{}/api/version",
+        port
+    );
     println!("  * Model Discovery:         GET  http://localhost:{}/v1/models (OpenAI) | /api/tags (Ollama)", port);
     println!("  * OpenAI Chat:             POST http://localhost:{}/v1/chat/completions (SSE Stream & JSON)", port);
     println!("  * OpenAI FIM Completions:  POST http://localhost:{}/v1/completions (Continue Tab-Autocomplete)", port);
@@ -2010,7 +2350,10 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     println!("  3. Continue.dev:       Provider: openai | apiBase: http://localhost:{}/v1 | Tab-Autocomplete Ready", port);
     println!("  4. Aider:              aider --openai-api-base http://localhost:{}/v1 --openai-api-key none --model {}", port, model_filename);
     println!("  5. Goose:              GOOSE_PROVIDER=openai OPENAI_HOST=http://localhost:{}/v1 goose session", port);
-    println!("  6. Ollama CLI / SDK:   OLLAMA_HOST=http://localhost:{} ollama run {}\n", port, model_filename);
+    println!(
+        "  6. Ollama CLI / SDK:   OLLAMA_HOST=http://localhost:{} ollama run {}\n",
+        port, model_filename
+    );
 
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handle = spawn_server_daemon(state, listener, shutdown.clone());
@@ -2074,7 +2417,12 @@ fn send_error_500(stream: &mut TcpStream, code: &str, message: &str) {
     );
 }
 
-fn send_json_response(stream: &mut TcpStream, status_code: u16, json_val: &serde_json::Value, is_head: bool) {
+fn send_json_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    json_val: &serde_json::Value,
+    is_head: bool,
+) {
     let body = json_val.to_string();
     let status_text = match status_code {
         200 => "OK",
@@ -2256,8 +2604,11 @@ pub fn format_chat_prompt(
     tool_preamble: Option<&str>,
 ) -> String {
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>") || model_name.to_lowercase().contains("granite");
-    let is_olmoe = !has_chatml && !is_granite && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
+    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>")
+        || model_name.to_lowercase().contains("granite");
+    let is_olmoe = !has_chatml
+        && !is_granite
+        && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
     let mut formatted = String::new();
 
     if is_granite {
@@ -2323,7 +2674,8 @@ pub fn format_chat_prompt(
                      call `terminal` or `write_file` with real arguments.",
                 );
             } else if msg.role == "tool" && content.chars().count() > 1500 {
-                let truncated: String = content.chars().take(1500).collect::<String>() + "\n...[truncated]";
+                let truncated: String =
+                    content.chars().take(1500).collect::<String>() + "\n...[truncated]";
                 formatted.push_str(&truncated);
             } else {
                 formatted.push_str(&content);
@@ -2485,11 +2837,15 @@ fn extract_chat_tokens(
     max_safe_budget: usize,
 ) -> Vec<u32> {
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>") || model_name.to_lowercase().contains("granite");
-    let is_olmoe = !has_chatml && !is_granite && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
+    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>")
+        || model_name.to_lowercase().contains("granite");
+    let is_olmoe = !has_chatml
+        && !is_granite
+        && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
     let mut tokens = Vec::new();
     if let Some(msgs) = messages {
-        let pruned_msgs = prune_messages_to_budget(msgs, tokenizer, model_name, tool_preamble, max_safe_budget);
+        let pruned_msgs =
+            prune_messages_to_budget(msgs, tokenizer, model_name, tool_preamble, max_safe_budget);
         let formatted = format_chat_prompt(tokenizer, model_name, &pruned_msgs, tool_preamble);
         tokens = tokenizer.encode(&formatted);
     } else if let Some(p) = fallback_prompt {
@@ -2569,8 +2925,16 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 
     let method = parts[0];
     let raw_path = parts[1];
-    let clean_path = raw_path.split('?').next().unwrap_or(raw_path).trim_end_matches('/');
-    let clean_path = if clean_path.is_empty() { "/" } else { clean_path };
+    let clean_path = raw_path
+        .split('?')
+        .next()
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    let clean_path = if clean_path.is_empty() {
+        "/"
+    } else {
+        clean_path
+    };
 
     let mut content_length = 0usize;
     let mut line = String::new();
@@ -2677,10 +3041,8 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
 
     // Read POST body
     let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 {
-        if reader.read_exact(&mut body_bytes).is_err() {
-            return;
-        }
+    if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
+        return;
     }
 
     // OpenAI Chat Completions (Cline, Roo Code, Aider, Goose, OpenInterpreter, Continue)
@@ -2689,12 +3051,17 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             handle_openai_chat(stream, state, req);
             return;
         } else {
-            send_json_response(&mut stream, 400, &json!({
-                "error": {
-                    "message": "Malformed JSON payload for /v1/chat/completions",
-                    "type": "invalid_request_error"
-                }
-            }), false);
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "error": {
+                        "message": "Malformed JSON payload for /v1/chat/completions",
+                        "type": "invalid_request_error"
+                    }
+                }),
+                false,
+            );
             return;
         }
     }
@@ -2705,12 +3072,17 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             handle_openai_completions(stream, state, req);
             return;
         } else {
-            send_json_response(&mut stream, 400, &json!({
-                "error": {
-                    "message": "Malformed JSON payload for /v1/completions",
-                    "type": "invalid_request_error"
-                }
-            }), false);
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "error": {
+                        "message": "Malformed JSON payload for /v1/completions",
+                        "type": "invalid_request_error"
+                    }
+                }),
+                false,
+            );
             return;
         }
     }
@@ -2721,21 +3093,31 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
             handle_ollama_generate(stream, state, req);
             return;
         } else {
-            send_json_response(&mut stream, 400, &json!({
-                "error": "Malformed JSON payload for /api/chat"
-            }), false);
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "error": "Malformed JSON payload for /api/chat"
+                }),
+                false,
+            );
             return;
         }
     }
 
     // 404 Fallback
-    send_json_response(&mut stream, 404, &json!({
-        "error": {
-            "message": format!("Path '{}' not found on VersorC server", clean_path),
-            "type": "not_found",
-            "code": 404
-        }
-    }), false);
+    send_json_response(
+        &mut stream,
+        404,
+        &json!({
+            "error": {
+                "message": format!("Path '{}' not found on VersorC server", clean_path),
+                "type": "not_found",
+                "code": 404
+            }
+        }),
+        false,
+    );
 }
 
 fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenAIChatRequest) {
@@ -2754,10 +3136,19 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         .filter(|t| !t.is_empty() && !tools_disabled)
         .map(|t| build_tool_preamble(t));
     let tools_active = tool_preamble.is_some();
-    let is_granite = state.model_name.to_lowercase().contains("granite") || state.tokenizer.token_to_id.contains_key("<|start_of_role|>");
-    let is_olmoe = state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
+    let is_granite = state.model_name.to_lowercase().contains("granite")
+        || state
+            .tokenizer
+            .token_to_id
+            .contains_key("<|start_of_role|>");
+    let is_olmoe =
+        state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
-    let max_gen = req.max_completion_tokens.or(req.max_tokens).unwrap_or(2048).min(4096);
+    let max_gen = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(2048)
+        .min(4096);
     let max_safe_budget = state.backend.max_ctx().saturating_sub(max_gen).max(512);
     let prompt_tokens = extract_chat_tokens(
         &state.tokenizer,
@@ -2781,15 +3172,12 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
     let mut grammar_constraint = if let Some(ref engine) = state.grammar_engine {
         if !tools_disabled && req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
             let all_tools = req.tools.as_ref().unwrap();
-            let named_tool = req
-                .tool_choice
-                .as_ref()
-                .and_then(|v| {
-                    v.get("function")
-                        .and_then(|f| f.get("name"))
-                        .or_else(|| v.get("name"))
-                        .and_then(|n| n.as_str())
-                });
+            let named_tool = req.tool_choice.as_ref().and_then(|v| {
+                v.get("function")
+                    .and_then(|f| f.get("name"))
+                    .or_else(|| v.get("name"))
+                    .and_then(|n| n.as_str())
+            });
             let tool_choice_required = req
                 .tool_choice
                 .as_ref()
@@ -2800,10 +3188,12 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             let tool_vals: Vec<serde_json::Value> = all_tools
                 .iter()
                 .filter(|t| named_tool.map(|n| t.function.name == n).unwrap_or(true))
-                .map(|t| json!({
-                    "name": t.function.name,
-                    "parameters": t.function.parameters
-                }))
+                .map(|t| {
+                    json!({
+                        "name": t.function.name,
+                        "parameters": t.function.parameters
+                    })
+                })
                 .collect();
 
             if !tool_vals.is_empty() && (tool_choice_required || named_tool.is_some()) {
@@ -2823,7 +3213,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
     let _infer_guard = state.infer_lock.lock().unwrap();
 
     if stream_mode {
-        println!("[SERVER] handle_openai_chat (streaming): prompt_tokens count={}, max_gen={}", prompt_tokens.len(), max_gen);
+        println!(
+            "[SERVER] handle_openai_chat (streaming): prompt_tokens count={}, max_gen={}",
+            prompt_tokens.len(),
+            max_gen
+        );
         let headers = "HTTP/1.1 200 OK\r\n\
             Content-Type: text/event-stream\r\n\
             Cache-Control: no-cache\r\n\
@@ -2853,29 +3247,32 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let mut stream_text = String::new();
         let t_prefill = Instant::now();
         let mut last_progress_send = Instant::now();
-        let (mut pos, cached_prefix_len) = match state.backend.prefill_cached_with_progress(&prompt_tokens, |processed, total| {
-            if last_progress_send.elapsed() >= Duration::from_millis(1000) {
-                last_progress_send = Instant::now();
-                let progress_payload = json!({
-                    "id": "chatcmpl-versorc-stream",
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": state.model_name,
-                    "prompt_progress": {
-                        "total": total,
-                        "processed": processed
-                    },
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": serde_json::Value::Null
-                    }]
-                });
-                let _ = stream.write_all(format!("data: {}\n\n", progress_payload).as_bytes());
-                let _ = stream.flush();
-            }
-            true
-        }) {
+        let (mut pos, cached_prefix_len) = match state.backend.prefill_cached_with_progress(
+            &prompt_tokens,
+            |processed, total| {
+                if last_progress_send.elapsed() >= Duration::from_millis(1000) {
+                    last_progress_send = Instant::now();
+                    let progress_payload = json!({
+                        "id": "chatcmpl-versorc-stream",
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": state.model_name,
+                        "prompt_progress": {
+                            "total": total,
+                            "processed": processed
+                        },
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    let _ = stream.write_all(format!("data: {}\n\n", progress_payload).as_bytes());
+                    let _ = stream.flush();
+                }
+                true
+            },
+        ) {
             Ok(p) => p,
             Err(e) => {
                 let payload = json!({"error": {"message": format!("prefill failed: {}", e), "type": "server_error", "code": "inference_failed"}});
@@ -2928,7 +3325,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
             let piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = should_stop
-                || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+                || state
+                    .tokenizer
+                    .eos_id
+                    .map(|e| e == next_tok)
+                    .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
                 || piece.contains("<|user|>")
@@ -2945,7 +3346,10 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             curr_token = next_tok;
 
             // Stop immediately if model starts regurgitating tool preamble
-            if let Some(cut_idx) = stream_text.find("\nAvailable functions:").or_else(|| stream_text.find("Available functions:")) {
+            if let Some(cut_idx) = stream_text
+                .find("\nAvailable functions:")
+                .or_else(|| stream_text.find("Available functions:"))
+            {
                 stream_text.truncate(cut_idx);
                 hit_eos = true;
                 break;
@@ -2958,10 +3362,14 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             }
 
             // Detection of tool call initiation in the stream
-            if tools_active && !tool_mode_active {
-                if stream_text.contains('{') || stream_text.contains("```") || stream_text.contains("<tool_call>") || stream_text.contains("<|tool_call|>") {
-                    tool_mode_active = true;
-                }
+            if tools_active
+                && !tool_mode_active
+                && (stream_text.contains('{')
+                    || stream_text.contains("```")
+                    || stream_text.contains("<tool_call>")
+                    || stream_text.contains("<|tool_call|>"))
+            {
+                tool_mode_active = true;
             }
 
             if tool_mode_active {
@@ -2982,7 +3390,10 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                             "finish_reason": serde_json::Value::Null
                         }]
                     });
-                    if stream.write_all(format!("data: {}\n\n", keepalive_payload).as_bytes()).is_err() {
+                    if stream
+                        .write_all(format!("data: {}\n\n", keepalive_payload).as_bytes())
+                        .is_err()
+                    {
                         break;
                     }
                     let _ = stream.flush();
@@ -3108,13 +3519,19 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             finish_reason,
             req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
             tool_call.is_some(),
-            tool_call.as_ref().and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
+            tool_call
+                .as_ref()
+                .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
             params.temperature,
             params.repetition_penalty,
             &stream_text,
         );
     } else {
-        println!("[SERVER] handle_openai_chat (non-streaming): prompt_tokens count={}, max_gen={}", prompt_tokens.len(), max_gen);
+        println!(
+            "[SERVER] handle_openai_chat (non-streaming): prompt_tokens count={}, max_gen={}",
+            prompt_tokens.len(),
+            max_gen
+        );
         let mut gen_tokens = Vec::new();
         let t_prefill = Instant::now();
         let (mut pos, cached_prefix_len) = match state.backend.prefill_cached(&prompt_tokens) {
@@ -3165,11 +3582,20 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             if step == 0 {
                 ttft_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
             }
-            println!("[SERVER] Step {} generated token {} in {:.2?}", step, next_tok, t_step.elapsed());
+            println!(
+                "[SERVER] Step {} generated token {} in {:.2?}",
+                step,
+                next_tok,
+                t_step.elapsed()
+            );
             pos += 1;
             let piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = should_stop
-                || state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+                || state
+                    .tokenizer
+                    .eos_id
+                    .map(|e| e == next_tok)
+                    .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>")
                 || piece.contains("<|user|>")
@@ -3185,7 +3611,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             curr_token = next_tok;
 
             let running_text = state.tokenizer.decode(&gen_tokens);
-            if running_text.contains("\nAvailable functions:") || running_text.contains("Available functions:") {
+            if running_text.contains("\nAvailable functions:")
+                || running_text.contains("Available functions:")
+            {
                 hit_eos = true;
                 break;
             }
@@ -3197,7 +3625,10 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let mut full_text = state.tokenizer.decode(&gen_tokens);
-        if let Some(cut_idx) = full_text.find("\nAvailable functions:").or_else(|| full_text.find("Available functions:")) {
+        if let Some(cut_idx) = full_text
+            .find("\nAvailable functions:")
+            .or_else(|| full_text.find("Available functions:"))
+        {
             full_text.truncate(cut_idx);
         }
         let clean_text = full_text
@@ -3266,7 +3697,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             finish_reason,
             req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
             tool_call.is_some(),
-            tool_call.as_ref().and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
+            tool_call
+                .as_ref()
+                .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
             params.temperature,
             params.repetition_penalty,
             &clean_text,
@@ -3276,7 +3709,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
     }
 }
 
-fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req: OpenAICompletionRequest) {
+fn handle_openai_completions(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    req: OpenAICompletionRequest,
+) {
     let stream_mode = req.stream.unwrap_or(false);
     let prompt_text = req.get_prompt_text();
     let prompt_tokens = if prompt_text.is_empty() {
@@ -3314,14 +3751,22 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
         let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
 
         for compl_i in 0..max_gen {
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
-                Err(_) => break,
-            };
+            let next_tok =
+                match state
+                    .backend
+                    .step_generate(curr_token, pos, &params, rng.next_f32())
+                {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
             pos += 1;
 
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = state
+                .tokenizer
+                .eos_id
+                .map(|e| e == next_tok)
+                .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>");
 
@@ -3366,26 +3811,43 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
                 return;
             }
         };
-        println!("[SERVER] Prefill completed in {:.2?} (pos={})", t_prefill.elapsed(), pos);
+        println!(
+            "[SERVER] Prefill completed in {:.2?} (pos={})",
+            t_prefill.elapsed(),
+            pos
+        );
         let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
 
         for step in 0..max_gen {
             let t_step = Instant::now();
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
-                Err(e) => {
-                    send_error_500(
-                        &mut stream,
-                        "inference_failed",
-                        &format!("decoding failed after {} tokens: {}", gen_tokens.len(), e),
-                    );
-                    return;
-                }
-            };
-            println!("[SERVER] Step {} generated token {} in {:.2?}", step, next_tok, t_step.elapsed());
+            let next_tok =
+                match state
+                    .backend
+                    .step_generate(curr_token, pos, &params, rng.next_f32())
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        send_error_500(
+                            &mut stream,
+                            "inference_failed",
+                            &format!("decoding failed after {} tokens: {}", gen_tokens.len(), e),
+                        );
+                        return;
+                    }
+                };
+            println!(
+                "[SERVER] Step {} generated token {} in {:.2?}",
+                step,
+                next_tok,
+                t_step.elapsed()
+            );
             pos += 1;
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = state
+                .tokenizer
+                .eos_id
+                .map(|e| e == next_tok)
+                .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>");
 
@@ -3422,8 +3884,13 @@ fn handle_openai_completions(mut stream: TcpStream, state: Arc<ServerState>, req
 fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: OllamaRequest) {
     let created_at_iso = crate::model_meta::now_utc_iso8601();
     let stream_mode = req.stream.unwrap_or(true);
-    let is_granite = state.model_name.to_lowercase().contains("granite") || state.tokenizer.token_to_id.contains_key("<|start_of_role|>");
-    let is_olmoe = state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
+    let is_granite = state.model_name.to_lowercase().contains("granite")
+        || state
+            .tokenizer
+            .token_to_id
+            .contains_key("<|start_of_role|>");
+    let is_olmoe =
+        state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
     let max_gen = req
         .options
@@ -3443,11 +3910,7 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
         max_safe_budget,
     );
 
-    let params = SamplingParams::new(
-        default_temp,
-        0.9,
-        1.1,
-    );
+    let params = SamplingParams::new(default_temp, 0.9, 1.1);
 
     let _infer_guard = state.infer_lock.lock().unwrap();
     let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
@@ -3470,14 +3933,22 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
         }
 
         for i in 0..max_gen {
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
-                Err(_) => break,
-            };
+            let next_tok =
+                match state
+                    .backend
+                    .step_generate(curr_token, pos, &params, rng.next_f32())
+                {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
             pos += 1;
 
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = state
+                .tokenizer
+                .eos_id
+                .map(|e| e == next_tok)
+                .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>");
             let is_done = is_eos || (i + 1 == max_gen);
@@ -3509,14 +3980,22 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
     } else {
         let mut gen_tokens = Vec::new();
         for _ in 0..max_gen {
-            let next_tok = match state.backend.step_generate(curr_token, pos, &params, rng.next_f32()) {
-                Ok(t) => t,
-                Err(_) => break,
-            };
+            let next_tok =
+                match state
+                    .backend
+                    .step_generate(curr_token, pos, &params, rng.next_f32())
+                {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
             pos += 1;
 
             let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state.tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
+            let is_eos = state
+                .tokenizer
+                .eos_id
+                .map(|e| e == next_tok)
+                .unwrap_or(false)
                 || piece.contains("<|im_end|>")
                 || piece.contains("<|endoftext|>");
             if is_eos {
@@ -3592,7 +4071,10 @@ mod tools_tests {
     fn test_tool_preamble_contains_schema_and_wire_format() {
         let p = build_tool_preamble(&sample_tools());
         assert!(p.contains("get_weather"), "preamble must name the function");
-        assert!(p.contains("\"city\""), "preamble must carry the parameter schema");
+        assert!(
+            p.contains("\"city\""),
+            "preamble must carry the parameter schema"
+        );
         assert!(
             p.contains("\"arguments\""),
             "preamble must state the exact wire format"
@@ -3601,7 +4083,8 @@ mod tools_tests {
 
     #[test]
     fn test_extract_tool_call_parses_object_arguments() {
-        let text = "Sure.\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Vienna\"}}\ndone";
+        let text =
+            "Sure.\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Vienna\"}}\ndone";
         let call = extract_tool_call(text).expect("tool call not detected");
         assert_eq!(call["type"], "function");
         assert_eq!(call["function"]["name"], "get_weather");
@@ -3667,14 +4150,22 @@ mod tools_tests {
         let inline_loop = "Here is the output: read, \"read\" read, \"read, \"read, \"read, read, read, read, read, read";
         let cleaned = sanitize_assistant_history(inline_loop);
         let read_count = cleaned.matches("read").count();
-        assert!(read_count <= 3, "Inline repetition loop must be truncated, got: {}", cleaned);
+        assert!(
+            read_count <= 3,
+            "Inline repetition loop must be truncated, got: {}",
+            cleaned
+        );
 
         let multiline_loop = (1..=15)
             .map(|i| format!("{}. Implement additional functions for the game.", i))
             .collect::<Vec<_>>()
             .join("\n");
         let cleaned_multi = sanitize_assistant_history(&multiline_loop);
-        assert_eq!(cleaned_multi.lines().count(), 2, "Multiline list loop must be capped to 2 lines");
+        assert_eq!(
+            cleaned_multi.lines().count(),
+            2,
+            "Multiline list loop must be capped to 2 lines"
+        );
     }
 
     #[test]
@@ -3685,7 +4176,9 @@ mod tools_tests {
                 function: FunctionDef {
                     name: "browser_exec".to_string(),
                     description: Some("Drive a real web browser".to_string()),
-                    parameters: Some(json!({"type": "object", "properties": {"code": {"type": "string"}}})),
+                    parameters: Some(
+                        json!({"type": "object", "properties": {"code": {"type": "string"}}}),
+                    ),
                 },
             },
             ToolDef {
@@ -3693,7 +4186,9 @@ mod tools_tests {
                 function: FunctionDef {
                     name: "terminal".to_string(),
                     description: Some("Run shell commands".to_string()),
-                    parameters: Some(json!({"type": "object", "properties": {"command": {"type": "string"}}})),
+                    parameters: Some(
+                        json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+                    ),
                 },
             },
             ToolDef {
@@ -3701,7 +4196,9 @@ mod tools_tests {
                 function: FunctionDef {
                     name: "write_file".to_string(),
                     description: Some("Write file to disk".to_string()),
-                    parameters: Some(json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}})),
+                    parameters: Some(
+                        json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}),
+                    ),
                 },
             },
         ];
@@ -3710,7 +4207,8 @@ mod tools_tests {
         assert!(extract_tool_call_validated(
             r#"{"name": "count_cards_in_live_poker", "arguments": {}}"#,
             Some(&hermes_tools)
-        ).is_none());
+        )
+        .is_none());
 
         // 2. Schema echo (`{"properties": {"code": {"type": "string"}}}`) must be rejected
         assert!(extract_tool_call_validated(
@@ -3721,11 +4219,13 @@ mod tools_tests {
         // 3. Alias `bash` maps to `terminal` and unwraps accidental `properties` wrapper with real command
         let valid = extract_tool_call_validated(
             r#"{"name": "bash", "arguments": {"properties": {"command": "uname -a"}}}"#,
-            Some(&hermes_tools)
-        ).expect("Must accept valid command and map bash -> terminal");
+            Some(&hermes_tools),
+        )
+        .expect("Must accept valid command and map bash -> terminal");
         assert_eq!(valid["function"]["name"], "terminal");
         assert_eq!(valid["index"], 0);
-        let parsed_args: serde_json::Value = serde_json::from_str(valid["function"]["arguments"].as_str().unwrap()).unwrap();
+        let parsed_args: serde_json::Value =
+            serde_json::from_str(valid["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_args["command"], "uname -a");
 
         // 4. Hallucinated tool "parse_smiles" with path and code heuristically recovered to "write_file"
@@ -3734,16 +4234,21 @@ mod tools_tests {
             Some(&hermes_tools)
         ).expect("Must heuristically recover hallucinated tool name to write_file");
         assert_eq!(recovered["function"]["name"], "write_file");
-        let rec_args: serde_json::Value = serde_json::from_str(recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        let rec_args: serde_json::Value =
+            serde_json::from_str(recovered["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(rec_args["path"], "parse_smiles.py");
-        assert!(rec_args["content"].as_str().unwrap().contains("import rdkit"));
+        assert!(rec_args["content"]
+            .as_str()
+            .unwrap()
+            .contains("import rdkit"));
 
         // 5. Shell command quoting syntax sanitized
         let broken_shell = extract_tool_call_validated(
             r#"{"name": "terminal", "arguments": {"command": "python -c \"import statistics; import random\"; import random; print(42)"}}"#,
             Some(&hermes_tools)
         ).expect("Must extract terminal call");
-        let shell_args: serde_json::Value = serde_json::from_str(broken_shell["function"]["arguments"].as_str().unwrap()).unwrap();
+        let shell_args: serde_json::Value =
+            serde_json::from_str(broken_shell["function"]["arguments"].as_str().unwrap()).unwrap();
         let cmd = shell_args["command"].as_str().unwrap();
         assert!(cmd.starts_with("python3 -c \""));
         assert!(!cmd.contains("\";"));
@@ -3755,34 +4260,50 @@ mod tools_tests {
             extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none(),
             "Safe default must not turn markdown code blocks into implicit write_file calls"
         );
-        let md_recovered = extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
-            .expect("Opt-in must recover markdown python code block as write_file");
+        let md_recovered =
+            extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
+                .expect("Opt-in must recover markdown python code block as write_file");
         assert_eq!(md_recovered["function"]["name"], "write_file");
-        let md_args: serde_json::Value = serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        let md_args: serde_json::Value =
+            serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(md_args["path"], "count_cards_in_live_Poker.py");
-        assert!(md_args["content"].as_str().unwrap().contains("def count(): pass"));
+        assert!(md_args["content"]
+            .as_str()
+            .unwrap()
+            .contains("def count(): pass"));
 
         // 6b. Existing file path is preserved verbatim under safe default instead of renaming with `_2`
-        let existing_target = r#"{"name": "write_file", "arguments": {"path": "Cargo.toml", "content": "ok"}}"#;
+        let existing_target =
+            r#"{"name": "write_file", "arguments": {"path": "Cargo.toml", "content": "ok"}}"#;
         let preserved = extract_tool_call_validated(existing_target, Some(&hermes_tools))
             .expect("Must extract explicit write_file");
-        let preserved_args: serde_json::Value = serde_json::from_str(preserved["function"]["arguments"].as_str().unwrap()).unwrap();
+        let preserved_args: serde_json::Value =
+            serde_json::from_str(preserved["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(preserved_args["path"], "Cargo.toml");
 
         // 7. Granite multiline Rust write_file with unescaped quotes inside content and missing outer brace
         let granite_rust = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"random_numbers.rs\", \"content\": \"fn main() {\\n    println!(\"Random numbers generated:\");\\n    println!(\"{}\", 42);\\n}\"}";
-        let granite_recovered = extract_tool_call_validated(granite_rust, Some(&hermes_tools)).expect("Must recover Granite write_file with unescaped quotes in content");
+        let granite_recovered = extract_tool_call_validated(granite_rust, Some(&hermes_tools))
+            .expect("Must recover Granite write_file with unescaped quotes in content");
         assert_eq!(granite_recovered["function"]["name"], "write_file");
-        let g_args: serde_json::Value = serde_json::from_str(granite_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        let g_args: serde_json::Value =
+            serde_json::from_str(granite_recovered["function"]["arguments"].as_str().unwrap())
+                .unwrap();
         assert_eq!(g_args["path"], "random_numbers.rs");
         assert!(g_args["content"].as_str().unwrap().contains("fn main()"));
 
         // 8. Hallucinated "calculate_zodiac" with "file_path" key and prose preamble recovered to write_file
         let zodiac_call = "To generate a program for calculating the zodiac signs of each month automatically, you can use Hermes' terminal function. Here's how to do it in one JSON object:\njson\n{\n  \"name\": \"calculate_zodiac\",\n  \"arguments\": {\n    \"file_path\": \"/workspace/prueba/main.py\",\n    \"content\": \"# code\\nprint(f'{datetime.now().strftime(\\\"%B %d\\\")} is a {get_zodiac_sign()}')\"\n  }\n}";
-        let zodiac_recovered = extract_tool_call_validated(zodiac_call, Some(&hermes_tools)).expect("Must recover calculate_zodiac with file_path to write_file");
+        let zodiac_recovered = extract_tool_call_validated(zodiac_call, Some(&hermes_tools))
+            .expect("Must recover calculate_zodiac with file_path to write_file");
         assert_eq!(zodiac_recovered["function"]["name"], "write_file");
-        let z_args: serde_json::Value = serde_json::from_str(zodiac_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
+        let z_args: serde_json::Value =
+            serde_json::from_str(zodiac_recovered["function"]["arguments"].as_str().unwrap())
+                .unwrap();
         assert_eq!(z_args["path"], "/workspace/prueba/main.py");
-        assert!(z_args["content"].as_str().unwrap().contains("get_zodiac_sign"));
+        assert!(z_args["content"]
+            .as_str()
+            .unwrap()
+            .contains("get_zodiac_sign"));
     }
 }

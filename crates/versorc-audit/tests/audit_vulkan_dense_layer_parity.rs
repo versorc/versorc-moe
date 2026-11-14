@@ -6,7 +6,8 @@
 #[test]
 fn test_audit_16_vulkan_dense_layer_empirical_parity() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
-    let report = match versorc_audit::audit_16_vulkan_dense_layer::run_audit_16_vulkan_dense_layer() {
+    let report = match versorc_audit::audit_16_vulkan_dense_layer::run_audit_16_vulkan_dense_layer()
+    {
         Ok(rep) => rep,
         Err(e) => {
             eprintln!("[SKIP/WARN] Vulkan dense layer audit skipped: {}", e);
@@ -17,8 +18,7 @@ fn test_audit_16_vulkan_dense_layer_empirical_parity() {
     assert!(
         report.layer_passed,
         "Dense layer failed parity check: max_err={:.2e}, mean_err={:.2e}",
-        report.max_absolute_error,
-        report.mean_absolute_error
+        report.max_absolute_error, report.mean_absolute_error
     );
 
     assert!(

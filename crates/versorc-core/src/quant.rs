@@ -1,4 +1,3 @@
-#![allow(deprecated)]
 // ============================================================================
 // VERSORC-CORE: QUANTIZATION CONTRACT (stratum codecs + integer dot kernels)
 // License: Apache-2.0
@@ -57,27 +56,29 @@ pub struct TwoBitRows {
     pub bitplane_1: Vec<u64>,
 }
 
+#[allow(deprecated)]
 impl TwoBitRows {
     pub fn words_per_row(&self) -> usize {
-        (self.cols + 63) / 64
+        self.cols.div_ceil(64)
     }
 }
 
 /// Number of 64-weight blocks in a 2-bit row (one f32 scale each).
 #[inline]
 pub fn two_bit_blocks_per_row(cols: usize) -> usize {
-    (cols + 63) / 64
+    cols.div_ceil(64)
 }
 
 /// Encodes a row-major matrix with the 2-bit codebook.
+#[allow(deprecated)]
 pub fn quantize_2bit_rows(weights: &[f32], rows: usize, cols: usize) -> TwoBitRows {
     assert_eq!(weights.len(), rows * cols);
-    let words_per_row = (cols + 63) / 64;
+    let words_per_row = cols.div_ceil(64);
     let mut row_scales = vec![0.0f32; rows];
     let mut bitplane_0 = vec![0u64; rows * words_per_row];
     let mut bitplane_1 = vec![0u64; rows * words_per_row];
 
-    let blocks_per_row = (cols + 63) / 64;
+    let blocks_per_row = cols.div_ceil(64);
     let mut block_scales = vec![0.0f32; rows * blocks_per_row];
 
     for r in 0..rows {
@@ -155,9 +156,9 @@ pub fn quantize_int4_rows(weights: &[f32], rows: usize, cols: usize) -> (Vec<u8>
             let inv = 1.0 / scale;
             let mut num = 0.0f64;
             let mut den = 0.0f64;
-            for c in 0..cols {
-                let q = (row[c] * inv).round().clamp(-8.0, 7.0) as f64;
-                num += (row[c] as f64) * q;
+            for &val in &row[..cols] {
+                let q = (val * inv).round().clamp(-8.0, 7.0) as f64;
+                num += (val as f64) * q;
                 den += q * q;
             }
             if den > 1e-12 && num > 0.0 {
@@ -169,8 +170,8 @@ pub fn quantize_int4_rows(weights: &[f32], rows: usize, cols: usize) -> (Vec<u8>
         }
         row_scales[r] = scale;
         let inv = 1.0 / scale;
-        for c in 0..cols {
-            let q = (row[c] * inv).round().clamp(-8.0, 7.0) as i32;
+        for (c, &val) in row[..cols].iter().enumerate() {
+            let q = (val * inv).round().clamp(-8.0, 7.0) as i32;
             let nib = (q & 0x0F) as u8;
             let byte = r * cols / 2 + c / 2;
             if c % 2 == 0 {
@@ -205,9 +206,9 @@ pub fn quantize_int4_blocks_64(weights: &[f32], rows: usize, cols: usize) -> (Ve
                 let inv = 1.0 / scale;
                 let mut num = 0.0f64;
                 let mut den = 0.0f64;
-                for j in 0..64 {
-                    let q = (blk[j] * inv).round().clamp(-7.0, 7.0) as f64;
-                    num += (blk[j] as f64) * q;
+                for &val in blk {
+                    let q = (val * inv).round().clamp(-7.0, 7.0) as f64;
+                    num += (val as f64) * q;
                     den += q * q;
                 }
                 if den > 1e-12 && num > 0.0 {
@@ -219,9 +220,9 @@ pub fn quantize_int4_blocks_64(weights: &[f32], rows: usize, cols: usize) -> (Ve
             }
             scales[r * blocks_per_row + b] = scale;
             let inv = 1.0 / scale;
-            for j in 0..64 {
+            for (j, &val) in blk.iter().enumerate() {
                 let c = b * 64 + j;
-                let q = (blk[j] * inv).round().clamp(-7.0, 7.0) as i32;
+                let q = (val * inv).round().clamp(-7.0, 7.0) as i32;
                 let nib = (q & 0x0F) as u8;
                 let byte = r * cols / 2 + c / 2;
                 if c % 2 == 0 {
@@ -279,8 +280,11 @@ pub fn quantize_activation_blocks(
 // ----------------------------------------------------------------------------
 
 /// Exact INT8 x INT8 dot (AVX2 `vpmaddwd`, scalar fallback).
+///
+/// # Safety
+/// `w` and `x` must be valid for reads of `len` `i8` elements.
 #[inline]
-pub fn int8_dot(w: *const i8, x: *const i8, len: usize, avx2: bool) -> i32 {
+pub unsafe fn int8_dot(w: *const i8, x: *const i8, len: usize, avx2: bool) -> i32 {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
         return unsafe { int8_dot_avx2(w, x, len) };
@@ -356,7 +360,10 @@ unsafe fn u2_dot_i8_avx2(codes: *const u8, x: *const i8, len: usize) -> i32 {
 }
 
 /// Σ w_i8 · x_q, dequantized with the per-32-block activation scales.
-pub fn int8_dot_blocks(
+///
+/// # Safety
+/// `w` must be valid for reads of `len` `i8` elements.
+pub unsafe fn int8_dot_blocks(
     w: *const i8,
     xi: &[i8],
     scales: &[f32],
@@ -366,15 +373,10 @@ pub fn int8_dot_blocks(
 ) -> f32 {
     let mut acc = 0.0f32;
     let mut base = 0usize;
-    for b in 0..blocks {
+    for &sc in &scales[..blocks] {
         let size = ACT_BLOCK.min(len - base);
-        let d = int8_dot(
-            unsafe { w.add(base) },
-            unsafe { xi.as_ptr().add(base) },
-            size,
-            avx2,
-        );
-        acc += (d as f32) * scales[b];
+        let d = unsafe { int8_dot(w.add(base), xi.as_ptr().add(base), size, avx2) };
+        acc += (d as f32) * sc;
         base += size;
     }
     acc
@@ -394,7 +396,12 @@ pub fn u2_dot_blocks(
     let mut base = 0usize;
     for b in 0..blocks {
         let size = ACT_BLOCK.min(len - base);
-        let d = u2_dot_i8(&codes[base..base + size], &xi[base..base + size], size, avx2);
+        let d = u2_dot_i8(
+            &codes[base..base + size],
+            &xi[base..base + size],
+            size,
+            avx2,
+        );
         acc += (d as f32 - 1.5 * (sums[b] as f32)) * scales[b];
         base += size;
     }
@@ -403,6 +410,7 @@ pub fn u2_dot_blocks(
 
 /// Like [`u2_dot_blocks`] but applies an additional per-64-weight-block scale.
 /// `wscales` has one entry per 2 activation blocks (64 weights).
+#[allow(clippy::too_many_arguments)]
 pub fn u2_dot_blocks_w(
     codes: &[u8],
     xi: &[i8],
@@ -417,7 +425,12 @@ pub fn u2_dot_blocks_w(
     let mut base = 0usize;
     for b in 0..blocks {
         let size = ACT_BLOCK.min(len - base);
-        let d = u2_dot_i8(&codes[base..base + size], &xi[base..base + size], size, avx2);
+        let d = u2_dot_i8(
+            &codes[base..base + size],
+            &xi[base..base + size],
+            size,
+            avx2,
+        );
         let wscale = wscales[b * ACT_BLOCK / 64];
         acc += (d as f32 - 1.5 * (sums[b] as f32)) * xscales[b] * wscale;
         base += size;
@@ -430,8 +443,11 @@ pub fn u2_dot_blocks_w(
 // ----------------------------------------------------------------------------
 
 /// `y[i] += alpha * w[i]` for an INT8 weight row.
+///
+/// # Safety
+/// `w` must be valid for reads of `len` `i8` elements and `y.len() >= len`.
 #[inline]
-pub fn saxpy_i8_to_f32(alpha: f32, w: *const i8, y: &mut [f32], len: usize) {
+pub unsafe fn saxpy_i8_to_f32(alpha: f32, w: *const i8, y: &mut [f32], len: usize) {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
@@ -439,8 +455,8 @@ pub fn saxpy_i8_to_f32(alpha: f32, w: *const i8, y: &mut [f32], len: usize) {
             return;
         }
     }
-    for i in 0..len {
-        y[i] += alpha * unsafe { *w.add(i) as f32 };
+    for (i, slot) in y.iter_mut().enumerate().take(len) {
+        *slot += alpha * unsafe { *w.add(i) as f32 };
     }
 }
 
@@ -562,24 +578,24 @@ pub fn unpack_2bit_row(bp0: &[u8], bp1: &[u8], out: &mut [u8], cols: usize) {
         out[i * 8..i * 8 + 8].copy_from_slice(&table[key]);
     }
     let tail = bytes * 8;
-    for c in tail..cols {
+    for (c, out_slot) in out[..cols].iter_mut().enumerate().skip(tail) {
         let bit = c % 8;
         let byte = c / 8;
-        out[c] = ((bp0[byte] >> bit) & 1) | (((bp1[byte] >> bit) & 1) << 1);
+        *out_slot = ((bp0[byte] >> bit) & 1) | (((bp1[byte] >> bit) & 1) << 1);
     }
 }
 
-fn two_bit_expand_table() -> &'static Box<[[u8; 8]; 65536]> {
+fn two_bit_expand_table() -> &'static [[u8; 8]; 65536] {
     static TABLE: std::sync::OnceLock<Box<[[u8; 8]; 65536]>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table = Box::new([[0u8; 8]; 65536]);
         for b0 in 0usize..256 {
             for b1 in 0usize..256 {
                 let mut codes = [0u8; 8];
-                for k in 0..8 {
+                for (k, slot) in codes.iter_mut().enumerate() {
                     let lo = ((b0 >> k) & 1) as u8;
                     let hi = ((b1 >> k) & 1) as u8;
-                    codes[k] = lo | (hi << 1);
+                    *slot = lo | (hi << 1);
                 }
                 table[(b0 << 8) | b1] = codes;
             }
@@ -588,12 +604,96 @@ fn two_bit_expand_table() -> &'static Box<[[u8; 8]; 65536]> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Analytical (Gaussian) quantiser scale — kept for comparison, NOT the default.
+// ---------------------------------------------------------------------------
+
+/// Inverse error function (Acklam's rational approximation, |rel err| < 1.2e-9).
+///
+/// Implemented in-tree rather than pulling a numerics crate in for one call site.
+pub fn erf_inv(x: f64) -> f64 {
+    let x = x.clamp(-1.0 + 1e-12, 1.0 - 1e-12);
+    let a = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239,
+    ];
+    let b = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    let c = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838,
+        -2.549_732_539_343_734,
+        4.374_664_141_464_968,
+        2.938_163_982_698_783,
+    ];
+    let d = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996,
+        3.754_408_661_907_416,
+    ];
+    let z = x.abs();
+    let y = if z <= 0.85 {
+        let r = 0.180_625 + 0.5 * (z * z);
+        let num = (((((c[0] * r + c[1]) * r + c[2]) * r + c[3]) * r + c[4]) * r + c[5]) * z;
+        let den = (((d[0] * r + d[1]) * r + d[2]) * r + d[3]) * r + 1.0;
+        num / den
+    } else {
+        let r = (1.0 - z).sqrt();
+        let num = ((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5];
+        let den = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0;
+        num / den
+    };
+    if x < 0.0 {
+        -y
+    } else {
+        y
+    }
+}
+
+/// Lloyd-Max centroid of cell `i` for a Gaussian source `N(0, sigma^2)` split into
+/// `k` equal-probability cells. `i` is 0-based; the result is signed.
+#[inline]
+pub fn lloyd_max_gaussian_centroid(i: usize, k: usize, sigma: f64) -> f32 {
+    let p = (2.0 * (i as f64 + 1.0) - 1.0) / (2.0 * k as f64); // cell midpoint probability
+    (sigma * erf_inv(2.0 * p - 1.0)) as f32
+}
+
+/// Analytical symmetric INT4 scale: place the outermost centroid at 7·s so the
+/// level grid spans [-8, 7]·s, matching the integer encoder.
+pub fn analytical_int4_scale(row: &[f32]) -> f32 {
+    let n = row.len().max(1) as f64;
+    let mean = row.iter().map(|v| *v as f64).sum::<f64>() / n;
+    let var = row
+        .iter()
+        .map(|v| {
+            let d = *v as f64 - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n;
+    let sigma = var.sqrt().max(1e-12);
+    let top = lloyd_max_gaussian_centroid(7, 8, sigma).abs().max(1e-12);
+    (top / 7.0).max(1e-8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     #[ignore = "legacy research artifact"]
+    #[allow(deprecated)]
     fn test_2bit_block_scale_preserves_row_norm() {
         // Regression: a single max-pinned scale inflated the reconstructed norm by
         // ~2.4x for Gaussian rows, which silently biased every cold projection.
@@ -651,7 +751,11 @@ mod tests {
         let (packed, scales) = quantize_int4_rows(&row, 1, 64);
         assert_eq!(scales.len(), 1);
         let scale = scales[0];
-        assert!(scale > 0.0 && scale.is_finite(), "scale {} is unusable", scale);
+        assert!(
+            scale > 0.0 && scale.is_finite(),
+            "scale {} is unusable",
+            scale
+        );
 
         let mut recon = vec![0.0f32; 64];
         saxpy_int4_nibbles(scale, &packed, &mut recon, 64);
@@ -698,7 +802,7 @@ mod tests {
     #[test]
     fn test_u2_dot_matches_scalar_avx2_reference() {
         let codes: Vec<u8> = (0..256).map(|i| ((i * 7) % 4) as u8).collect();
-        let x: Vec<i8> = (0..256).map(|i| (((i * 13) % 255) as i32 - 127) as i8).collect();
+        let x: Vec<i8> = (0..256).map(|i| (((i * 13) % 255) - 127) as i8).collect();
         let mut reference = 0i32;
         for i in 0..256 {
             reference += (codes[i] as i32) * (x[i] as i32);
@@ -715,69 +819,24 @@ mod tests {
 
     #[test]
     fn test_int8_dot_matches_scalar_avx2_reference() {
-        let w: Vec<i8> = (0..256).map(|i| (((i * 29) % 255) as i32 - 127) as i8).collect();
-        let x: Vec<i8> = (0..256).map(|i| (((i * 17) % 255) as i32 - 127) as i8).collect();
+        let w: Vec<i8> = (0..256).map(|i| (((i * 29) % 255) - 127) as i8).collect();
+        let x: Vec<i8> = (0..256).map(|i| (((i * 17) % 255) - 127) as i8).collect();
         let mut reference = 0i32;
         for i in 0..256 {
             reference += (w[i] as i32) * (x[i] as i32);
         }
-        assert_eq!(int8_dot(w.as_ptr(), x.as_ptr(), 256, false), reference);
+        assert_eq!(
+            unsafe { int8_dot(w.as_ptr(), x.as_ptr(), 256, false) },
+            reference
+        );
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx2") {
-                assert_eq!(int8_dot(w.as_ptr(), x.as_ptr(), 256, true), reference);
+                assert_eq!(
+                    unsafe { int8_dot(w.as_ptr(), x.as_ptr(), 256, true) },
+                    reference
+                );
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Analytical (Gaussian) quantiser scale — kept for comparison, NOT the default.
-// ---------------------------------------------------------------------------
-
-/// Inverse error function (Acklam's rational approximation, |rel err| < 1.2e-9).
-///
-/// Implemented in-tree rather than pulling a numerics crate in for one call site.
-pub fn erf_inv(x: f64) -> f64 {
-    let x = x.clamp(-1.0 + 1e-12, 1.0 - 1e-12);
-    let a = [-3.969_683_028_665_376e1, 2.209_460_984_245_205e2, -2.759_285_104_469_687e2,
-             1.383_577_518_672_69e2, -3.066_479_806_614_716e1, 2.506_628_277_459_239];
-    let b = [-5.447_609_879_822_406e1, 1.615_858_368_580_409e2, -1.556_989_798_598_866e2,
-             6.680_131_188_771_972e1, -1.328_068_155_288_572e1];
-    let c = [-7.784_894_002_430_293e-3, -3.223_964_580_411_365e-1, -2.400_758_277_161_838,
-             -2.549_732_539_343_734, 4.374_664_141_464_968, 2.938_163_982_698_783];
-    let d = [7.784_695_709_041_462e-3, 3.224_671_290_700_398e-1, 2.445_134_137_142_996,
-             3.754_408_661_907_416];
-    let z = x.abs();
-    let y = if z <= 0.85 {
-        let r = 0.180_625 + 0.5 * (z * z);
-        let num = (((((c[0] * r + c[1]) * r + c[2]) * r + c[3]) * r + c[4]) * r + c[5]) * z;
-        let den = (((d[0] * r + d[1]) * r + d[2]) * r + d[3]) * r + 1.0;
-        num / den
-    } else {
-        let r = (1.0 - z).sqrt();
-        let num = ((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5];
-        let den = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0;
-        num / den
-    };
-    if x < 0.0 { -y } else { y }
-}
-
-/// Lloyd-Max centroid of cell `i` for a Gaussian source `N(0, sigma^2)` split into
-/// `k` equal-probability cells. `i` is 0-based; the result is signed.
-#[inline]
-pub fn lloyd_max_gaussian_centroid(i: usize, k: usize, sigma: f64) -> f32 {
-    let p = (2.0 * (i as f64 + 1.0) - 1.0) / (2.0 * k as f64); // cell midpoint probability
-    (sigma * erf_inv(2.0 * p - 1.0)) as f32
-}
-
-/// Analytical symmetric INT4 scale: place the outermost centroid at 7·s so the
-/// level grid spans [-8, 7]·s, matching the integer encoder.
-pub fn analytical_int4_scale(row: &[f32]) -> f32 {
-    let n = row.len().max(1) as f64;
-    let mean = row.iter().map(|v| *v as f64).sum::<f64>() / n;
-    let var = row.iter().map(|v| { let d = *v as f64 - mean; d * d }).sum::<f64>() / n;
-    let sigma = var.sqrt().max(1e-12);
-    let top = lloyd_max_gaussian_centroid(7, 8, sigma).abs().max(1e-12);
-    (top / 7.0).max(1e-8)
 }

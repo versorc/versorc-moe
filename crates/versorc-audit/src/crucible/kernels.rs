@@ -1,4 +1,3 @@
-#![allow(deprecated)]
 // ============================================================================
 // VERSORC-AUDIT: SILICON CRUCIBLE — candidate weight codecs and their matvecs
 // License: Apache-2.0
@@ -18,11 +17,12 @@
 // divide by 256, so a 256-weight superblock cannot cover d_model here.
 // ============================================================================
 
-use versorc_core::clifford::{CliffordBinarizedMatrix, CliffordQuantStrategy};
+use versorc_core::archive_legacy::clifford::{CliffordBinarizedMatrix, CliffordQuantStrategy};
 use versorc_core::gguf::matvec::gguf_matvec_in_place;
 use versorc_core::gguf::reader::GgufTensorInfo;
 use versorc_core::math::e8_lattice_decoder::E8LatticeCodebook;
 use versorc_core::math::ip_rht::IpRht;
+#[allow(deprecated)]
 use versorc_core::quant::{quantize_2bit_rows, u2_dot_blocks_w, TwoBitRows};
 
 /// Weights per coded block (16 E8 chunks of 8).
@@ -90,8 +90,12 @@ pub struct Candidate {
     pub rht: Option<IpRht>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Kind {
-    Q4K { info: GgufTensorInfo, raw: Vec<u8> },
+    Q4K {
+        info: GgufTensorInfo,
+        raw: Vec<u8>,
+    },
     E8Sign {
         codes: Vec<u16>,
         scales: Vec<f32>,
@@ -101,8 +105,13 @@ pub enum Kind {
         nibbles: Vec<u8>,
         scales: Vec<f32>,
     },
-    Prod2Bit { rows_data: TwoBitRows },
-    DualRotor { planes: CliffordBinarizedMatrix },
+    #[allow(deprecated)]
+    Prod2Bit {
+        rows_data: TwoBitRows,
+    },
+    DualRotor {
+        planes: CliffordBinarizedMatrix,
+    },
 }
 
 impl Candidate {
@@ -168,6 +177,7 @@ impl Candidate {
                     y[r] = acc;
                 }
             }
+            #[allow(deprecated)]
             Kind::Prod2Bit { rows_data } => {
                 // Use the same SIMD level the production runtime uses, so the Z axis
                 // compares like with like against the Q4_K/Q5_0 AVX2 kernel.
@@ -175,7 +185,7 @@ impl Candidate {
                 let avx2 = is_x86_feature_detected!("avx2");
                 #[cfg(not(target_arch = "x86_64"))]
                 let avx2 = false;
-                let blocks = (self.cols + 31) / 32;
+                let blocks = self.cols.div_ceil(32);
                 let mut xi = vec![0i8; self.cols];
                 let mut xs = vec![1.0f32; blocks];
                 let mut xsum = vec![0i32; blocks];
@@ -186,7 +196,7 @@ impl Candidate {
                 let bp0 = u64s_as_bytes(&rows_data.bitplane_0);
                 let bp1 = u64s_as_bytes(&rows_data.bitplane_1);
                 let mut codes = vec![0u8; self.cols];
-                for r in 0..self.rows {
+                for (r, y_slot) in y.iter_mut().enumerate().take(self.rows) {
                     let w = r * wpr * 8;
                     versorc_core::quant::unpack_2bit_row(
                         &bp0[w..w + wpr * 8],
@@ -195,12 +205,13 @@ impl Candidate {
                         self.cols,
                     );
                     let ws = &rows_data.block_scales[r * wpr..(r + 1) * wpr];
-                    y[r] = u2_dot_blocks_w(&codes, &xi, &xs, &xsum, ws, self.cols, nblocks, avx2);
+                    *y_slot =
+                        u2_dot_blocks_w(&codes, &xi, &xs, &xsum, ws, self.cols, nblocks, avx2);
                 }
             }
             Kind::DualRotor { planes } => {
-                let wpr = (self.cols + 63) / 64;
-                for r in 0..self.rows {
+                let wpr = self.cols.div_ceil(64);
+                for (r, y_slot) in y.iter_mut().enumerate().take(self.rows) {
                     let alpha = planes.row_scales[r];
                     let half = 0.5 * alpha;
                     let b0 = &planes.bitplane_0[r * wpr..(r + 1) * wpr];
@@ -208,11 +219,19 @@ impl Candidate {
                     let mut acc = 0.0f32;
                     for c in 0..self.cols {
                         let bit = c % 64;
-                        let s0 = if (b0[c / 64] >> bit) & 1 == 1 { 1.0 } else { -1.0 };
-                        let s1 = if (b1[c / 64] >> bit) & 1 == 1 { 1.0 } else { -1.0 };
+                        let s0 = if (b0[c / 64] >> bit) & 1 == 1 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let s1 = if (b1[c / 64] >> bit) & 1 == 1 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
                         acc += (s0 * alpha + s1 * half) * x_ref[c];
                     }
-                    y[r] = acc;
+                    *y_slot = acc;
                 }
             }
         }
@@ -248,13 +267,7 @@ pub fn rotate_rows(m: &Mat, seed: u64) -> Mat {
 // ----------------------------------------------------------------------------
 
 /// Q4_K baseline straight from the GGUF bytes (production kernel, no re-encoding).
-pub fn q4k(
-    name: &str,
-    info: GgufTensorInfo,
-    raw: Vec<u8>,
-    rows: usize,
-    cols: usize,
-) -> Candidate {
+pub fn q4k(name: &str, info: GgufTensorInfo, raw: Vec<u8>, rows: usize, cols: usize) -> Candidate {
     let bytes = raw.len();
     Candidate {
         name: name.to_string(),
@@ -314,7 +327,12 @@ pub fn e8_sign(m: &Mat, rotated: bool) -> Candidate {
 
 /// 2-bit-per-coordinate grid (nibble) codec: 4 bytes per 8 weights + block scale.
 pub fn e8_nibble(m: &Mat, rotated: bool) -> Candidate {
-    assert_eq!(m.cols % BLOCK, 0, "nibble path requires cols % {} == 0", BLOCK);
+    assert_eq!(
+        m.cols % BLOCK,
+        0,
+        "nibble path requires cols % {} == 0",
+        BLOCK
+    );
     let blocks = m.cols / BLOCK;
     let mut nibbles = Vec::with_capacity(m.rows * blocks * (BLOCK / 2));
     let mut scales = Vec::with_capacity(m.rows * blocks);
@@ -354,13 +372,19 @@ pub fn e8_nibble(m: &Mat, rotated: bool) -> Candidate {
 }
 
 /// Production 2-bit integer codec with per-64-block scales (what the runtime ships).
+#[allow(deprecated)]
 pub fn prod_2bit(m: &Mat, rotated: bool) -> Candidate {
     let rows_data = quantize_2bit_rows(&m.data, m.rows, m.cols);
     let bytes = rows_data.bitplane_0.len() * 8 * 2
         + rows_data.block_scales.len() * 4
         + rows_data.row_scales.len() * 4;
     Candidate {
-        name: if rotated { "PROD-2bit+RHT" } else { "PROD-2bit" }.to_string(),
+        name: if rotated {
+            "PROD-2bit+RHT"
+        } else {
+            "PROD-2bit"
+        }
+        .to_string(),
         kind: Kind::Prod2Bit { rows_data },
         rows: m.rows,
         cols: m.cols,
@@ -407,7 +431,7 @@ pub fn int8_rows(m: &Mat) -> (Vec<i8>, Vec<f32>) {
 
 /// Applies INT8 rows produced by [`int8_rows`].
 pub fn int8_matvec(q: &[i8], scales: &[f32], cols: usize, x: &[f32], y: &mut [f32]) {
-    let blocks = (cols + 31) / 32;
+    let blocks = cols.div_ceil(32);
     let mut xi = vec![0i8; cols];
     let mut xs = vec![1.0f32; blocks];
     let mut xsum = vec![0i32; blocks];
@@ -418,14 +442,16 @@ pub fn int8_matvec(q: &[i8], scales: &[f32], cols: usize, x: &[f32], y: &mut [f3
     let avx2 = false;
     let rows = y.len();
     for r in 0..rows {
-        y[r] = versorc_core::quant::int8_dot_blocks(
-            unsafe { q.as_ptr().add(r * cols) },
-            &xi,
-            &xs,
-            cols,
-            nblocks,
-            avx2,
-        ) * scales[r];
+        y[r] = unsafe {
+            versorc_core::quant::int8_dot_blocks(
+                q.as_ptr().add(r * cols),
+                &xi,
+                &xs,
+                cols,
+                nblocks,
+                avx2,
+            )
+        } * scales[r];
     }
 }
 

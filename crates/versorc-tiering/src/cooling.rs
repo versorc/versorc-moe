@@ -36,11 +36,19 @@ pub fn probe_host_memory_telemetry() -> HostMemoryTelemetry {
     if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
                     total_dram_bytes = kb * 1024;
                 }
             } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
                     available_dram_bytes = kb * 1024;
                 }
             }
@@ -117,7 +125,12 @@ pub struct ThermalCoolingGovernor {
     current_tick: u64,
 }
 
-fn can_fit_tier(used_bytes: &[u64; 5], budgets: &DeviceTierBudgets, tier: MemoryTier, bytes: u64) -> bool {
+fn can_fit_tier(
+    used_bytes: &[u64; 5],
+    budgets: &DeviceTierBudgets,
+    tier: MemoryTier,
+    bytes: u64,
+) -> bool {
     let used = used_bytes[tier as usize];
     match tier {
         MemoryTier::VramHot => used.saturating_add(bytes) <= budgets.vram_budget_bytes,
@@ -153,19 +166,23 @@ impl ThermalCoolingGovernor {
         let pinned = id.block_kind() == BlockKind::SharedExpert;
 
         // ISO Budget Enforcement at t=0: if initial_tier cannot fit size_bytes, cascade to the highest cooler tier that fits
-        let effective_tier = if can_fit_tier(&self.used_bytes, &self.budgets, initial_tier, size_bytes) {
-            initial_tier
-        } else {
-            let candidates = [
-                MemoryTier::DramWarm,
-                MemoryTier::ZramCool,
-                MemoryTier::NvmeCold,
-            ];
-            candidates
-                .into_iter()
-                .find(|&t| t > initial_tier && can_fit_tier(&self.used_bytes, &self.budgets, t, size_bytes))
-                .unwrap_or(MemoryTier::NvmeCold)
-        };
+        let effective_tier =
+            if can_fit_tier(&self.used_bytes, &self.budgets, initial_tier, size_bytes) {
+                initial_tier
+            } else {
+                let candidates = [
+                    MemoryTier::DramWarm,
+                    MemoryTier::ZramCool,
+                    MemoryTier::NvmeCold,
+                ];
+                candidates
+                    .into_iter()
+                    .find(|&t| {
+                        t > initial_tier
+                            && can_fit_tier(&self.used_bytes, &self.budgets, t, size_bytes)
+                    })
+                    .unwrap_or(MemoryTier::NvmeCold)
+            };
 
         self.used_bytes[effective_tier as usize] =
             self.used_bytes[effective_tier as usize].saturating_add(size_bytes);
@@ -207,12 +224,19 @@ impl ThermalCoolingGovernor {
         }
 
         // 2. Periodic exponential cooling step (integer bit-shift: zero float rounding drift)
-        if self.current_tick % self.half_life_ticks == 0 {
+        if self.current_tick.is_multiple_of(self.half_life_ticks) {
             let ids: Vec<BlockId> = self.entries.keys().copied().collect();
             for id in ids {
                 let (pinned, last_access, size_bytes, tier, mut temp, mut hits) = {
                     let e = self.entries.get(&id).unwrap();
-                    (e.pinned, e.last_access_tick, e.size_bytes, e.tier, e.temperature, e.window_hits)
+                    (
+                        e.pinned,
+                        e.last_access_tick,
+                        e.size_bytes,
+                        e.tier,
+                        e.temperature,
+                        e.window_hits,
+                    )
                 };
                 if pinned {
                     continue;
@@ -240,10 +264,10 @@ impl ThermalCoolingGovernor {
                         MemoryTier::ZramCool,
                         MemoryTier::NvmeCold,
                     ];
-                    if let Some(next_tier) = fallback_chain
-                        .into_iter()
-                        .find(|&t| t >= pref_tier && can_fit_tier(&self.used_bytes, &self.budgets, t, size_bytes))
-                    {
+                    if let Some(next_tier) = fallback_chain.into_iter().find(|&t| {
+                        t >= pref_tier
+                            && can_fit_tier(&self.used_bytes, &self.budgets, t, size_bytes)
+                    }) {
                         let e = self.entries.get_mut(&id).unwrap();
                         e.tier = next_tier;
                         self.used_bytes[tier as usize] =
@@ -264,7 +288,9 @@ impl ThermalCoolingGovernor {
         // 3. Promote hot blocks exceeding `promote_min_hits` or newly activated cold blocks
         for &id in &unique_active {
             let (window_hits, tier, temp, size_bytes) = {
-                let Some(e) = self.entries.get(&id) else { continue };
+                let Some(e) = self.entries.get(&id) else {
+                    continue;
+                };
                 (e.window_hits, e.tier, e.temperature, e.size_bytes)
             };
             if window_hits < self.promote_min_hits {
@@ -274,7 +300,12 @@ impl ThermalCoolingGovernor {
                 MemoryTier::DramWarm if temp >= 140 => Some(MemoryTier::VramHot),
                 MemoryTier::ZramCool if temp >= 51 => Some(MemoryTier::DramWarm),
                 MemoryTier::NvmeCold if temp >= 51 => {
-                    if can_fit_tier(&self.used_bytes, &self.budgets, MemoryTier::DramWarm, size_bytes) {
+                    if can_fit_tier(
+                        &self.used_bytes,
+                        &self.budgets,
+                        MemoryTier::DramWarm,
+                        size_bytes,
+                    ) {
                         Some(MemoryTier::DramWarm)
                     } else {
                         Some(MemoryTier::ZramCool)
@@ -285,12 +316,21 @@ impl ThermalCoolingGovernor {
             };
             if let Some(mut up_tier) = target {
                 // If DramWarm was requested but cannot fit, cascade promotion target to ZramCool
-                if up_tier == MemoryTier::DramWarm && !can_fit_tier(&self.used_bytes, &self.budgets, up_tier, size_bytes) {
-                    if tier == MemoryTier::NvmeCold && can_fit_tier(&self.used_bytes, &self.budgets, MemoryTier::ZramCool, size_bytes) {
-                        up_tier = MemoryTier::ZramCool;
-                    }
+                if up_tier == MemoryTier::DramWarm
+                    && !can_fit_tier(&self.used_bytes, &self.budgets, up_tier, size_bytes)
+                    && tier == MemoryTier::NvmeCold
+                    && can_fit_tier(
+                        &self.used_bytes,
+                        &self.budgets,
+                        MemoryTier::ZramCool,
+                        size_bytes,
+                    )
+                {
+                    up_tier = MemoryTier::ZramCool;
                 }
-                if can_fit_tier(&self.used_bytes, &self.budgets, up_tier, size_bytes) && up_tier != tier {
+                if can_fit_tier(&self.used_bytes, &self.budgets, up_tier, size_bytes)
+                    && up_tier != tier
+                {
                     self.used_bytes[tier as usize] =
                         self.used_bytes[tier as usize].saturating_sub(size_bytes);
                     self.used_bytes[up_tier as usize] =
@@ -317,11 +357,11 @@ impl ThermalCoolingGovernor {
 /// Empirical bandwidths across the heterogeneous strata in GB/s.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareStrataBandwidths {
-    pub vram_gddr6_gbps: f64,    // e.g. 192.0 GB/s for RTX 4050
-    pub host_ddr5_gbps: f64,     // e.g. 50.0 GB/s for Host DDR5 / Radeon 680M UMA
-    pub zram_decomp_gbps: f64,   // e.g. 3.5 GB/s effective LZ4 single-core decompression
-    pub nvme_pcie_gbps: f64,     // e.g. 3.5 GB/s KIOXIA PCIe Gen4
-    pub remote_p2p_gbps: f64,    // e.g. 0.5 GB/s network socket
+    pub vram_gddr6_gbps: f64,  // e.g. 192.0 GB/s for RTX 4050
+    pub host_ddr5_gbps: f64,   // e.g. 50.0 GB/s for Host DDR5 / Radeon 680M UMA
+    pub zram_decomp_gbps: f64, // e.g. 3.5 GB/s effective LZ4 single-core decompression
+    pub nvme_pcie_gbps: f64,   // e.g. 3.5 GB/s KIOXIA PCIe Gen4
+    pub remote_p2p_gbps: f64,  // e.g. 0.5 GB/s network socket
 }
 
 impl Default for HardwareStrataBandwidths {
@@ -432,12 +472,7 @@ impl ElasticTierConsolidationEngine {
 
     /// Computes the Knapsack Utility Density score for a specific block:
     ///   score = (Hits * Bandwidth) / Size
-    pub fn compute_utility_density(
-        &self,
-        hits: u32,
-        size_bytes: u64,
-        tier: MemoryTier,
-    ) -> f64 {
+    pub fn compute_utility_density(&self, hits: u32, size_bytes: u64, tier: MemoryTier) -> f64 {
         if size_bytes == 0 {
             return 0.0;
         }

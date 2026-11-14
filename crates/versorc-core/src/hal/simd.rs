@@ -106,6 +106,11 @@ impl SimdKernelDispatcher {
 
 /// Universal scalar kernel: Evaluates 32 elements using table lookups and integer additions.
 /// Guaranteed ZERO floating-point multiplications or ALU multiplication instructions.
+///
+/// # Safety
+///
+/// Caller must ensure `lut_entries` is readable for 16 elements and `indices_low`,
+/// `indices_high`, and `accumulator` are valid for 32 elements without aliasing.
 #[inline]
 pub unsafe fn maddness_block_scalar(
     lut_entries: *const i8,
@@ -123,6 +128,10 @@ pub unsafe fn maddness_block_scalar(
 }
 
 /// x86_64 AVX2 hardware kernel: Evaluates 32 elements in parallel using VPSHUFB.
+///
+/// # Safety
+///
+/// Requires x86_64 `avx2` support and valid pointers for 16 `lut_entries` and 32 index/accumulator elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn maddness_block_avx2(
@@ -207,8 +216,8 @@ mod tests {
     #[test]
     fn test_scalar_fidelity_against_hardware_dispatch() {
         let mut lut_entries = [0i8; 16];
-        for i in 0..16 {
-            lut_entries[i] = (i as i8 * 3) - 20; // Tests positive and negative table values
+        for (i, slot) in lut_entries.iter_mut().enumerate() {
+            *slot = (i as i8 * 3) - 20; // Tests positive and negative table values
         }
 
         let mut indices_low = [0u8; 32];
@@ -238,7 +247,10 @@ mod tests {
             );
         }
 
-        assert_eq!(scalar_acc, dispatched_acc, "Hardware dispatcher output must match scalar reference exactly");
+        assert_eq!(
+            scalar_acc, dispatched_acc,
+            "Hardware dispatcher output must match scalar reference exactly"
+        );
     }
 
     #[test]

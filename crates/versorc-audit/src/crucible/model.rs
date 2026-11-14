@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use versorc_core::gguf::dequant::dequantize_tensor_chunk_into;
 use versorc_core::gguf::reader::{GgufMetadataValue, GgufMmapTensorReader};
-use versorc_runtime::{rms_norm, GqaAttentionLayer, GqaConfig, KvCache, RoPeTable, VersorCTokenizer};
+use versorc_runtime::{
+    rms_norm, GqaAttentionLayer, GqaConfig, KvCache, RoPeTable, VersorCTokenizer,
+};
 
 /// Fixed prompt corpus for activation capture. Deliberately mixed code + prose so
 /// the captured FFN inputs are not a single distribution.
@@ -261,12 +263,7 @@ impl Model {
         let vocab = self.reader.tensors["token_embd.weight"].dims[1] as usize;
 
         let rope = RoPeTable::new(cfg.head_dim, seq + 8, cfg.rope_theta);
-        let mut kv = KvCache::new(
-            cfg.target_layer + 1,
-            cfg.n_kv_heads,
-            cfg.head_dim,
-            seq + 8,
-        );
+        let mut kv = KvCache::new(cfg.target_layer + 1, cfg.n_kv_heads, cfg.head_dim, seq + 8);
 
         let mut layers: Vec<GqaAttentionLayer> = (0..=cfg.target_layer)
             .map(|l| {
@@ -311,8 +308,8 @@ impl Model {
         let mut act = vec![0.0f32; d_ff];
 
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(seq);
-        for pos in 0..seq {
-            let tid = ids[pos] as usize;
+        for (pos, &id) in ids.iter().enumerate() {
+            let tid = id as usize;
             if tid >= vocab {
                 return Err(format!("token id {} outside vocabulary {}", tid, vocab));
             }
@@ -321,7 +318,14 @@ impl Model {
             for l in 0..cfg.target_layer {
                 rms_norm(&hid, &attn_norm_w[l], cfg.eps, &mut norm);
                 attn.iter_mut().for_each(|v| *v = 0.0);
-                layers[l].forward(&norm, pos, &rope, &mut kv.layers[l], &self.reader, &mut attn)?;
+                layers[l].forward(
+                    &norm,
+                    pos,
+                    &rope,
+                    &mut kv.layers[l],
+                    &self.reader,
+                    &mut attn,
+                )?;
                 for i in 0..d {
                     hid[i] += attn[i];
                 }
@@ -415,8 +419,8 @@ pub fn load_cached_inputs(dir: &Path, n: usize, d: usize) -> Option<Vec<Vec<f32>
     let mut out = Vec::with_capacity(n);
     for chunk in body.chunks_exact(d * 4) {
         let mut v = Vec::with_capacity(d);
-        for c in chunk.chunks_exact(4) {
-            v.push(f32::from_le_bytes(c.try_into().ok()?));
+        for c in chunk.as_chunks::<4>().0 {
+            v.push(f32::from_le_bytes(*c));
         }
         out.push(v);
     }
@@ -450,8 +454,8 @@ pub fn store_cached_inputs(dir: &Path, inputs: &[Vec<f32>]) -> std::io::Result<(
 /// the caller must surface `CaptureSource::Synthetic` in the report.
 pub fn synthetic_inputs(n: usize, d: usize) -> Vec<Vec<f32>> {
     use rand::Rng;
-    use rand_chacha::ChaCha8Rng;
     use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
     let mut rng = ChaCha8Rng::seed_from_u64(super::SYNTHETIC_INPUT_SEED);
     (0..n)
         .map(|_| (0..d).map(|_| rng.gen_range(-1.5f32..1.5f32)).collect())

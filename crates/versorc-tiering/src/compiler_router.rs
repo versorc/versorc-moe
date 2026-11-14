@@ -104,7 +104,10 @@ pub struct IntelligentTopologyCompiler {
 
 impl IntelligentTopologyCompiler {
     /// Constructs a compiler instance from discovered cache topology and measured unit costs.
-    pub fn new(topo: crate::cache_topo::CpuCacheTopology, unit_costs: Vec<CalibratedUnitCost>) -> Self {
+    pub fn new(
+        topo: crate::cache_topo::CpuCacheTopology,
+        unit_costs: Vec<CalibratedUnitCost>,
+    ) -> Self {
         let l2_tile_rows = topo.optimal_l2_tile_rows(2048, 1); // 1 byte per weight approx for Q4_K
         Self {
             l1d_bytes: topo.l1d_bytes_per_core,

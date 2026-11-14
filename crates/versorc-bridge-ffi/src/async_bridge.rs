@@ -46,7 +46,11 @@ impl AsyncExecutionCoordinator {
             gpu_sync_flag: AtomicU32::new(Self::STATE_IDLE),
             cpu_sync_flag: AtomicU32::new(Self::STATE_IDLE),
             active_layer: 0,
-            max_spin_cycles: if max_spin_cycles == 0 { 100_000 } else { max_spin_cycles },
+            max_spin_cycles: if max_spin_cycles == 0 {
+                100_000
+            } else {
+                max_spin_cycles
+            },
             y_hot_ptr: std::ptr::null_mut(),
             y_cold_ptr: std::ptr::null_mut(),
             y_out_ptr: std::ptr::null_mut(),
@@ -56,12 +60,7 @@ impl AsyncExecutionCoordinator {
     }
 
     /// Sets the active host/device pinned output buffers.
-    pub fn set_buffers(
-        &mut self,
-        y_hot: *mut f32,
-        y_cold: *mut f32,
-        y_out: *mut f32,
-    ) {
+    pub fn set_buffers(&mut self, y_hot: *mut f32, y_cold: *mut f32, y_out: *mut f32) {
         self.y_hot_ptr = y_hot;
         self.y_cold_ptr = y_cold;
         self.y_out_ptr = y_out;
@@ -70,20 +69,24 @@ impl AsyncExecutionCoordinator {
     /// Signals from GPU host callback or interrupt that hot computation is complete.
     #[inline(always)]
     pub fn signal_gpu_done(&self) {
-        self.gpu_sync_flag.store(Self::STATE_DONE, Ordering::Release);
+        self.gpu_sync_flag
+            .store(Self::STATE_DONE, Ordering::Release);
     }
 
     /// Signals that CPU cold cluster evaluation is complete.
     #[inline(always)]
     pub fn signal_cpu_done(&self) {
-        self.cpu_sync_flag.store(Self::STATE_DONE, Ordering::Release);
+        self.cpu_sync_flag
+            .store(Self::STATE_DONE, Ordering::Release);
     }
 
     /// Resets the sync flags for the next layer.
     #[inline(always)]
     pub fn reset(&self, layer: u32) {
-        self.gpu_sync_flag.store(Self::STATE_IDLE, Ordering::Release);
-        self.cpu_sync_flag.store(Self::STATE_IDLE, Ordering::Release);
+        self.gpu_sync_flag
+            .store(Self::STATE_IDLE, Ordering::Release);
+        self.cpu_sync_flag
+            .store(Self::STATE_IDLE, Ordering::Release);
         unsafe {
             let mut_self = self as *const Self as *mut Self;
             (*mut_self).active_layer = layer;
@@ -103,8 +106,10 @@ impl AsyncExecutionCoordinator {
         FHot: FnOnce(),
         FCold: FnOnce(),
     {
-        self.gpu_sync_flag.store(Self::STATE_ACTIVE, Ordering::Release);
-        self.cpu_sync_flag.store(Self::STATE_ACTIVE, Ordering::Release);
+        self.gpu_sync_flag
+            .store(Self::STATE_ACTIVE, Ordering::Release);
+        self.cpu_sync_flag
+            .store(Self::STATE_ACTIVE, Ordering::Release);
 
         // 1. Enqueue non-blocking GPU hot kernel
         dispatch_gpu_hot();
@@ -129,8 +134,12 @@ impl AsyncExecutionCoordinator {
             }
             if spins > hard_timeout_spins {
                 // Hardware Watchdog Triggered: prevent CPU thread hang and thermal throttling
-                self.gpu_sync_flag.store(Self::STATE_ABORTED, Ordering::Release);
-                eprintln!("[VERSORC WATCHDOG] GPU kernel timeout (> {} spins); aborting spin-fence.", spins);
+                self.gpu_sync_flag
+                    .store(Self::STATE_ABORTED, Ordering::Release);
+                eprintln!(
+                    "[VERSORC WATCHDOG] GPU kernel timeout (> {} spins); aborting spin-fence.",
+                    spins
+                );
                 break;
             }
         }
@@ -141,6 +150,10 @@ impl AsyncExecutionCoordinator {
 
     /// Reconciles residuals: y_out = y_hot + y_cold.
     /// Uses 256-bit AVX2 vector additions when available on x86-64.
+    ///
+    /// # Safety
+    /// `y_hot_ptr`, `y_cold_ptr`, and `y_out_ptr` (when non-null) must point to
+    /// valid `f32` buffers of at least `self.d_model` elements.
     pub unsafe fn reconcile_residuals(&self) {
         if self.y_hot_ptr.is_null() || self.y_cold_ptr.is_null() || self.y_out_ptr.is_null() {
             return;
@@ -176,6 +189,10 @@ impl AsyncExecutionCoordinator {
 // C-ABI Exported Entrypoints for Symbiotic Host Runtimes (e.g. llama.cpp)
 // ----------------------------------------------------------------------------
 
+/// Allocates a new heap-pinned [`AsyncExecutionCoordinator`].
+///
+/// # Safety
+/// The returned pointer must eventually be released via [`versorc_async_coordinator_free`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_async_coordinator_create(
     d_model: u32,
@@ -190,6 +207,11 @@ pub unsafe extern "C" fn versorc_async_coordinator_create(
     )))
 }
 
+/// Frees an [`AsyncExecutionCoordinator`] allocated by [`versorc_async_coordinator_create`].
+///
+/// # Safety
+/// `coord` must be null or a valid pointer previously returned by [`versorc_async_coordinator_create`]
+/// and not previously freed.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_async_coordinator_free(
     coord: *mut AsyncExecutionCoordinator,
@@ -201,6 +223,10 @@ pub unsafe extern "C" fn versorc_async_coordinator_free(
     0
 }
 
+/// Signals GPU stratum completion to a coordinator instance.
+///
+/// # Safety
+/// `coord` must be null or point to a valid [`AsyncExecutionCoordinator`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_async_signal_gpu_done(
     coord: *mut AsyncExecutionCoordinator,
@@ -212,10 +238,12 @@ pub unsafe extern "C" fn versorc_async_signal_gpu_done(
     0
 }
 
+/// Triggers residual reconciliation across registered buffers.
+///
+/// # Safety
+/// `coord` must be null or point to a valid [`AsyncExecutionCoordinator`] with valid registered pointers.
 #[no_mangle]
-pub unsafe extern "C" fn versorc_async_reconcile(
-    coord: *mut AsyncExecutionCoordinator,
-) -> i32 {
+pub unsafe extern "C" fn versorc_async_reconcile(coord: *mut AsyncExecutionCoordinator) -> i32 {
     if coord.is_null() {
         return -1;
     }
@@ -242,7 +270,11 @@ mod tests {
         let mut cold_buf = vec![2.5f32; d_model];
         let mut out_buf = vec![0.0f32; d_model];
 
-        coord.set_buffers(hot_buf.as_mut_ptr(), cold_buf.as_mut_ptr(), out_buf.as_mut_ptr());
+        coord.set_buffers(
+            hot_buf.as_mut_ptr(),
+            cold_buf.as_mut_ptr(),
+            out_buf.as_mut_ptr(),
+        );
 
         // Simulated GPU completion for the spin-fence unit test (no device involved).
         let coord_ptr = &coord as *const AsyncExecutionCoordinator as usize;

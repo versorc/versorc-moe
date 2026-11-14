@@ -9,8 +9,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 use versorc_tiering::{
-    vram_ash::DualGpuVulkanContext,
-    vram_kv_cache::VramKvCacheAttentionPipeline,
+    vram_ash::DualGpuVulkanContext, vram_kv_cache::VramKvCacheAttentionPipeline,
 };
 
 #[derive(Debug, Clone)]
@@ -69,7 +68,10 @@ pub fn run_audit_15_vulkan_flash_attention() -> Result<VulkanFlashAttentionAudit
     // ------------------------------------------------------------------------
     // STAGE 1: Store Multi-Token KV History in VRAM
     // ------------------------------------------------------------------------
-    println!("\x1b[1m── Stage 1: KV-Cache Multi-Step Population (T={} tokens) ──\x1b[0m", test_pos + 1);
+    println!(
+        "\x1b[1m── Stage 1: KV-Cache Multi-Step Population (T={} tokens) ──\x1b[0m",
+        test_pos + 1
+    );
 
     let mut cpu_k_history = Vec::new();
     let mut cpu_v_history = Vec::new();
@@ -91,17 +93,23 @@ pub fn run_audit_15_vulkan_flash_attention() -> Result<VulkanFlashAttentionAudit
     }
     let total_store_us = t_store_start.elapsed().as_secs_f64() * 1_000_000.0;
     let kv_store_latency_us = total_store_us / (test_pos + 1) as f64;
-    println!("  * KV Store Latency:        {:.2} µs/token", kv_store_latency_us);
+    println!(
+        "  * KV Store Latency:        {:.2} µs/token",
+        kv_store_latency_us
+    );
 
     // ------------------------------------------------------------------------
     // STAGE 2: Query Generation & CPU Reference Computation
     // ------------------------------------------------------------------------
-    println!("\x1b[1m── Stage 2: FlashAttention SDPA Numerical Parity (d_model={}) ──\x1b[0m", d_model);
+    println!(
+        "\x1b[1m── Stage 2: FlashAttention SDPA Numerical Parity (d_model={}) ──\x1b[0m",
+        d_model
+    );
 
     let mut q = vec![0.0f32; d_model];
-    for i in 0..d_model {
+    for (i, slot) in q.iter_mut().enumerate() {
         let ph = i as f32 * 0.029 + 1.11;
-        q[i] = (ph.sin() * 2.2) + ((ph * 0.5).cos() * 0.9);
+        *slot = (ph.sin() * 2.2) + ((ph * 0.5).cos() * 0.9);
     }
 
     // CPU SDPA Reference
@@ -172,16 +180,27 @@ pub fn run_audit_15_vulkan_flash_attention() -> Result<VulkanFlashAttentionAudit
 
     println!("  * SDPA Max Absolute Error:     {:.2e}", max_err);
     println!("  * SDPA Mean Absolute Error:    {:.2e}", mean_err);
-    println!("  * SDPA Dispatch Latency:       {:.2} µs/dispatch", sdpa_latency_us);
+    println!(
+        "  * SDPA Dispatch Latency:       {:.2} µs/dispatch",
+        sdpa_latency_us
+    );
     println!(
         "  * FlashAttention Parity Status:{}",
-        if sdpa_passed { " \x1b[32m[PASS]\x1b[0m" } else { " \x1b[31m[FAIL]\x1b[0m" }
+        if sdpa_passed {
+            " \x1b[32m[PASS]\x1b[0m"
+        } else {
+            " \x1b[31m[FAIL]\x1b[0m"
+        }
     );
 
     let all_passed = sdpa_passed;
     println!(
         "\n\x1b[1m=== AUDIT 15 OVERALL RESULT: {} ===\x1b[0m\n",
-        if all_passed { "\x1b[32mFLASHATTENTION VRAM PARITY VERIFIED (100% PARITY)\x1b[0m" } else { "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m" }
+        if all_passed {
+            "\x1b[32mFLASHATTENTION VRAM PARITY VERIFIED (100% PARITY)\x1b[0m"
+        } else {
+            "\x1b[31mPARITY REGRESSION DETECTED\x1b[0m"
+        }
     );
 
     Ok(VulkanFlashAttentionAuditReport {

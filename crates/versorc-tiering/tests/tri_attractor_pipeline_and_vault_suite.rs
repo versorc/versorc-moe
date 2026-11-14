@@ -90,8 +90,7 @@ fn test_heterogeneous_coordinator_tri_attractor_layer_forward() {
     let num_layers = 2;
     let experts_per_layer = 8;
 
-    let coord_res =
-        HeterogeneousMoECoordinator::init(0.75, d_model, num_layers, experts_per_layer);
+    let coord_res = HeterogeneousMoECoordinator::init(0.75, d_model, num_layers, experts_per_layer);
     assert!(
         coord_res.is_ok(),
         "Failed to init HeterogeneousMoECoordinator: {:?}",
@@ -143,7 +142,9 @@ fn test_heterogeneous_coordinator_tri_attractor_layer_forward() {
         .unwrap();
 
     // Input activation x and diverse pseudo-random weights (no uniform mock constants)
-    let x: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let x: Vec<f32> = (0..d_model)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        .collect();
     let w0: Vec<f32> = (0..d_model * d_model)
         .map(|i| ((i as f32) * 0.0071).cos() * 0.001)
         .collect();
@@ -198,7 +199,8 @@ fn test_vulkan_vrc_asym64_gemv_parity_against_cpu_avx2() {
     let dual_ctx_res = DualGpuVulkanContext::init(0.75);
     if let Ok(dual_ctx) = dual_ctx_res {
         if let Some(ref dgpu) = dual_ctx.dgpu {
-            let pipe = VulkanTriAttractorPipeline::create(Arc::clone(dgpu)).expect("pipeline creation failed");
+            let pipe = VulkanTriAttractorPipeline::create(Arc::clone(dgpu))
+                .expect("pipeline creation failed");
 
             let d_model = 2048;
             let n_rows = 1024;
@@ -207,10 +209,13 @@ fn test_vulkan_vrc_asym64_gemv_parity_against_cpu_avx2() {
             let raw_weights: Vec<f32> = (0..n_rows * d_model)
                 .map(|i| ((i as f32) * 0.0031).sin() * 0.2)
                 .collect();
-            let x: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.017).cos() * 0.5).collect();
+            let x: Vec<f32> = (0..d_model)
+                .map(|i| ((i as f32) * 0.017).cos() * 0.5)
+                .collect();
 
             // Quantize to VrcAsym64 (36 bytes per 64 weights)
-            let q_bytes = versorc_core::gguf::quantize_asym64(&raw_weights).expect("quantization failed");
+            let q_bytes =
+                versorc_core::gguf::quantize_asym64(&raw_weights).expect("quantization failed");
 
             // Compute CPU AVX2 reference
             let mut cpu_out = vec![0.0f32; n_rows];
@@ -282,12 +287,18 @@ fn test_vulkan_full_device_local_vram_allocation_for_moe_arena() {
                 res.err()
             );
             let (buf, mem, ptr_opt) = res.unwrap();
-            assert!(ptr_opt.is_none(), "Pure DEVICE_LOCAL should not be host-mapped");
+            assert!(
+                ptr_opt.is_none(),
+                "Pure DEVICE_LOCAL should not be host-mapped"
+            );
             unsafe {
                 dgpu.device.destroy_buffer(buf, None);
                 dgpu.device.free_memory(mem, None);
             }
-            println!("Successfully allocated and freed 3.6 GB pure DEVICE_LOCAL VRAM on {}", dgpu.device_name);
+            println!(
+                "Successfully allocated and freed 3.6 GB pure DEVICE_LOCAL VRAM on {}",
+                dgpu.device_name
+            );
         }
     }
 }

@@ -86,13 +86,28 @@ fn test_endpoint_probe_streaming_wire_protocol_and_metrics() {
     let metrics = run_endpoint_probe(&cfg).expect("probe execution");
     assert!(metrics.is_online, "Server must report online");
     assert_eq!(metrics.http_status, 200, "HTTP status must be 200");
-    assert_eq!(metrics.model_id, "olmoe-1b-7b-test", "Model ID must match discovery");
-    assert!(metrics.ttft_ms > 0.0, "TTFT must be positive: got {:.2} ms", metrics.ttft_ms);
+    assert_eq!(
+        metrics.model_id, "olmoe-1b-7b-test",
+        "Model ID must match discovery"
+    );
+    assert!(
+        metrics.ttft_ms > 0.0,
+        "TTFT must be positive: got {:.2} ms",
+        metrics.ttft_ms
+    );
     assert_eq!(metrics.completion_tokens, 5, "Expected exactly 5 tokens");
-    assert!(metrics.tokens_per_sec > 0.0, "tok/s must be positive: got {:.2}", metrics.tokens_per_sec);
+    assert!(
+        metrics.tokens_per_sec > 0.0,
+        "tok/s must be positive: got {:.2}",
+        metrics.tokens_per_sec
+    );
     assert!(metrics.stream_protocol_ok, "Must receive data: [DONE]");
     assert_eq!(metrics.sample_text, "Hello world from VersorC!");
-    assert!(metrics.mean_itl_ms >= 5.0, "Expected ITL reflecting ~10ms per token, got {:.2} ms", metrics.mean_itl_ms);
+    assert!(
+        metrics.mean_itl_ms >= 5.0,
+        "Expected ITL reflecting ~10ms per token, got {:.2} ms",
+        metrics.mean_itl_ms
+    );
 
     let _ = server_thread.join();
 }

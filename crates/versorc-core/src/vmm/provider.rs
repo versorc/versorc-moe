@@ -5,9 +5,9 @@
 // Strict W^X Compliance (PROT_READ | PROT_WRITE, NEVER PROT_EXEC)
 // ============================================================================
 
+use crate::vmm::VmmError;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::sync::Arc;
-use crate::vmm::VmmError;
 
 /// Operating System hardware advice flags for memory optimization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,9 +23,17 @@ pub enum MemoryAllocationAdvice {
 pub trait VirtualMemoryProvider: Send + Sync {
     /// Reserves contiguous virtual address space without allocating physical RAM frames.
     /// Returns a base pointer aligned to at least the system page size (or 64 bytes).
+    ///
+    /// # Safety
+    ///
+    /// Returns a raw OS virtual address range; caller must commit before dereferencing and release exactly once.
     unsafe fn reserve(&self, size: usize) -> Result<*mut u8, VmmError>;
 
     /// Commits physical RAM pages on demand with strict W^X permissions (Read/Write, NEVER Exec).
+    ///
+    /// # Safety
+    ///
+    /// `ptr..ptr+size` must belong to an active reservation from [`Self::reserve`].
     unsafe fn commit(
         &self,
         ptr: *mut u8,
@@ -34,9 +42,17 @@ pub trait VirtualMemoryProvider: Send + Sync {
     ) -> Result<(), VmmError>;
 
     /// Decommits physical RAM frames back to the OS without tearing down the virtual address reservation.
+    ///
+    /// # Safety
+    ///
+    /// `ptr..ptr+size` must be an active reserved range and not concurrently accessed after decommit.
     unsafe fn decommit(&self, ptr: *mut u8, size: usize) -> Result<(), VmmError>;
 
     /// Releases the contiguous virtual address reservation completely.
+    ///
+    /// # Safety
+    ///
+    /// `ptr..ptr+size` must match an active reservation with no remaining live references.
     unsafe fn release(&self, ptr: *mut u8, size: usize) -> Result<(), VmmError>;
 
     /// System page size or minimum allocation granularity in bytes.
@@ -244,7 +260,9 @@ mod tests {
             let ptr = provider.reserve(size).expect("Reserve failed");
             assert_eq!(ptr as usize % 64, 0, "Address must be 64-byte aligned");
 
-            provider.commit(ptr, size, MemoryAllocationAdvice::Standard).expect("Commit failed");
+            provider
+                .commit(ptr, size, MemoryAllocationAdvice::Standard)
+                .expect("Commit failed");
 
             // Write and read
             *ptr = 123;
@@ -268,7 +286,8 @@ mod tests {
             let ptr = provider.reserve(size).expect("Linux mmap failed");
             assert_eq!(ptr as usize % 4096, 0);
 
-            provider.commit(ptr, size, MemoryAllocationAdvice::TransparentHugePages2Mb)
+            provider
+                .commit(ptr, size, MemoryAllocationAdvice::TransparentHugePages2Mb)
                 .expect("Linux commit with HugePages failed");
 
             *ptr = 42;

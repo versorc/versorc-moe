@@ -1,8 +1,8 @@
+use std::io::{self, Write};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
-use sysinfo::{System, ProcessRefreshKind, Components};
-use std::io::{self, Write};
+use sysinfo::{Components, ProcessRefreshKind, System};
 
 const CYAN: &str = "\x1b[38;2;0;225;255m";
 #[allow(dead_code)]
@@ -84,7 +84,10 @@ fn main() {
         let mut gpu_power = 0.0f64;
 
         if let Ok(out) = Command::new("nvidia-smi")
-            .args(["--query-gpu=temperature.gpu,utilization.gpu,power.draw", "--format=csv,noheader,nounits"])
+            .args([
+                "--query-gpu=temperature.gpu,utilization.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ])
             .output()
         {
             let txt = String::from_utf8_lossy(&out.stdout);
@@ -119,7 +122,7 @@ fn main() {
 
         // HEADER
         println!("{}┌{}┐{}", CYAN, "─".repeat(inner), RESET);
-        
+
         let title = format!("{}VERSORC SYSTEMS ENGINE COCKPIT [cc]{}", BOLD, RESET);
         let cpu_brand = sys
             .cpus()
@@ -138,35 +141,121 @@ fn main() {
         let hardware = format!("{}{} + {}{}", GRAY, cpu_brand, gpu_name, RESET);
         let t_len = visible_len(&title);
         let h_len = visible_len(&hardware);
-        let space = if inner > (t_len + h_len + 2) { inner - t_len - h_len - 2 } else { 0 };
-        println!("{}│{} {}{}{} {}│{}", CYAN, RESET, title, " ".repeat(space), hardware, CYAN, RESET);
-        
+        let space = if inner > (t_len + h_len + 2) {
+            inner - t_len - h_len - 2
+        } else {
+            0
+        };
+        println!(
+            "{}│{} {}{}{} {}│{}",
+            CYAN,
+            RESET,
+            title,
+            " ".repeat(space),
+            hardware,
+            CYAN,
+            RESET
+        );
+
         let half = (inner - 1) / 2;
-        println!("{}├{}┬{}┤{}", CYAN, "─".repeat(half), "─".repeat(inner - half - 1), RESET);
-        
+        println!(
+            "{}├{}┬{}┤{}",
+            CYAN,
+            "─".repeat(half),
+            "─".repeat(inner - half - 1),
+            RESET
+        );
+
         let h_left = format!("{}AMD CPU HWMON (REAL){}", BOLD, RESET);
         let h_right = format!("{}NVIDIA GPU (nvidia-smi){}", BOLD, RESET);
-        println!("{}│{} {} {}│{} {} {}│{}", CYAN, RESET, pad(&h_left, half - 2), CYAN, RESET, pad(&h_right, inner - half - 3), CYAN, RESET);
-        
+        println!(
+            "{}│{} {} {}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&h_left, half - 2),
+            CYAN,
+            RESET,
+            pad(&h_right, inner - half - 3),
+            CYAN,
+            RESET
+        );
+
         let l1 = match cpu_temp {
             Some(t) => format!("* Sensor Temp: {}{:>5.1} C{}", cpu_temp_color, t, RESET),
             None => format!("* Sensor Temp: {}  N/A{}", cpu_temp_color, RESET),
         };
         let r1 = format!("* Real Temp  : {}{:2.0} C{}", CYAN, gpu_temp, RESET);
-        println!("{}│{} {} {}│{} {} {}│{}", CYAN, RESET, pad(&l1, half - 2), CYAN, RESET, pad(&r1, inner - half - 3), CYAN, RESET);
-        
-        let l2 = format!("* Core Usage : {}{} {:5.1}%{}", GREEN, draw_bar(cpu_pct as f64, 12), cpu_pct, RESET);
-        let r2 = format!("* Real Load  : {}{} {:3.0}%{}", CYAN, draw_bar(gpu_util, 12), gpu_util, RESET);
-        println!("{}│{} {} {}│{} {} {}│{}", CYAN, RESET, pad(&l2, half - 2), CYAN, RESET, pad(&r2, inner - half - 3), CYAN, RESET);
-        
-        let l3 = format!("* Governor   : {}{}{}", diastole_color, pad(diastole_txt, 19), RESET);
+        println!(
+            "{}│{} {} {}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&l1, half - 2),
+            CYAN,
+            RESET,
+            pad(&r1, inner - half - 3),
+            CYAN,
+            RESET
+        );
+
+        let l2 = format!(
+            "* Core Usage : {}{} {:5.1}%{}",
+            GREEN,
+            draw_bar(cpu_pct as f64, 12),
+            cpu_pct,
+            RESET
+        );
+        let r2 = format!(
+            "* Real Load  : {}{} {:3.0}%{}",
+            CYAN,
+            draw_bar(gpu_util, 12),
+            gpu_util,
+            RESET
+        );
+        println!(
+            "{}│{} {} {}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&l2, half - 2),
+            CYAN,
+            RESET,
+            pad(&r2, inner - half - 3),
+            CYAN,
+            RESET
+        );
+
+        let l3 = format!(
+            "* Governor   : {}{}{}",
+            diastole_color,
+            pad(diastole_txt, 19),
+            RESET
+        );
         let r3 = format!("* Power Draw : {}{:6.2} Watts{}", PURPLE, gpu_power, RESET);
-        println!("{}│{} {} {}│{} {} {}│{}", CYAN, RESET, pad(&l3, half - 2), CYAN, RESET, pad(&r3, inner - half - 3), CYAN, RESET);
-        
+        println!(
+            "{}│{} {} {}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&l3, half - 2),
+            CYAN,
+            RESET,
+            pad(&r3, inner - half - 3),
+            CYAN,
+            RESET
+        );
+
         println!("{}├{}┤{}", CYAN, "─".repeat(inner), RESET);
-        
-        let d_title = format!("{}POSIX ZERO-COPY IPC CHANNEL (/dev/shm/versorc_ipc_v1){}", BOLD, RESET);
-        println!("{}│{} {} {}│{}", CYAN, RESET, pad(&d_title, inner - 2), CYAN, RESET);
+
+        let d_title = format!(
+            "{}POSIX ZERO-COPY IPC CHANNEL (/dev/shm/versorc_ipc_v1){}",
+            BOLD, RESET
+        );
+        println!(
+            "{}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&d_title, inner - 2),
+            CYAN,
+            RESET
+        );
         let shm_exists = std::path::Path::new("/dev/shm/versorc_ipc_v1").exists();
         let d_status = if shm_exists {
             format!(
@@ -176,26 +265,66 @@ fn main() {
         } else {
             format!(
                 "* MPMC Channel: {}ABSENT (/dev/shm/versorc_ipc_v1 missing){}",
-                YELLOW,
-                RESET
+                YELLOW, RESET
             )
         };
-        println!("{}│{} {} {}│{}", CYAN, RESET, pad(&d_status, inner - 2), CYAN, RESET);
-        
+        println!(
+            "{}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&d_status, inner - 2),
+            CYAN,
+            RESET
+        );
+
         println!("{}├{}┤{}", CYAN, "─".repeat(inner), RESET);
-        
+
         let p_title = format!("{}REAL PROCESS MATRIX AND VmRSS RAM (TOP){}", BOLD, RESET);
-        println!("{}│{} {} {}│{}", CYAN, RESET, pad(&p_title, inner - 2), CYAN, RESET);
-        
-        let cols = format!("{:<8} | {:<18} | {:<20} | Real RAM", "PID", "Process", "Processor Domain");
-        println!("{}│{} {} {}│{}", CYAN, RESET, pad(&cols, inner - 2), CYAN, RESET);
-        
-        let div_cols = format!("{}+{}+{}+{}", "─".repeat(9), "─".repeat(20), "─".repeat(22), "─".repeat(16));
-        println!("{}│{} {} {}│{}", CYAN, RESET, pad(&div_cols, inner - 2), CYAN, RESET);
-        
+        println!(
+            "{}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&p_title, inner - 2),
+            CYAN,
+            RESET
+        );
+
+        let cols = format!(
+            "{:<8} | {:<18} | {:<20} | Real RAM",
+            "PID", "Process", "Processor Domain"
+        );
+        println!(
+            "{}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&cols, inner - 2),
+            CYAN,
+            RESET
+        );
+
+        let div_cols = format!(
+            "{}+{}+{}+{}",
+            "─".repeat(9),
+            "─".repeat(20),
+            "─".repeat(22),
+            "─".repeat(16)
+        );
+        println!(
+            "{}│{} {} {}│{}",
+            CYAN,
+            RESET,
+            pad(&div_cols, inner - 2),
+            CYAN,
+            RESET
+        );
+
         let mut proc_list: Vec<_> = sys.processes().values().collect();
-        proc_list.sort_by(|a, b| b.cpu_usage().partial_cmp(&a.cpu_usage()).unwrap_or(std::cmp::Ordering::Equal));
-        
+        proc_list.sort_by(|a, b| {
+            b.cpu_usage()
+                .partial_cmp(&a.cpu_usage())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
         let mut count = 0;
         for p in proc_list {
             let name = p.name();
@@ -203,28 +332,55 @@ fn main() {
             if name_lower == "systemd" || name_lower == "kthreadd" || name_lower == "idle" {
                 continue;
             }
-            if count >= 6 { break; }
-            
+            if count >= 6 {
+                break;
+            }
+
             let mut domain = "CPU PRIMARY";
             let mut d_color = GREEN;
-            
-            if name_lower.contains("chrome") || name_lower.contains("firefox") || name_lower.contains("xorg") || name_lower.contains("gnome-shell") || name_lower.contains("wayland") || name_lower.contains("alacritty") {
+
+            if name_lower.contains("chrome")
+                || name_lower.contains("firefox")
+                || name_lower.contains("xorg")
+                || name_lower.contains("gnome-shell")
+                || name_lower.contains("wayland")
+                || name_lower.contains("alacritty")
+            {
                 domain = "GPU OMNI";
                 d_color = YELLOW;
             } else if name_lower.contains("versorc") {
                 domain = "HYBRID";
                 d_color = CYAN;
             }
-            
+
             let mem_mb = p.memory() as f64 / (1024.0 * 1024.0);
-            let p_name = if name.chars().count() > 18 { name.chars().take(18).collect::<String>() } else { name.to_string() };
-            
-            let row = format!("{:<8} | {:<18} | {}{:<20}{} | {:6.1} MB VmRSS", p.pid(), p_name, d_color, domain, RESET, mem_mb);
-            println!("{}│{} {} {}│{}", CYAN, RESET, pad(&row, inner - 2), CYAN, RESET);
-            
+            let p_name = if name.chars().count() > 18 {
+                name.chars().take(18).collect::<String>()
+            } else {
+                name.to_string()
+            };
+
+            let row = format!(
+                "{:<8} | {:<18} | {}{:<20}{} | {:6.1} MB VmRSS",
+                p.pid(),
+                p_name,
+                d_color,
+                domain,
+                RESET,
+                mem_mb
+            );
+            println!(
+                "{}│{} {} {}│{}",
+                CYAN,
+                RESET,
+                pad(&row, inner - 2),
+                CYAN,
+                RESET
+            );
+
             count += 1;
         }
-        
+
         println!("{}└{}┘{}", CYAN, "─".repeat(inner), RESET);
         print!(" {}[cc]{} Live Telemetry (Rust/sysinfo/nvidia-smi). Rate: 0.5Hz. {}Ctrl+C{} to exit.\x1b[K\r", BOLD, RESET, RED, RESET);
         let _ = io::stdout().flush();

@@ -12,7 +12,9 @@ const GGUF: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf
 const OUT: &str = "../../target/moe_gate1";
 
 fn lcg(seed: &mut u64) -> f32 {
-    *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     ((*seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
 }
 
@@ -25,9 +27,13 @@ fn router_matches_independent_reference() {
     std::fs::create_dir_all(OUT).unwrap();
     let r = GgufMmapTensorReader::open(GGUF).expect("open gguf");
     let arch = r.get_architecture().unwrap_or_default();
-    let d_model = r.get_u32_meta(&format!("{}.embedding_length", arch)).unwrap() as usize;
+    let d_model = r
+        .get_u32_meta(&format!("{}.embedding_length", arch))
+        .unwrap() as usize;
     let n_experts = r.get_u32_meta(&format!("{}.expert_count", arch)).unwrap() as usize;
-    let top_k = r.get_u32_meta(&format!("{}.expert_used_count", arch)).unwrap() as usize;
+    let top_k = r
+        .get_u32_meta(&format!("{}.expert_used_count", arch))
+        .unwrap() as usize;
     let n_layers = r.get_u32_meta(&format!("{}.block_count", arch)).unwrap() as usize;
 
     // 8 deterministic input vectors
@@ -37,10 +43,8 @@ fn router_matches_independent_reference() {
         .collect();
     let mut xf = std::fs::File::create(format!("{OUT}/inputs.f32")).unwrap();
     for x in &xs {
-        xf.write_all(unsafe {
-            std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4)
-        })
-        .unwrap();
+        xf.write_all(unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x.len() * 4) })
+            .unwrap();
     }
 
     let mut out = std::fs::File::create(format!("{OUT}/rust.jsonl")).unwrap();
@@ -53,15 +57,18 @@ fn router_matches_independent_reference() {
         let raw = r.get_tensor_data(&name).expect("router bytes");
         // dump this layer's router matrix verbatim for the reference implementation
         std::fs::write(format!("{OUT}/router_{layer:02}.f32"), raw).unwrap();
-        let rows: &[f32] = unsafe {
-            std::slice::from_raw_parts(raw.as_ptr() as *const f32, n_experts * d_model)
-        };
+        let rows: &[f32] =
+            unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, n_experts * d_model) };
         for (xi, x) in xs.iter().enumerate() {
             let sel = route_topk(rows, n_experts, d_model, x, top_k).expect("route");
             let ids: Vec<usize> = sel.iter().map(|(e, _)| *e).collect();
             let ws: Vec<f32> = sel.iter().map(|(_, w)| *w).collect();
-            writeln!(out, "{{\"layer\":{},\"x\":{},\"ids\":{:?},\"w\":{:?}}}", layer, xi, ids, ws)
-                .unwrap();
+            writeln!(
+                out,
+                "{{\"layer\":{},\"x\":{},\"ids\":{:?},\"w\":{:?}}}",
+                layer, xi, ids, ws
+            )
+            .unwrap();
             let s: f32 = ws.iter().sum();
             max_abs = max_abs.max((s - 1.0).abs());
         }

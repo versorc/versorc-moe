@@ -17,9 +17,6 @@ use std::os::raw::{c_char, c_void};
 /// Pre-compiled SPIR-V 1.3 bytecode for the hot_stratum.comp SwiGLU compute shader.
 pub const HOT_STRATUM_SPIRV: &[u8] = include_bytes!("../../shaders/hot_stratum.spv");
 
-/// Pre-compiled SPIR-V 1.3 bytecode for the hot_stratum_e8.comp E8 Gosset + DualRotor compute shader.
-pub const HOT_STRATUM_E8_SPIRV: &[u8] = include_bytes!("../../shaders/hot_stratum_e8.spv");
-
 // Known GPU Vendor IDs
 pub const VENDOR_ID_AMD: u32 = 0x1002;
 pub const VENDOR_ID_NVIDIA: u32 = 0x10DE;
@@ -185,31 +182,12 @@ const _: () = assert!(
     "VulkanHotStratumPushConstants must be exactly 32 bytes"
 );
 
-/// Push constants layout for Cold Stratum E8 Gosset Lattice SwiGLU compute shader (exact 32 bytes)
-#[repr(C, align(16))]
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct VulkanE8StratumPushConstants {
-    pub d_model: u32,
-    pub neuron_count: u32,
-    pub pass_id: u32,
-    pub layer_gamma: f32,
-    pub beta: f32,
-    pub gate_gamma: f32,
-    pub up_gamma: f32,
-    pub words_per_row: u32,
-}
-
-const _: () = assert!(
-    std::mem::size_of::<VulkanE8StratumPushConstants>() == 32,
-    "VulkanE8StratumPushConstants must be exactly 32 bytes"
-);
-
 /// Validates host pointer alignment for zero-copy mmap import (VK_EXT_external_memory_host).
 /// Requires strict alignment to system page boundary (4096 bytes) to eliminate IOMMU DMA faults.
 #[inline(always)]
 pub fn validate_host_pointer_alignment<T>(ptr: *const T) -> Result<(), String> {
     let addr = ptr as usize;
-    if addr % 4096 != 0 {
+    if !addr.is_multiple_of(4096) {
         return Err(format!(
             "Host pointer 0x{:X} violates page alignment (4096B required for IOMMU/Vulkan host import)",
             addr
@@ -258,27 +236,16 @@ struct VkPhysicalDeviceProperties {
     sparse_properties: [u8; 20],
 }
 
-type PfnVkCreateInstance = unsafe extern "C" fn(
-    *const VkInstanceCreateInfo,
-    *const c_void,
-    *mut *mut c_void,
-) -> i32;
+type PfnVkCreateInstance =
+    unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
 
-type PfnVkDestroyInstance = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_void,
-);
+type PfnVkDestroyInstance = unsafe extern "C" fn(*mut c_void, *const c_void);
 
-type PfnVkEnumeratePhysicalDevices = unsafe extern "C" fn(
-    *mut c_void,
-    *mut u32,
-    *mut *mut c_void,
-) -> i32;
+type PfnVkEnumeratePhysicalDevices =
+    unsafe extern "C" fn(*mut c_void, *mut u32, *mut *mut c_void) -> i32;
 
-type PfnVkGetPhysicalDeviceProperties = unsafe extern "C" fn(
-    *mut c_void,
-    *mut VkPhysicalDeviceProperties,
-);
+type PfnVkGetPhysicalDeviceProperties =
+    unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceProperties);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -312,23 +279,13 @@ pub struct VkCooperativeMatrixPropertiesKHR {
     pub scope: u32,
 }
 
-type PfnVkEnumerateDeviceExtensionProperties = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-    *mut u32,
-    *mut VkExtensionProperties,
-) -> i32;
+type PfnVkEnumerateDeviceExtensionProperties =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *mut u32, *mut VkExtensionProperties) -> i32;
 
-type PfnVkGetInstanceProcAddr = unsafe extern "C" fn(
-    *mut c_void,
-    *const c_char,
-) -> *mut c_void;
+type PfnVkGetInstanceProcAddr = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 
-type PfnVkGetPhysicalDeviceCooperativeMatrixPropertiesKHR = unsafe extern "C" fn(
-    *mut c_void,
-    *mut u32,
-    *mut VkCooperativeMatrixPropertiesKHR,
-) -> i32;
+type PfnVkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+    unsafe extern "C" fn(*mut c_void, *mut u32, *mut VkCooperativeMatrixPropertiesKHR) -> i32;
 
 pub struct VulkanMemoryHostImporter;
 
@@ -337,7 +294,7 @@ impl VulkanMemoryHostImporter {
     pub fn is_vulkan_driver_available() -> bool {
         #[cfg(target_os = "linux")]
         unsafe {
-            let lib = libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_LAZY);
+            let lib = libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_LAZY);
             if !lib.is_null() {
                 libc::dlclose(lib);
                 true
@@ -349,24 +306,37 @@ impl VulkanMemoryHostImporter {
         false
     }
 
-    /// Checks extension presence and queries cooperative matrix properties if supported
+    /// Checks extension presence and queries cooperative matrix properties if supported.
+    ///
+    /// # Safety
+    ///
+    /// `lib`, `instance`, and `pdev` must be valid loaded `libvulkan`, `VkInstance`, and `VkPhysicalDevice` handles.
     pub unsafe fn query_cooperative_matrix_support(
         lib: *mut c_void,
         instance: *mut c_void,
         pdev: *mut c_void,
     ) -> (bool, Vec<VulkanCooperativeMatrixConfig>) {
-        let sym_enum_ext = libc::dlsym(lib, b"vkEnumerateDeviceExtensionProperties\0".as_ptr() as *const _);
+        let sym_enum_ext = libc::dlsym(lib, c"vkEnumerateDeviceExtensionProperties".as_ptr());
         if sym_enum_ext.is_null() {
             return (false, Vec::new());
         }
-        let vk_enum_ext: PfnVkEnumerateDeviceExtensionProperties = std::mem::transmute(sym_enum_ext);
+        let vk_enum_ext: PfnVkEnumerateDeviceExtensionProperties =
+            std::mem::transmute(sym_enum_ext);
 
         let mut ext_count = 0u32;
-        if vk_enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) != 0 || ext_count == 0 {
+        if vk_enum_ext(pdev, std::ptr::null(), &mut ext_count, std::ptr::null_mut()) != 0
+            || ext_count == 0
+        {
             return (false, Vec::new());
         }
 
-        let mut exts = vec![VkExtensionProperties { extension_name: [0; 256], spec_version: 0 }; ext_count as usize];
+        let mut exts = vec![
+            VkExtensionProperties {
+                extension_name: [0; 256],
+                spec_version: 0
+            };
+            ext_count as usize
+        ];
         if vk_enum_ext(pdev, std::ptr::null(), &mut ext_count, exts.as_mut_ptr()) != 0 {
             return (false, Vec::new());
         }
@@ -382,19 +352,23 @@ impl VulkanMemoryHostImporter {
 
         let mut configs = Vec::new();
         if has_coop {
-            let sym_get_proc = libc::dlsym(lib, b"vkGetInstanceProcAddr\0".as_ptr() as *const _);
+            let sym_get_proc = libc::dlsym(lib, c"vkGetInstanceProcAddr".as_ptr());
             if !sym_get_proc.is_null() {
-                let vk_get_inst_proc_addr: PfnVkGetInstanceProcAddr = std::mem::transmute(sym_get_proc);
+                let vk_get_inst_proc_addr: PfnVkGetInstanceProcAddr =
+                    std::mem::transmute(sym_get_proc);
                 let pfn_addr = vk_get_inst_proc_addr(
                     instance,
-                    b"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR\0".as_ptr() as *const _,
+                    c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR".as_ptr(),
                 );
                 if !pfn_addr.is_null() {
                     let get_coop_props: PfnVkGetPhysicalDeviceCooperativeMatrixPropertiesKHR =
                         std::mem::transmute(pfn_addr);
                     let mut prop_count = 0u32;
-                    if get_coop_props(pdev, &mut prop_count, std::ptr::null_mut()) == 0 && prop_count > 0 {
-                        let mut raw_props = vec![VkCooperativeMatrixPropertiesKHR::default(); prop_count as usize];
+                    if get_coop_props(pdev, &mut prop_count, std::ptr::null_mut()) == 0
+                        && prop_count > 0
+                    {
+                        let mut raw_props =
+                            vec![VkCooperativeMatrixPropertiesKHR::default(); prop_count as usize];
                         for p in &mut raw_props {
                             p.s_type = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
                         }
@@ -425,23 +399,19 @@ impl VulkanMemoryHostImporter {
     pub fn enumerate_devices() -> Vec<VulkanDeviceCapabilities> {
         #[cfg(target_os = "linux")]
         unsafe {
-            let lib = libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_LAZY);
+            let lib = libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_LAZY);
             if lib.is_null() {
                 return Vec::new();
             }
 
-            let vk_create_instance: PfnVkCreateInstance = std::mem::transmute(
-                libc::dlsym(lib, b"vkCreateInstance\0".as_ptr() as *const _)
-            );
-            let vk_destroy_instance: PfnVkDestroyInstance = std::mem::transmute(
-                libc::dlsym(lib, b"vkDestroyInstance\0".as_ptr() as *const _)
-            );
-            let vk_enum_devices: PfnVkEnumeratePhysicalDevices = std::mem::transmute(
-                libc::dlsym(lib, b"vkEnumeratePhysicalDevices\0".as_ptr() as *const _)
-            );
-            let vk_get_props: PfnVkGetPhysicalDeviceProperties = std::mem::transmute(
-                libc::dlsym(lib, b"vkGetPhysicalDeviceProperties\0".as_ptr() as *const _)
-            );
+            let vk_create_instance: PfnVkCreateInstance =
+                std::mem::transmute(libc::dlsym(lib, c"vkCreateInstance".as_ptr()));
+            let vk_destroy_instance: PfnVkDestroyInstance =
+                std::mem::transmute(libc::dlsym(lib, c"vkDestroyInstance".as_ptr()));
+            let vk_enum_devices: PfnVkEnumeratePhysicalDevices =
+                std::mem::transmute(libc::dlsym(lib, c"vkEnumeratePhysicalDevices".as_ptr()));
+            let vk_get_props: PfnVkGetPhysicalDeviceProperties =
+                std::mem::transmute(libc::dlsym(lib, c"vkGetPhysicalDeviceProperties".as_ptr()));
 
             let app_name = CString::new("Versorc").unwrap();
             let app_info = VkApplicationInfo {
@@ -466,7 +436,9 @@ impl VulkanMemoryHostImporter {
             };
 
             let mut instance: *mut c_void = std::ptr::null_mut();
-            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0 || instance.is_null() {
+            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0
+                || instance.is_null()
+            {
                 libc::dlclose(lib);
                 return Vec::new();
             }
@@ -506,7 +478,8 @@ impl VulkanMemoryHostImporter {
                             _ => (32, 64),
                         };
 
-                        let (supports_coop, coop_props) = Self::query_cooperative_matrix_support(lib, instance, pdev);
+                        let (supports_coop, coop_props) =
+                            Self::query_cooperative_matrix_support(lib, instance, pdev);
 
                         devices_out.push(VulkanDeviceCapabilities {
                             device_index: idx,
@@ -543,7 +516,8 @@ impl VulkanMemoryHostImporter {
         let devs = Self::enumerate_devices();
         if devs.is_empty() {
             if Self::is_vulkan_driver_available() {
-                return "Vulkan Loader present (libvulkan.so.1) | 0 compute devices detected".to_string();
+                return "Vulkan Loader present (libvulkan.so.1) | 0 compute devices detected"
+                    .to_string();
             } else {
                 return "Vulkan Driver not available on this host".to_string();
             }
@@ -564,7 +538,9 @@ impl VulkanMemoryHostImporter {
                 if let Some(first) = d.cooperative_matrix_properties.first() {
                     desc.push_str(&format!(
                         "       Primary Tile: M={} N={} K={} (A={} B={} C={} Result={})\n",
-                        first.m_size, first.n_size, first.k_size,
+                        first.m_size,
+                        first.n_size,
+                        first.k_size,
                         VulkanCooperativeMatrixConfig::type_name(first.a_type),
                         VulkanCooperativeMatrixConfig::type_name(first.b_type),
                         VulkanCooperativeMatrixConfig::type_name(first.c_type),
@@ -592,14 +568,16 @@ impl VulkanBcsrComputePipeline {
     pub fn new(config: VulkanComputeConfig) -> Self {
         let devices = VulkanMemoryHostImporter::enumerate_devices();
         let selected = match config.preferred_device_type {
-            VulkanDevicePreference::DedicatedNvidia => {
-                devices.iter().find(|d| d.vendor_id == VENDOR_ID_NVIDIA).cloned()
-                    .or_else(|| devices.first().cloned())
-            }
-            VulkanDevicePreference::IntegratedAmd => {
-                devices.iter().find(|d| d.vendor_id == VENDOR_ID_AMD).cloned()
-                    .or_else(|| devices.first().cloned())
-            }
+            VulkanDevicePreference::DedicatedNvidia => devices
+                .iter()
+                .find(|d| d.vendor_id == VENDOR_ID_NVIDIA)
+                .cloned()
+                .or_else(|| devices.first().cloned()),
+            VulkanDevicePreference::IntegratedAmd => devices
+                .iter()
+                .find(|d| d.vendor_id == VENDOR_ID_AMD)
+                .cloned()
+                .or_else(|| devices.first().cloned()),
             VulkanDevicePreference::HeterogeneousDual => devices.first().cloned(),
         };
 
@@ -877,44 +855,102 @@ struct VkFenceCreateInfo {
     flags: u32,
 }
 
-type PfnVkGetPhysicalDeviceQueueFamilyProperties = unsafe extern "C" fn(*mut c_void, *mut u32, *mut VkQueueFamilyProperties);
-type PfnVkGetPhysicalDeviceMemoryProperties = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceMemoryProperties);
-type PfnVkCreateDevice = unsafe extern "C" fn(*mut c_void, *const VkDeviceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
+type PfnVkGetPhysicalDeviceQueueFamilyProperties =
+    unsafe extern "C" fn(*mut c_void, *mut u32, *mut VkQueueFamilyProperties);
+type PfnVkGetPhysicalDeviceMemoryProperties =
+    unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceMemoryProperties);
+type PfnVkCreateDevice = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkDeviceCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
 type PfnVkDestroyDevice = unsafe extern "C" fn(*mut c_void, *const c_void);
 type PfnVkGetDeviceQueue = unsafe extern "C" fn(*mut c_void, u32, u32, *mut *mut c_void);
-type PfnVkCreateBuffer = unsafe extern "C" fn(*mut c_void, *const VkBufferCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreateBuffer =
+    unsafe extern "C" fn(*mut c_void, *const VkBufferCreateInfo, *const c_void, *mut u64) -> i32;
 type PfnVkDestroyBuffer = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkGetBufferMemoryRequirements = unsafe extern "C" fn(*mut c_void, u64, *mut VkMemoryRequirements);
-type PfnVkAllocateMemory = unsafe extern "C" fn(*mut c_void, *const VkMemoryAllocateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkGetBufferMemoryRequirements =
+    unsafe extern "C" fn(*mut c_void, u64, *mut VkMemoryRequirements);
+type PfnVkAllocateMemory =
+    unsafe extern "C" fn(*mut c_void, *const VkMemoryAllocateInfo, *const c_void, *mut u64) -> i32;
 type PfnVkFreeMemory = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
 type PfnVkBindBufferMemory = unsafe extern "C" fn(*mut c_void, u64, u64, u64) -> i32;
-type PfnVkMapMemory = unsafe extern "C" fn(*mut c_void, u64, u64, u64, u32, *mut *mut c_void) -> i32;
-type PfnVkCreateShaderModule = unsafe extern "C" fn(*mut c_void, *const VkShaderModuleCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkMapMemory =
+    unsafe extern "C" fn(*mut c_void, u64, u64, u64, u32, *mut *mut c_void) -> i32;
+type PfnVkCreateShaderModule = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkShaderModuleCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyShaderModule = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkCreateDescriptorSetLayout = unsafe extern "C" fn(*mut c_void, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreateDescriptorSetLayout = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkDescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyDescriptorSetLayout = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkCreatePipelineLayout = unsafe extern "C" fn(*mut c_void, *const VkPipelineLayoutCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreatePipelineLayout = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkPipelineLayoutCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyPipelineLayout = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkCreateComputePipelines = unsafe extern "C" fn(*mut c_void, u64, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreateComputePipelines = unsafe extern "C" fn(
+    *mut c_void,
+    u64,
+    u32,
+    *const VkComputePipelineCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyPipeline = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkCreateDescriptorPool = unsafe extern "C" fn(*mut c_void, *const VkDescriptorPoolCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreateDescriptorPool = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkDescriptorPoolCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyDescriptorPool = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkAllocateDescriptorSets = unsafe extern "C" fn(*mut c_void, *const VkDescriptorSetAllocateInfo, *mut u64) -> i32;
-type PfnVkUpdateDescriptorSets = unsafe extern "C" fn(*mut c_void, u32, *const VkWriteDescriptorSet, u32, *const c_void);
-type PfnVkCreateCommandPool = unsafe extern "C" fn(*mut c_void, *const VkCommandPoolCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkAllocateDescriptorSets =
+    unsafe extern "C" fn(*mut c_void, *const VkDescriptorSetAllocateInfo, *mut u64) -> i32;
+type PfnVkUpdateDescriptorSets =
+    unsafe extern "C" fn(*mut c_void, u32, *const VkWriteDescriptorSet, u32, *const c_void);
+type PfnVkCreateCommandPool = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkCommandPoolCreateInfo,
+    *const c_void,
+    *mut u64,
+) -> i32;
 type PfnVkDestroyCommandPool = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
-type PfnVkAllocateCommandBuffers = unsafe extern "C" fn(*mut c_void, *const VkCommandBufferAllocateInfo, *mut *mut c_void) -> i32;
+type PfnVkAllocateCommandBuffers =
+    unsafe extern "C" fn(*mut c_void, *const VkCommandBufferAllocateInfo, *mut *mut c_void) -> i32;
 type PfnVkResetCommandBuffer = unsafe extern "C" fn(*mut c_void, u32) -> i32;
-type PfnVkBeginCommandBuffer = unsafe extern "C" fn(*mut c_void, *const VkCommandBufferBeginInfo) -> i32;
+type PfnVkBeginCommandBuffer =
+    unsafe extern "C" fn(*mut c_void, *const VkCommandBufferBeginInfo) -> i32;
 type PfnVkEndCommandBuffer = unsafe extern "C" fn(*mut c_void) -> i32;
 type PfnVkCmdBindPipeline = unsafe extern "C" fn(*mut c_void, u32, u64);
-type PfnVkCmdBindDescriptorSets = unsafe extern "C" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32);
+type PfnVkCmdBindDescriptorSets =
+    unsafe extern "C" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32);
 type PfnVkCmdPushConstants = unsafe extern "C" fn(*mut c_void, u64, u32, u32, u32, *const c_void);
 type PfnVkCmdDispatch = unsafe extern "C" fn(*mut c_void, u32, u32, u32);
 type PfnVkCmdPipelineBarrier = unsafe extern "C" fn(
-    *mut c_void, u32, u32, u32, u32, *const VkMemoryBarrier, u32, *const c_void, u32, *const c_void
+    *mut c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const VkMemoryBarrier,
+    u32,
+    *const c_void,
+    u32,
+    *const c_void,
 );
-type PfnVkCreateFence = unsafe extern "C" fn(*mut c_void, *const VkFenceCreateInfo, *const c_void, *mut u64) -> i32;
+type PfnVkCreateFence =
+    unsafe extern "C" fn(*mut c_void, *const VkFenceCreateInfo, *const c_void, *mut u64) -> i32;
 type PfnVkDestroyFence = unsafe extern "C" fn(*mut c_void, u64, *const c_void);
 type PfnVkResetFences = unsafe extern "C" fn(*mut c_void, u32, *const u64) -> i32;
 type PfnVkQueueSubmit = unsafe extern "C" fn(*mut c_void, u32, *const VkSubmitInfo, u64) -> i32;
@@ -960,25 +996,10 @@ pub struct VulkanHotStratumExecutor {
 
     // Layer weight buffers in GPU memory
     layer_weight_buffers: Vec<(u64, u64, u32)>, // (buffer, memory, hot_count)
-    // E8 Cold Stratum state
-    pub has_cold: bool,
-    shader_module_e8: u64,
-    desc_set_layout_e8: u64,
-    pipeline_layout_e8: u64,
-    pipeline_e8: u64,
-    desc_pool_e8: u64,
-    #[allow(dead_code)]
-    desc_sets_e8: Vec<u64>,
-    layer_cold_buffers: Vec<(u64, u64, u32)>, // (buffer, memory, cold_count)
-
     // Persistent host-coherent I/O buffers
     buf_x_in: u64,
     mem_x_in: u64,
     ptr_x_in: *mut f32,
-
-    buf_x_signs: u64,
-    mem_x_signs: u64,
-    ptr_x_signs: *mut u32,
 
     buf_h_hidden: u64,
     mem_h_hidden: u64,
@@ -1024,12 +1045,17 @@ impl VulkanHotStratumExecutor {
         layer_hot_blocks: &[(&[u8], u32)], // (raw FP16 bytes, hot_neurons_count) per layer
         prefer_nvidia: bool,
     ) -> Result<Self, String> {
-        Self::new_with_cold(d_model, max_hot_neurons, layer_hot_blocks, None, prefer_nvidia)
+        Self::new_with_cold(
+            d_model,
+            max_hot_neurons,
+            layer_hot_blocks,
+            None,
+            prefer_nvidia,
+        )
     }
 
-    /// Initializes a dual Vulkan 1.3 compute pipeline:
-    /// 1. Hot Stratum SwiGLU (FP16 device-local weights)
-    /// 2. Cold Stratum DualRotor bitplanes + E8 Gosset Lattice nibble decompression
+    /// Initializes a Vulkan 1.3 Hot Stratum SwiGLU compute pipeline (FP16 device-local weights).
+    /// Legacy DualRotor/E8 cold strata (`layer_cold_blocks.is_some()`) are retired and return an explicit error.
     pub fn new_with_cold(
         d_model: usize,
         max_hot_neurons: usize,
@@ -1037,15 +1063,30 @@ impl VulkanHotStratumExecutor {
         layer_cold_blocks: Option<&[(&[u8], u32, crate::vrc::VrcColdPayloadHeader)]>,
         prefer_nvidia: bool,
     ) -> Result<Self, String> {
+        if layer_cold_blocks.is_some_and(|blocks| blocks.iter().any(|b| b.1 > 0)) {
+            return Err(
+                "Cold E8/DualRotor Vulkan pipeline is retired; compile with default --hot-ratio 1.0"
+                    .to_string(),
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (d_model, max_hot_neurons, layer_hot_blocks, layer_cold_blocks, prefer_nvidia);
+            let _ = (
+                d_model,
+                max_hot_neurons,
+                layer_hot_blocks,
+                layer_cold_blocks,
+                prefer_nvidia,
+            );
             return Err("Vulkan dynamic loader only supported on Linux".to_string());
         }
 
         #[cfg(target_os = "linux")]
         unsafe {
-            let lib = libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_NOW | libc::RTLD_NODELETE);
+            let lib = libc::dlopen(
+                c"libvulkan.so.1".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_NODELETE,
+            );
             if lib.is_null() {
                 return Err("Failed to load libvulkan.so.1".to_string());
             }
@@ -1055,41 +1096,69 @@ impl VulkanHotStratumExecutor {
                     let sym = libc::dlsym(lib, $name.as_ptr() as *const _);
                     if sym.is_null() {
                         libc::dlclose(lib);
-                        return Err(format!("Missing Vulkan symbol: {}", String::from_utf8_lossy($name)));
+                        return Err(format!(
+                            "Missing Vulkan symbol: {}",
+                            String::from_utf8_lossy($name)
+                        ));
                     }
                     std::mem::transmute::<*mut c_void, $ty>(sym)
                 }};
             }
 
             let vk_create_instance = load_vk!(b"vkCreateInstance\0", PfnVkCreateInstance);
-            let vk_enum_devices = load_vk!(b"vkEnumeratePhysicalDevices\0", PfnVkEnumeratePhysicalDevices);
-            let vk_get_props = load_vk!(b"vkGetPhysicalDeviceProperties\0", PfnVkGetPhysicalDeviceProperties);
-            let vk_get_q_props = load_vk!(b"vkGetPhysicalDeviceQueueFamilyProperties\0", PfnVkGetPhysicalDeviceQueueFamilyProperties);
-            let vk_get_mem_props = load_vk!(b"vkGetPhysicalDeviceMemoryProperties\0", PfnVkGetPhysicalDeviceMemoryProperties);
+            let vk_enum_devices = load_vk!(
+                b"vkEnumeratePhysicalDevices\0",
+                PfnVkEnumeratePhysicalDevices
+            );
+            let vk_get_props = load_vk!(
+                b"vkGetPhysicalDeviceProperties\0",
+                PfnVkGetPhysicalDeviceProperties
+            );
+            let vk_get_q_props = load_vk!(
+                b"vkGetPhysicalDeviceQueueFamilyProperties\0",
+                PfnVkGetPhysicalDeviceQueueFamilyProperties
+            );
+            let vk_get_mem_props = load_vk!(
+                b"vkGetPhysicalDeviceMemoryProperties\0",
+                PfnVkGetPhysicalDeviceMemoryProperties
+            );
             let vk_create_device = load_vk!(b"vkCreateDevice\0", PfnVkCreateDevice);
             let vk_get_queue = load_vk!(b"vkGetDeviceQueue\0", PfnVkGetDeviceQueue);
             let vk_create_buffer = load_vk!(b"vkCreateBuffer\0", PfnVkCreateBuffer);
             let vk_destroy_buf = load_vk!(b"vkDestroyBuffer\0", PfnVkDestroyBuffer);
-            let vk_get_buf_mem_req = load_vk!(b"vkGetBufferMemoryRequirements\0", PfnVkGetBufferMemoryRequirements);
+            let vk_get_buf_mem_req = load_vk!(
+                b"vkGetBufferMemoryRequirements\0",
+                PfnVkGetBufferMemoryRequirements
+            );
             let vk_alloc_mem = load_vk!(b"vkAllocateMemory\0", PfnVkAllocateMemory);
             let vk_free_mem = load_vk!(b"vkFreeMemory\0", PfnVkFreeMemory);
             let vk_bind_buf_mem = load_vk!(b"vkBindBufferMemory\0", PfnVkBindBufferMemory);
             let vk_map_mem = load_vk!(b"vkMapMemory\0", PfnVkMapMemory);
             let vk_unmap_mem = load_vk!(b"vkUnmapMemory\0", PfnVkUnmapMemory);
             let vk_create_shader = load_vk!(b"vkCreateShaderModule\0", PfnVkCreateShaderModule);
-            let vk_create_dsl = load_vk!(b"vkCreateDescriptorSetLayout\0", PfnVkCreateDescriptorSetLayout);
-            let vk_create_pl_layout = load_vk!(b"vkCreatePipelineLayout\0", PfnVkCreatePipelineLayout);
-            let vk_create_comp_pl = load_vk!(b"vkCreateComputePipelines\0", PfnVkCreateComputePipelines);
-            let vk_create_desc_pool = load_vk!(b"vkCreateDescriptorPool\0", PfnVkCreateDescriptorPool);
-            let vk_alloc_desc_sets = load_vk!(b"vkAllocateDescriptorSets\0", PfnVkAllocateDescriptorSets);
-            let vk_update_desc_sets = load_vk!(b"vkUpdateDescriptorSets\0", PfnVkUpdateDescriptorSets);
+            let vk_create_dsl = load_vk!(
+                b"vkCreateDescriptorSetLayout\0",
+                PfnVkCreateDescriptorSetLayout
+            );
+            let vk_create_pl_layout =
+                load_vk!(b"vkCreatePipelineLayout\0", PfnVkCreatePipelineLayout);
+            let vk_create_comp_pl =
+                load_vk!(b"vkCreateComputePipelines\0", PfnVkCreateComputePipelines);
+            let vk_create_desc_pool =
+                load_vk!(b"vkCreateDescriptorPool\0", PfnVkCreateDescriptorPool);
+            let vk_alloc_desc_sets =
+                load_vk!(b"vkAllocateDescriptorSets\0", PfnVkAllocateDescriptorSets);
+            let vk_update_desc_sets =
+                load_vk!(b"vkUpdateDescriptorSets\0", PfnVkUpdateDescriptorSets);
             let vk_create_cmd_pool = load_vk!(b"vkCreateCommandPool\0", PfnVkCreateCommandPool);
-            let vk_alloc_cmd_bufs = load_vk!(b"vkAllocateCommandBuffers\0", PfnVkAllocateCommandBuffers);
+            let vk_alloc_cmd_bufs =
+                load_vk!(b"vkAllocateCommandBuffers\0", PfnVkAllocateCommandBuffers);
             let vk_reset_cmd_buf = load_vk!(b"vkResetCommandBuffer\0", PfnVkResetCommandBuffer);
             let vk_begin_cmd_buf = load_vk!(b"vkBeginCommandBuffer\0", PfnVkBeginCommandBuffer);
             let vk_end_cmd_buf = load_vk!(b"vkEndCommandBuffer\0", PfnVkEndCommandBuffer);
             let vk_cmd_bind_pipeline = load_vk!(b"vkCmdBindPipeline\0", PfnVkCmdBindPipeline);
-            let vk_cmd_bind_desc_sets = load_vk!(b"vkCmdBindDescriptorSets\0", PfnVkCmdBindDescriptorSets);
+            let vk_cmd_bind_desc_sets =
+                load_vk!(b"vkCmdBindDescriptorSets\0", PfnVkCmdBindDescriptorSets);
             let vk_cmd_push_constants = load_vk!(b"vkCmdPushConstants\0", PfnVkCmdPushConstants);
             let vk_cmd_dispatch = load_vk!(b"vkCmdDispatch\0", PfnVkCmdDispatch);
             let vk_cmd_copy_buffer = load_vk!(b"vkCmdCopyBuffer\0", PfnVkCmdCopyBuffer);
@@ -1121,7 +1190,9 @@ impl VulkanHotStratumExecutor {
                 pp_enabled_extension_names: std::ptr::null(),
             };
             let mut instance: *mut c_void = std::ptr::null_mut();
-            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0 || instance.is_null() {
+            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0
+                || instance.is_null()
+            {
                 libc::dlclose(lib);
                 return Err("vkCreateInstance failed".to_string());
             }
@@ -1143,7 +1214,9 @@ impl VulkanHotStratumExecutor {
             for &pdev in &raw_devs {
                 let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                 vk_get_props(pdev, &mut props);
-                let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+                let name = CStr::from_ptr(props.device_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
                 if chosen_name.is_empty()
                     || (prefer_nvidia && props.vendor_id == VENDOR_ID_NVIDIA)
                     || (!prefer_nvidia && props.vendor_id == VENDOR_ID_AMD)
@@ -1159,7 +1232,11 @@ impl VulkanHotStratumExecutor {
                 }
             }
 
-            let subgroup_size = if chosen_vendor == VENDOR_ID_AMD { 64 } else { 32 };
+            let subgroup_size = if chosen_vendor == VENDOR_ID_AMD {
+                64
+            } else {
+                32
+            };
 
             // 3. Find Compute Queue Family
             let mut q_count: u32 = 0;
@@ -1182,7 +1259,11 @@ impl VulkanHotStratumExecutor {
                 p_queue_priorities: &priority,
             };
 
-            let (coop_supported, _) = VulkanMemoryHostImporter::query_cooperative_matrix_support(lib, instance, chosen_pdev);
+            let (coop_supported, _) = VulkanMemoryHostImporter::query_cooperative_matrix_support(
+                lib,
+                instance,
+                chosen_pdev,
+            );
             let ext_name = b"VK_KHR_cooperative_matrix\0";
             let enabled_exts = [ext_name.as_ptr() as *const c_char];
             let mut coop_features = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
@@ -1194,19 +1275,29 @@ impl VulkanHotStratumExecutor {
 
             let dev_create_info = VkDeviceCreateInfo {
                 s_type: 3, // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
-                p_next: if coop_supported { &mut coop_features as *mut _ as *mut c_void } else { std::ptr::null_mut() },
+                p_next: if coop_supported {
+                    &mut coop_features as *mut _ as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                },
                 flags: 0,
                 queue_create_info_count: 1,
                 p_queue_create_infos: &q_create_info,
                 enabled_layer_count: 0,
                 pp_enabled_layer_names: std::ptr::null(),
                 enabled_extension_count: if coop_supported { 1 } else { 0 },
-                pp_enabled_extension_names: if coop_supported { enabled_exts.as_ptr() } else { std::ptr::null() },
+                pp_enabled_extension_names: if coop_supported {
+                    enabled_exts.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 p_enabled_features: std::ptr::null(),
             };
 
             let mut device: *mut c_void = std::ptr::null_mut();
-            if vk_create_device(chosen_pdev, &dev_create_info, std::ptr::null(), &mut device) != 0 || device.is_null() {
+            if vk_create_device(chosen_pdev, &dev_create_info, std::ptr::null(), &mut device) != 0
+                || device.is_null()
+            {
                 libc::dlclose(lib);
                 return Err("vkCreateDevice failed".to_string());
             }
@@ -1253,59 +1344,61 @@ impl VulkanHotStratumExecutor {
             vk_get_mem_props(chosen_pdev, &mut mem_props);
 
             let find_memory_type = |type_bits: u32, req_flags: u32| -> Option<u32> {
-                for i in 0..mem_props.memory_type_count {
-                    if (type_bits & (1 << i)) != 0
-                        && (mem_props.memory_types[i as usize].property_flags & req_flags) == req_flags
-                    {
-                        return Some(i);
+                (0..mem_props.memory_type_count).find(|&i| {
+                    (type_bits & (1 << i)) != 0
+                        && (mem_props.memory_types[i as usize].property_flags & req_flags)
+                            == req_flags
+                })
+            };
+
+            let create_mapped_storage_buffer =
+                |byte_size: usize| -> Result<(u64, u64, *mut c_void), String> {
+                    let sz = (byte_size.max(64) as u64 + 63) & !63;
+                    let buf_info = VkBufferCreateInfo {
+                        s_type: 12, // VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
+                        p_next: std::ptr::null(),
+                        flags: 0,
+                        size: sz,
+                        usage: 0x00000020, // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                        sharing_mode: 0,
+                        queue_family_index_count: 0,
+                        p_queue_family_indices: std::ptr::null(),
+                    };
+                    let mut buf: u64 = 0;
+                    if vk_create_buffer(device, &buf_info, std::ptr::null(), &mut buf) != 0 {
+                        return Err("vkCreateBuffer failed".to_string());
                     }
-                }
-                None
-            };
+                    let mut req = VkMemoryRequirements::default();
+                    vk_get_buf_mem_req(device, buf, &mut req);
 
-            let create_mapped_storage_buffer = |byte_size: usize| -> Result<(u64, u64, *mut c_void), String> {
-                let sz = (byte_size.max(64) as u64 + 63) & !63;
-                let buf_info = VkBufferCreateInfo {
-                    s_type: 12, // VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    size: sz,
-                    usage: 0x00000020, // VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    sharing_mode: 0,
-                    queue_family_index_count: 0,
-                    p_queue_family_indices: std::ptr::null(),
+                    // Use HOST_VISIBLE | HOST_COHERENT for small persistent I/O vectors
+                    let mem_type = find_memory_type(req.memory_type_bits, 0x02 | 0x04)
+                        .ok_or_else(|| "No suitable host-visible Vulkan memory type".to_string())?;
+
+                    let alloc_info = VkMemoryAllocateInfo {
+                        s_type: 5, // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+                        p_next: std::ptr::null(),
+                        allocation_size: req.size,
+                        memory_type_index: mem_type,
+                    };
+                    let mut mem: u64 = 0;
+                    let res = vk_alloc_mem(device, &alloc_info, std::ptr::null(), &mut mem);
+                    if res != 0 {
+                        return Err(format!(
+                            "vkAllocateMemory failed for mapped storage buffer: {}",
+                            res
+                        ));
+                    }
+                    if vk_bind_buf_mem(device, buf, mem, 0) != 0 {
+                        return Err("vkBindBufferMemory failed".to_string());
+                    }
+                    let mut mapped: *mut c_void = std::ptr::null_mut();
+                    if vk_map_mem(device, mem, 0, req.size, 0, &mut mapped) != 0 || mapped.is_null()
+                    {
+                        return Err("vkMapMemory failed".to_string());
+                    }
+                    Ok((buf, mem, mapped))
                 };
-                let mut buf: u64 = 0;
-                if vk_create_buffer(device, &buf_info, std::ptr::null(), &mut buf) != 0 {
-                    return Err("vkCreateBuffer failed".to_string());
-                }
-                let mut req = VkMemoryRequirements::default();
-                vk_get_buf_mem_req(device, buf, &mut req);
-
-                // Use HOST_VISIBLE | HOST_COHERENT for small persistent I/O vectors
-                let mem_type = find_memory_type(req.memory_type_bits, 0x02 | 0x04)
-                    .ok_or_else(|| "No suitable host-visible Vulkan memory type".to_string())?;
-
-                let alloc_info = VkMemoryAllocateInfo {
-                    s_type: 5, // VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
-                    p_next: std::ptr::null(),
-                    allocation_size: req.size,
-                    memory_type_index: mem_type,
-                };
-                let mut mem: u64 = 0;
-                let res = vk_alloc_mem(device, &alloc_info, std::ptr::null(), &mut mem);
-                if res != 0 {
-                    return Err(format!("vkAllocateMemory failed for mapped storage buffer: {}", res));
-                }
-                if vk_bind_buf_mem(device, buf, mem, 0) != 0 {
-                    return Err("vkBindBufferMemory failed".to_string());
-                }
-                let mut mapped: *mut c_void = std::ptr::null_mut();
-                if vk_map_mem(device, mem, 0, req.size, 0, &mut mapped) != 0 || mapped.is_null() {
-                    return Err("vkMapMemory failed".to_string());
-                }
-                Ok((buf, mem, mapped))
-            };
 
             let create_device_local_buffer = |byte_size: usize| -> Result<(u64, u64), String> {
                 let sz = (byte_size.max(64) as u64 + 63) & !63;
@@ -1348,22 +1441,19 @@ impl VulkanHotStratumExecutor {
             };
 
             // 5. Create Persistent I/O Buffers
-            let max_cold_neurons = layer_cold_blocks
-                .map(|cb| cb.iter().map(|b| b.1 as usize).max().unwrap_or(0))
-                .unwrap_or(0);
-            let max_neurons = max_hot_neurons.max(max_cold_neurons).max(1);
+            let max_neurons = max_hot_neurons.max(1);
 
             let (buf_x_in, mem_x_in, ptr_x_raw) = create_mapped_storage_buffer(d_model * 4)?;
             let (buf_h_hidden, mem_h_hidden, _) = create_mapped_storage_buffer(max_neurons * 4)?;
             let (buf_y_hot, mem_y_hot, ptr_y_raw) = create_mapped_storage_buffer(d_model * 4)?;
-            let (buf_x_signs, mem_x_signs, ptr_x_signs_raw) = create_mapped_storage_buffer(((d_model / 32) * 4).max(64))?;
 
             // 6. Upload Weights into DEVICE_LOCAL GPU VRAM via Staging Buffer
-            let max_hot_sz = layer_hot_blocks.iter().map(|(hb, _)| hb.len()).max().unwrap_or(64).max(64);
-            let max_cold_sz = layer_cold_blocks
-                .map(|cb| cb.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0))
-                .unwrap_or(0);
-            let max_staging_sz = max_hot_sz.max(max_cold_sz).max(64);
+            let max_staging_sz = layer_hot_blocks
+                .iter()
+                .map(|(hb, _)| hb.len())
+                .max()
+                .unwrap_or(64)
+                .max(64);
             let (staging_buf, staging_mem, staging_ptr) = {
                 let sz = (max_staging_sz as u64 + 63) & !63;
                 let buf_info = VkBufferCreateInfo {
@@ -1383,8 +1473,10 @@ impl VulkanHotStratumExecutor {
                 let mut req = VkMemoryRequirements::default();
                 vk_get_buf_mem_req(device, buf, &mut req);
 
-                let mem_type = find_memory_type(req.memory_type_bits, 0x02 | 0x04)
-                    .ok_or_else(|| "No suitable host-visible memory for staging buffer".to_string())?;
+                let mem_type =
+                    find_memory_type(req.memory_type_bits, 0x02 | 0x04).ok_or_else(|| {
+                        "No suitable host-visible memory for staging buffer".to_string()
+                    })?;
 
                 let alloc_info = VkMemoryAllocateInfo {
                     s_type: 5,
@@ -1395,7 +1487,10 @@ impl VulkanHotStratumExecutor {
                 let mut mem: u64 = 0;
                 let res = vk_alloc_mem(device, &alloc_info, std::ptr::null(), &mut mem);
                 if res != 0 {
-                    return Err(format!("vkAllocateMemory failed for staging buffer: {}", res));
+                    return Err(format!(
+                        "vkAllocateMemory failed for staging buffer: {}",
+                        res
+                    ));
                 }
                 if vk_bind_buf_mem(device, buf, mem, 0) != 0 {
                     return Err("vkBindBufferMemory failed for staging buffer".to_string());
@@ -1412,7 +1507,11 @@ impl VulkanHotStratumExecutor {
             for &(hot_bytes, hot_count) in layer_hot_blocks {
                 let (w_buf, w_mem) = create_device_local_buffer(hot_bytes.len().max(64))?;
                 if !hot_bytes.is_empty() {
-                    std::ptr::copy_nonoverlapping(hot_bytes.as_ptr(), staging_ptr as *mut u8, hot_bytes.len());
+                    std::ptr::copy_nonoverlapping(
+                        hot_bytes.as_ptr(),
+                        staging_ptr as *mut u8,
+                        hot_bytes.len(),
+                    );
 
                     let begin_info = VkCommandBufferBeginInfo {
                         s_type: 42, // VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
@@ -1446,48 +1545,6 @@ impl VulkanHotStratumExecutor {
                     vk_reset_cmd_buf(cmd_buf, 0);
                 }
                 layer_weight_buffers.push((w_buf, w_mem, hot_count));
-            }
-
-            let mut layer_cold_buffers = Vec::new();
-            if let Some(cold_blocks) = layer_cold_blocks {
-                for &(cold_bytes, cold_count, _) in cold_blocks {
-                    let (w_buf, w_mem) = create_device_local_buffer(cold_bytes.len().max(64))?;
-                    if !cold_bytes.is_empty() {
-                        std::ptr::copy_nonoverlapping(cold_bytes.as_ptr(), staging_ptr as *mut u8, cold_bytes.len());
-
-                        let begin_info = VkCommandBufferBeginInfo {
-                            s_type: 42,
-                            p_next: std::ptr::null(),
-                            flags: 1,
-                            p_inheritance_info: std::ptr::null(),
-                        };
-                        vk_begin_cmd_buf(cmd_buf, &begin_info);
-                        let copy_region = VkBufferCopy {
-                            src_offset: 0,
-                            dst_offset: 0,
-                            size: cold_bytes.len() as u64,
-                        };
-                        vk_cmd_copy_buffer(cmd_buf, staging_buf, w_buf, 1, &copy_region);
-                        vk_end_cmd_buf(cmd_buf);
-
-                        vk_reset_fences(device, 1, &fence);
-                        let submit_info = VkSubmitInfo {
-                            s_type: 4,
-                            p_next: std::ptr::null(),
-                            wait_semaphore_count: 0,
-                            p_wait_semaphores: std::ptr::null(),
-                            p_wait_dst_stage_mask: std::ptr::null(),
-                            command_buffer_count: 1,
-                            p_command_buffers: &cmd_buf,
-                            signal_semaphore_count: 0,
-                            p_signal_semaphores: std::ptr::null(),
-                        };
-                        vk_queue_submit(queue, 1, &submit_info, fence);
-                        vk_wait_fences(device, 1, &fence, 1, 5_000_000_000);
-                        vk_reset_cmd_buf(cmd_buf, 0);
-                    }
-                    layer_cold_buffers.push((w_buf, w_mem, cold_count));
-                }
             }
 
             // Free staging buffer
@@ -1567,7 +1624,13 @@ impl VulkanHotStratumExecutor {
                 p_push_constant_ranges: &pc_range,
             };
             let mut pipeline_layout: u64 = 0;
-            if vk_create_pl_layout(device, &pl_layout_info, std::ptr::null(), &mut pipeline_layout) != 0 {
+            if vk_create_pl_layout(
+                device,
+                &pl_layout_info,
+                std::ptr::null(),
+                &mut pipeline_layout,
+            ) != 0
+            {
                 return Err("vkCreatePipelineLayout failed".to_string());
             }
 
@@ -1591,7 +1654,8 @@ impl VulkanHotStratumExecutor {
                 base_pipeline_index: -1,
             };
             let mut pipeline: u64 = 0;
-            if vk_create_comp_pl(device, 0, 1, &comp_pl_info, std::ptr::null(), &mut pipeline) != 0 {
+            if vk_create_comp_pl(device, 0, 1, &comp_pl_info, std::ptr::null(), &mut pipeline) != 0
+            {
                 return Err("vkCreateComputePipelines failed".to_string());
             }
 
@@ -1628,14 +1692,31 @@ impl VulkanHotStratumExecutor {
 
             for (l_idx, &(w_buf, _, _)) in layer_weight_buffers.iter().enumerate() {
                 let b_infos = [
-                    VkDescriptorBufferInfo { buffer: w_buf, offset: 0, range: u64::MAX }, // VK_WHOLE_SIZE
-                    VkDescriptorBufferInfo { buffer: buf_x_in, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: buf_h_hidden, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: buf_y_hot, offset: 0, range: u64::MAX },
+                    VkDescriptorBufferInfo {
+                        buffer: w_buf,
+                        offset: 0,
+                        range: u64::MAX,
+                    }, // VK_WHOLE_SIZE
+                    VkDescriptorBufferInfo {
+                        buffer: buf_x_in,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: buf_h_hidden,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: buf_y_hot,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
                 ];
-                let mut writes = Vec::with_capacity(4);
-                for b in 0..4 {
-                    writes.push(VkWriteDescriptorSet {
+                let writes: Vec<VkWriteDescriptorSet> = b_infos
+                    .iter()
+                    .enumerate()
+                    .map(|(b, info)| VkWriteDescriptorSet {
                         s_type: 35, // VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
                         p_next: std::ptr::null(),
                         dst_set: desc_sets[l_idx],
@@ -1644,152 +1725,11 @@ impl VulkanHotStratumExecutor {
                         descriptor_count: 1,
                         descriptor_type: 7,
                         p_image_info: std::ptr::null(),
-                        p_buffer_info: &b_infos[b],
+                        p_buffer_info: info,
                         p_texel_buffer_view: std::ptr::null(),
-                    });
-                }
+                    })
+                    .collect();
                 vk_update_desc_sets(device, 4, writes.as_ptr(), 0, std::ptr::null());
-            }
-
-            // 10.1 Optional Cold Stratum Pipeline (DualRotor Bitplanes + E8 Gosset Lattice)
-            let has_cold = layer_cold_blocks.is_some() && !layer_cold_buffers.is_empty();
-            let mut shader_module_e8 = 0u64;
-            let mut desc_set_layout_e8 = 0u64;
-            let mut pipeline_layout_e8 = 0u64;
-            let mut pipeline_e8 = 0u64;
-            let mut desc_pool_e8 = 0u64;
-            let mut desc_sets_e8 = Vec::new();
-
-            if has_cold {
-                let shader_info_e8 = VkShaderModuleCreateInfo {
-                    s_type: 16,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    code_size: HOT_STRATUM_E8_SPIRV.len(),
-                    p_code: HOT_STRATUM_E8_SPIRV.as_ptr() as *const u32,
-                };
-                if vk_create_shader(device, &shader_info_e8, std::ptr::null(), &mut shader_module_e8) != 0 {
-                    return Err("vkCreateShaderModule failed for HOT_STRATUM_E8_SPIRV".to_string());
-                }
-
-                let bindings_e8 = [
-                    VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 3, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 4, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 5, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                    VkDescriptorSetLayoutBinding { binding: 6, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x00000020, p_immutable_samplers: std::ptr::null() },
-                ];
-                let dsl_info_e8 = VkDescriptorSetLayoutCreateInfo {
-                    s_type: 32,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    binding_count: 7,
-                    p_bindings: bindings_e8.as_ptr(),
-                };
-                if vk_create_dsl(device, &dsl_info_e8, std::ptr::null(), &mut desc_set_layout_e8) != 0 {
-                    return Err("vkCreateDescriptorSetLayout failed for E8".to_string());
-                }
-
-                let pc_range_e8 = VkPushConstantRange {
-                    stage_flags: 0x00000020,
-                    offset: 0,
-                    size: std::mem::size_of::<VulkanE8StratumPushConstants>() as u32,
-                };
-                let pl_layout_info_e8 = VkPipelineLayoutCreateInfo {
-                    s_type: 30,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    set_layout_count: 1,
-                    p_set_layouts: &desc_set_layout_e8,
-                    push_constant_range_count: 1,
-                    p_push_constant_ranges: &pc_range_e8,
-                };
-                if vk_create_pl_layout(device, &pl_layout_info_e8, std::ptr::null(), &mut pipeline_layout_e8) != 0 {
-                    return Err("vkCreatePipelineLayout failed for E8".to_string());
-                }
-
-                let entry_name = CString::new("main").unwrap();
-                let comp_pl_info_e8 = VkComputePipelineCreateInfo {
-                    s_type: 29,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    stage: VkPipelineShaderStageCreateInfo {
-                        s_type: 18,
-                        p_next: std::ptr::null(),
-                        flags: 0,
-                        stage: 0x00000020,
-                        module: shader_module_e8,
-                        p_name: entry_name.as_ptr(),
-                        p_specialization_info: std::ptr::null(),
-                    },
-                    layout: pipeline_layout_e8,
-                    base_pipeline_handle: 0,
-                    base_pipeline_index: -1,
-                };
-                if vk_create_comp_pl(device, 0, 1, &comp_pl_info_e8, std::ptr::null(), &mut pipeline_e8) != 0 {
-                    return Err("vkCreateComputePipelines failed for E8".to_string());
-                }
-
-                let pool_size_e8 = VkDescriptorPoolSize {
-                    ty: 7,
-                    descriptor_count: (num_layers * 7) as u32,
-                };
-                let pool_info_e8 = VkDescriptorPoolCreateInfo {
-                    s_type: 33,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    max_sets: num_layers as u32,
-                    pool_size_count: 1,
-                    p_pool_sizes: &pool_size_e8,
-                };
-                if vk_create_desc_pool(device, &pool_info_e8, std::ptr::null(), &mut desc_pool_e8) != 0 {
-                    return Err("vkCreateDescriptorPool failed for E8".to_string());
-                }
-
-                let layouts_vec_e8 = vec![desc_set_layout_e8; num_layers];
-                desc_sets_e8 = vec![0u64; num_layers];
-                let ds_alloc_info_e8 = VkDescriptorSetAllocateInfo {
-                    s_type: 34,
-                    p_next: std::ptr::null(),
-                    descriptor_pool: desc_pool_e8,
-                    descriptor_set_count: num_layers as u32,
-                    p_set_layouts: layouts_vec_e8.as_ptr(),
-                };
-                if vk_alloc_desc_sets(device, &ds_alloc_info_e8, desc_sets_e8.as_mut_ptr()) != 0 {
-                    return Err("vkAllocateDescriptorSets failed for E8".to_string());
-                }
-
-                let cold_blocks = layer_cold_blocks.unwrap();
-                for (l_idx, &(w_cold_buf, _, _)) in layer_cold_buffers.iter().enumerate() {
-                    let _cold_hdr = &cold_blocks[l_idx].2;
-                    let b_infos_e8 = [
-                        VkDescriptorBufferInfo { buffer: w_cold_buf, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: buf_x_in, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: buf_h_hidden, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: w_cold_buf, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: buf_y_hot, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: w_cold_buf, offset: 0, range: u64::MAX },
-                        VkDescriptorBufferInfo { buffer: buf_x_signs, offset: 0, range: u64::MAX },
-                    ];
-                    let mut writes_e8 = Vec::with_capacity(7);
-                    for b in 0..7 {
-                        writes_e8.push(VkWriteDescriptorSet {
-                            s_type: 35,
-                            p_next: std::ptr::null(),
-                            dst_set: desc_sets_e8[l_idx],
-                            dst_binding: b as u32,
-                            dst_array_element: 0,
-                            descriptor_count: 1,
-                            descriptor_type: 7,
-                            p_image_info: std::ptr::null(),
-                            p_buffer_info: &b_infos_e8[b],
-                            p_texel_buffer_view: std::ptr::null(),
-                        });
-                    }
-                    vk_update_desc_sets(device, 7, writes_e8.as_ptr(), 0, std::ptr::null());
-                }
             }
 
             // 11. Pre-Record Reusable Command Buffers per Layer (Zero-Overhead Hot Path)
@@ -1805,13 +1745,11 @@ impl VulkanHotStratumExecutor {
                 return Err("vkAllocateCommandBuffers for layer command buffers failed".to_string());
             }
 
-            let cold_blocks_ref = layer_cold_blocks;
             for l in 0..num_layers {
                 let cb = layer_cmd_bufs[l];
                 let hot_count = layer_weight_buffers.get(l).map(|w| w.2).unwrap_or(0);
-                let cold_count = layer_cold_buffers.get(l).map(|w| w.2).unwrap_or(0);
 
-                if hot_count == 0 && cold_count == 0 {
+                if hot_count == 0 {
                     continue;
                 }
 
@@ -1897,107 +1835,7 @@ impl VulkanHotStratumExecutor {
                         &pc_pass1 as *const _ as *const c_void,
                     );
                     let d_pairs = (d_model as u32) / 2;
-                    let groups_pass1 = (d_pairs + 15) / 16;
-                    vk_cmd_dispatch(cb, groups_pass1, 1, 1);
-                }
-
-                if has_cold && cold_count > 0 {
-                    let cold_hdr = &cold_blocks_ref.unwrap()[l].2;
-
-                    // Barrier between Hot and Cold passes
-                    let barrier_hot_to_cold = VkMemoryBarrier {
-                        s_type: 46,
-                        p_next: std::ptr::null(),
-                        src_access_mask: 0x00000040 | 0x00000020,
-                        dst_access_mask: 0x00000040 | 0x00000020,
-                    };
-                    vk_cmd_barrier(
-                        cb,
-                        0x00000800,
-                        0x00000800,
-                        0,
-                        1,
-                        &barrier_hot_to_cold,
-                        0,
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null(),
-                    );
-
-                    // E8 PASS 0: DualRotor Gate & Up bitwise POPCNT
-                    vk_cmd_bind_pipeline(cb, 1, pipeline_e8);
-                    vk_cmd_bind_desc_sets(
-                        cb,
-                        1,
-                        pipeline_layout_e8,
-                        0,
-                        1,
-                        &desc_sets_e8[l],
-                        0,
-                        std::ptr::null(),
-                    );
-
-                    let pc_e8_pass0 = VulkanE8StratumPushConstants {
-                        d_model: d_model as u32,
-                        neuron_count: cold_count,
-                        pass_id: 0,
-                        layer_gamma: if cold_hdr.layer_gamma > 0.0 { cold_hdr.layer_gamma } else { 1.0 },
-                        beta: 0.79788456,
-                        gate_gamma: if cold_hdr.gate_gamma > 0.0 { cold_hdr.gate_gamma } else { 1.0 },
-                        up_gamma: if cold_hdr.up_gamma > 0.0 { cold_hdr.up_gamma } else { 1.0 },
-                        words_per_row: (d_model as u32) / 32,
-                    };
-                    vk_cmd_push_constants(
-                        cb,
-                        pipeline_layout_e8,
-                        0x00000020,
-                        0,
-                        32,
-                        &pc_e8_pass0 as *const _ as *const c_void,
-                    );
-                    vk_cmd_dispatch(cb, cold_count, 1, 1);
-
-                    // Barrier between E8 Pass 0 and Pass 1
-                    let mem_barrier_e8 = VkMemoryBarrier {
-                        s_type: 46,
-                        p_next: std::ptr::null(),
-                        src_access_mask: 0x00000040,
-                        dst_access_mask: 0x00000020,
-                    };
-                    vk_cmd_barrier(
-                        cb,
-                        0x00000800,
-                        0x00000800,
-                        0,
-                        1,
-                        &mem_barrier_e8,
-                        0,
-                        std::ptr::null(),
-                        0,
-                        std::ptr::null(),
-                    );
-
-                    // E8 PASS 1: Gosset Lattice Down Accumulation
-                    let pc_e8_pass1 = VulkanE8StratumPushConstants {
-                        d_model: d_model as u32,
-                        neuron_count: cold_count,
-                        pass_id: 1,
-                        layer_gamma: if cold_hdr.layer_gamma > 0.0 { cold_hdr.layer_gamma } else { 1.0 },
-                        beta: 0.79788456,
-                        gate_gamma: if cold_hdr.gate_gamma > 0.0 { cold_hdr.gate_gamma } else { 1.0 },
-                        up_gamma: if cold_hdr.up_gamma > 0.0 { cold_hdr.up_gamma } else { 1.0 },
-                        words_per_row: (d_model as u32) / 32,
-                    };
-                    vk_cmd_push_constants(
-                        cb,
-                        pipeline_layout_e8,
-                        0x00000020,
-                        0,
-                        32,
-                        &pc_e8_pass1 as *const _ as *const c_void,
-                    );
-                    let d_pairs = (d_model as u32) / 2;
-                    let groups_pass1 = (d_pairs + 15) / 16;
+                    let groups_pass1 = d_pairs.div_ceil(16);
                     vk_cmd_dispatch(cb, groups_pass1, 1, 1);
                 }
 
@@ -2024,20 +1862,9 @@ impl VulkanHotStratumExecutor {
                 layer_cmd_bufs,
                 fence,
                 layer_weight_buffers,
-                has_cold,
-                shader_module_e8,
-                desc_set_layout_e8,
-                pipeline_layout_e8,
-                pipeline_e8,
-                desc_pool_e8,
-                desc_sets_e8,
-                layer_cold_buffers,
                 buf_x_in,
                 mem_x_in,
                 ptr_x_in: ptr_x_raw as *mut f32,
-                buf_x_signs,
-                mem_x_signs,
-                ptr_x_signs: ptr_x_signs_raw as *mut u32,
                 buf_h_hidden,
                 mem_h_hidden,
                 buf_y_hot,
@@ -2048,7 +1875,10 @@ impl VulkanHotStratumExecutor {
                 vk_begin_cmd_buf: load_vk!(b"vkBeginCommandBuffer\0", PfnVkBeginCommandBuffer),
                 vk_end_cmd_buf: load_vk!(b"vkEndCommandBuffer\0", PfnVkEndCommandBuffer),
                 vk_cmd_bind_pipeline: load_vk!(b"vkCmdBindPipeline\0", PfnVkCmdBindPipeline),
-                vk_cmd_bind_desc_sets: load_vk!(b"vkCmdBindDescriptorSets\0", PfnVkCmdBindDescriptorSets),
+                vk_cmd_bind_desc_sets: load_vk!(
+                    b"vkCmdBindDescriptorSets\0",
+                    PfnVkCmdBindDescriptorSets
+                ),
                 vk_cmd_push_constants: load_vk!(b"vkCmdPushConstants\0", PfnVkCmdPushConstants),
                 vk_cmd_dispatch: load_vk!(b"vkCmdDispatch\0", PfnVkCmdDispatch),
                 vk_cmd_barrier: load_vk!(b"vkCmdPipelineBarrier\0", PfnVkCmdPipelineBarrier),
@@ -2062,10 +1892,10 @@ impl VulkanHotStratumExecutor {
 
     #[inline(always)]
     pub fn has_cold_stratum(&self) -> bool {
-        self.has_cold
+        false
     }
 
-    /// Executes the full SwiGLU FFN (Hot + Cold E8) for `layer_idx` physically on the Vulkan GPU.
+    /// Executes the Hot Stratum SwiGLU FFN for `layer_idx` physically on the Vulkan GPU.
     /// Uses pre-recorded command buffers and spin-wait fence resolution for sub-millisecond dispatch.
     pub fn execute_layer_hot_stratum(
         &self,
@@ -2077,8 +1907,7 @@ impl VulkanHotStratumExecutor {
             return Err(format!("Layer {} out of range", layer_idx));
         }
         let hot_count = self.layer_weight_buffers[layer_idx].2;
-        let cold_count = self.layer_cold_buffers.get(layer_idx).map(|w| w.2).unwrap_or(0);
-        if hot_count == 0 && cold_count == 0 {
+        if hot_count == 0 {
             return Ok(());
         }
 
@@ -2094,21 +1923,6 @@ impl VulkanHotStratumExecutor {
         unsafe {
             // 1. Copy input vector into persistent mapped host-coherent buffer
             std::ptr::copy_nonoverlapping(input.as_ptr(), self.ptr_x_in, self.d_model);
-
-            // 1.1 If Cold Stratum is active, binarize input signs into buffer
-            if self.has_cold && !self.ptr_x_signs.is_null() {
-                let wpr = self.d_model / 32;
-                for w in 0..wpr {
-                    let base = w * 32;
-                    let mut bits = 0u32;
-                    for b in 0..32 {
-                        if input[base + b] >= 0.0 {
-                            bits |= 1u32 << b;
-                        }
-                    }
-                    *self.ptr_x_signs.add(w) = bits;
-                }
-            }
 
             // Zero out ptr_y_hot accumulation buffer
             std::ptr::write_bytes(self.ptr_y_hot, 0, self.d_model);
@@ -2139,10 +1953,8 @@ impl VulkanHotStratumExecutor {
                 }
                 std::hint::spin_loop();
             }
-            if !completed {
-                if vk_wait_fences(device, 1, &fence, 1, 2_000_000_000) != 0 {
-                    return Err("vkWaitForFences timeout or device lost".to_string());
-                }
+            if !completed && vk_wait_fences(device, 1, &fence, 1, 2_000_000_000) != 0 {
+                return Err("vkWaitForFences timeout or device lost".to_string());
             }
 
             // 4. Accumulate GPU result into output slice
@@ -2179,7 +1991,8 @@ impl VulkanInt4Executor {
                 return Err(format!("layer {l} out of range"));
             }
         }
-        let bufs: Vec<*mut core::ffi::c_void> = layers.iter().map(|&l| self.layer_cmd_bufs[l]).collect();
+        let bufs: Vec<*mut core::ffi::c_void> =
+            layers.iter().map(|&l| self.layer_cmd_bufs[l]).collect();
         let mut submit_us = 0.0f64;
         let mut wait_us = 0.0f64;
         unsafe {
@@ -2228,45 +2041,44 @@ impl Drop for VulkanHotStratumExecutor {
         #[cfg(target_os = "linux")]
         unsafe {
             if !self.device.is_null() && !self.lib_handle.is_null() {
-                let sym_wait = libc::dlsym(self.lib_handle, b"vkDeviceWaitIdle\0".as_ptr() as *const _);
+                let sym_wait = libc::dlsym(self.lib_handle, c"vkDeviceWaitIdle".as_ptr());
                 if !sym_wait.is_null() {
                     let vk_device_wait_idle: PfnVkDeviceWaitIdle = std::mem::transmute(sym_wait);
                     let _ = vk_device_wait_idle(self.device);
                 }
 
-                let vk_destroy_fence: PfnVkDestroyFence = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyFence\0".as_ptr() as *const _)
-                );
+                let vk_destroy_fence: PfnVkDestroyFence =
+                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyFence".as_ptr()));
                 let vk_destroy_cmd_pool: PfnVkDestroyCommandPool = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyCommandPool\0".as_ptr() as *const _)
+                    libc::dlsym(self.lib_handle, c"vkDestroyCommandPool".as_ptr()),
                 );
                 let vk_destroy_desc_pool: PfnVkDestroyDescriptorPool = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyDescriptorPool\0".as_ptr() as *const _)
+                    libc::dlsym(self.lib_handle, c"vkDestroyDescriptorPool".as_ptr()),
                 );
-                let vk_destroy_pipeline: PfnVkDestroyPipeline = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyPipeline\0".as_ptr() as *const _)
-                );
+                let vk_destroy_pipeline: PfnVkDestroyPipeline = std::mem::transmute(libc::dlsym(
+                    self.lib_handle,
+                    c"vkDestroyPipeline".as_ptr(),
+                ));
                 let vk_destroy_pl_layout: PfnVkDestroyPipelineLayout = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyPipelineLayout\0".as_ptr() as *const _)
+                    libc::dlsym(self.lib_handle, c"vkDestroyPipelineLayout".as_ptr()),
                 );
                 let vk_destroy_dsl: PfnVkDestroyDescriptorSetLayout = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyDescriptorSetLayout\0".as_ptr() as *const _)
+                    libc::dlsym(self.lib_handle, c"vkDestroyDescriptorSetLayout".as_ptr()),
                 );
-                let vk_destroy_shader: PfnVkDestroyShaderModule = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyShaderModule\0".as_ptr() as *const _)
-                );
-                let vk_destroy_buf: PfnVkDestroyBuffer = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyBuffer\0".as_ptr() as *const _)
-                );
-                let vk_free_mem: PfnVkFreeMemory = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkFreeMemory\0".as_ptr() as *const _)
-                );
-                let vk_destroy_dev: PfnVkDestroyDevice = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyDevice\0".as_ptr() as *const _)
-                );
-                let vk_destroy_inst: PfnVkDestroyInstance = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, b"vkDestroyInstance\0".as_ptr() as *const _)
-                );
+                let vk_destroy_shader: PfnVkDestroyShaderModule = std::mem::transmute(libc::dlsym(
+                    self.lib_handle,
+                    c"vkDestroyShaderModule".as_ptr(),
+                ));
+                let vk_destroy_buf: PfnVkDestroyBuffer =
+                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyBuffer".as_ptr()));
+                let vk_free_mem: PfnVkFreeMemory =
+                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkFreeMemory".as_ptr()));
+                let vk_destroy_dev: PfnVkDestroyDevice =
+                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyDevice".as_ptr()));
+                let vk_destroy_inst: PfnVkDestroyInstance = std::mem::transmute(libc::dlsym(
+                    self.lib_handle,
+                    c"vkDestroyInstance".as_ptr(),
+                ));
 
                 vk_destroy_fence(self.device, self.fence, std::ptr::null());
                 vk_destroy_cmd_pool(self.device, self.cmd_pool, std::ptr::null());
@@ -2279,32 +2091,6 @@ impl Drop for VulkanHotStratumExecutor {
                 for &(buf, mem, _) in &self.layer_weight_buffers {
                     vk_destroy_buf(self.device, buf, std::ptr::null());
                     vk_free_mem(self.device, mem, std::ptr::null());
-                }
-
-                if self.has_cold {
-                    if self.desc_pool_e8 != 0 {
-                        vk_destroy_desc_pool(self.device, self.desc_pool_e8, std::ptr::null());
-                    }
-                    if self.pipeline_e8 != 0 {
-                        vk_destroy_pipeline(self.device, self.pipeline_e8, std::ptr::null());
-                    }
-                    if self.pipeline_layout_e8 != 0 {
-                        vk_destroy_pl_layout(self.device, self.pipeline_layout_e8, std::ptr::null());
-                    }
-                    if self.desc_set_layout_e8 != 0 {
-                        vk_destroy_dsl(self.device, self.desc_set_layout_e8, std::ptr::null());
-                    }
-                    if self.shader_module_e8 != 0 {
-                        vk_destroy_shader(self.device, self.shader_module_e8, std::ptr::null());
-                    }
-                    for &(buf, mem, _) in &self.layer_cold_buffers {
-                        vk_destroy_buf(self.device, buf, std::ptr::null());
-                        vk_free_mem(self.device, mem, std::ptr::null());
-                    }
-                    if self.buf_x_signs != 0 {
-                        vk_destroy_buf(self.device, self.buf_x_signs, std::ptr::null());
-                        vk_free_mem(self.device, self.mem_x_signs, std::ptr::null());
-                    }
                 }
 
                 vk_destroy_buf(self.device, self.buf_x_in, std::ptr::null());
@@ -2343,10 +2129,16 @@ mod tests {
             assert!(!dev.name.is_empty());
             assert!(dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64);
             if dev.vendor_id == VENDOR_ID_NVIDIA {
-                assert_eq!(dev.native_subgroup_size, 32, "NVIDIA warp size must be exactly 32");
+                assert_eq!(
+                    dev.native_subgroup_size, 32,
+                    "NVIDIA warp size must be exactly 32"
+                );
             }
             if dev.vendor_id == VENDOR_ID_AMD {
-                assert!(dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64, "AMD wave must be 32 or 64");
+                assert!(
+                    dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64,
+                    "AMD wave must be 32 or 64"
+                );
             }
         }
     }
@@ -2361,7 +2153,11 @@ mod tests {
             HOT_STRATUM_SPIRV[3],
         ]);
         assert_eq!(magic, 0x07230203, "Invalid SPIR-V magic header");
-        assert_eq!(HOT_STRATUM_SPIRV.len() % 4, 0, "SPIR-V bytecode must be multiple of 4 bytes");
+        assert_eq!(
+            HOT_STRATUM_SPIRV.len() % 4,
+            0,
+            "SPIR-V bytecode must be multiple of 4 bytes"
+        );
     }
 
     #[test]
@@ -2397,14 +2193,15 @@ mod tests {
         };
 
         let mut x = vec![0.0f32; d_model];
-        for j in 0..d_model {
-            x[j] = ((j as f32) * 0.07).cos() * 0.5;
+        for (j, slot) in x.iter_mut().enumerate() {
+            *slot = ((j as f32) * 0.07).cos() * 0.5;
         }
 
         // Reference CPU calculation
         let gate_w = &weights_f16[0..(hot_count as usize) * d_model];
         let up_w = &weights_f16[(hot_count as usize) * d_model..2 * (hot_count as usize) * d_model];
-        let down_w = &weights_f16[2 * (hot_count as usize) * d_model..3 * (hot_count as usize) * d_model];
+        let down_w =
+            &weights_f16[2 * (hot_count as usize) * d_model..3 * (hot_count as usize) * d_model];
 
         let mut y_cpu = vec![0.0f32; d_model];
         for i in 0..(hot_count as usize) {
@@ -2423,9 +2220,12 @@ mod tests {
         // Execute on real GPU hardware via VulkanHotStratumExecutor (both NVIDIA RTX and AMD Radeon)
         let layers = [(raw_bytes, hot_count)];
         for &prefer_nvidia in &[true, false] {
-            if let Ok(exec) = VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layers, prefer_nvidia) {
+            if let Ok(exec) =
+                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layers, prefer_nvidia)
+            {
                 let mut y_gpu = vec![0.0f32; d_model];
-                exec.execute_layer_hot_stratum(0, &x, &mut y_gpu).expect("Vulkan GPU dispatch failed");
+                exec.execute_layer_hot_stratum(0, &x, &mut y_gpu)
+                    .expect("Vulkan GPU dispatch failed");
 
                 let mut max_diff = 0.0f32;
                 for j in 0..d_model {
@@ -2438,7 +2238,11 @@ mod tests {
                     "  [Vulkan Hardware Parity] GPU: {} (Wave{}) | max_diff = {:.8}",
                     exec.device_name, exec.subgroup_size, max_diff
                 );
-                assert!(max_diff < 1e-3, "GPU output diverged from CPU: max_diff={}", max_diff);
+                assert!(
+                    max_diff < 1e-3,
+                    "GPU output diverged from CPU: max_diff={}",
+                    max_diff
+                );
             }
         }
     }
@@ -2496,10 +2300,17 @@ mod tests {
             };
             let layer_hot_blocks = vec![(raw_bytes, hot_count)];
 
-            let executor_res = VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layer_hot_blocks, true);
-            assert!(executor_res.is_ok(), "Failed to create VulkanHotStratumExecutor with cooperative matrix on NVIDIA");
+            let executor_res =
+                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layer_hot_blocks, true);
+            assert!(
+                executor_res.is_ok(),
+                "Failed to create VulkanHotStratumExecutor with cooperative matrix on NVIDIA"
+            );
             let exec = executor_res.unwrap();
-            assert!(exec.supports_cooperative_matrix, "Executor must report active cooperative matrix support on NVIDIA");
+            assert!(
+                exec.supports_cooperative_matrix,
+                "Executor must report active cooperative matrix support on NVIDIA"
+            );
             println!(
                 "[Vulkan Verification SUCCESS] Initialized {} with VK_KHR_cooperative_matrix enabled!",
                 exec.device_name
@@ -2711,8 +2522,6 @@ pub struct VkPhysicalDevicePropertiesWithLimits {
     pub limits: VkPhysicalDeviceLimits,
 }
 
-
-
 /// VkQueryPoolCreateInfo (VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11).
 #[repr(C)]
 pub struct VkQueryPoolCreateInfo {
@@ -2803,8 +2612,11 @@ impl VulkanInt4Executor {
         layer_hot_blocks: &[(&[u8], u32)],
         prefer_nvidia: bool,
     ) -> Result<Self, String> {
-        if d_model == 0 || d_model % 2 != 0 {
-            return Err(format!("INT4 executor needs an even d_model (got {})", d_model));
+        if d_model == 0 || !d_model.is_multiple_of(2) {
+            return Err(format!(
+                "INT4 executor needs an even d_model (got {})",
+                d_model
+            ));
         }
         if layer_hot_blocks.is_empty() {
             return Err("no hot blocks supplied to the INT4 executor".to_string());
@@ -2814,7 +2626,10 @@ impl VulkanInt4Executor {
             if raw.len() < need {
                 return Err(format!(
                     "layer {}: INT4 hot block is {} B, needs {} B for n_hot={}",
-                    i, raw.len(), need, n_hot
+                    i,
+                    raw.len(),
+                    need,
+                    n_hot
                 ));
             }
         }
@@ -2826,7 +2641,10 @@ impl VulkanInt4Executor {
 
         unsafe {
             let lib_name = b"libvulkan.so.1\0";
-            let lib = libc::dlopen(lib_name.as_ptr() as *const _, libc::RTLD_LAZY | libc::RTLD_NODELETE);
+            let lib = libc::dlopen(
+                lib_name.as_ptr() as *const _,
+                libc::RTLD_LAZY | libc::RTLD_NODELETE,
+            );
             if lib.is_null() {
                 return Err("libvulkan.so.1 could not be loaded".to_string());
             }
@@ -2836,7 +2654,10 @@ impl VulkanInt4Executor {
                     let sym = libc::dlsym(lib, $name.as_ptr() as *const _);
                     if sym.is_null() {
                         libc::dlclose(lib);
-                        return Err(format!("missing Vulkan symbol: {}", String::from_utf8_lossy($name)));
+                        return Err(format!(
+                            "missing Vulkan symbol: {}",
+                            String::from_utf8_lossy($name)
+                        ));
                     }
                     std::mem::transmute::<*mut c_void, $ty>(sym)
                 }};
@@ -2844,31 +2665,55 @@ impl VulkanInt4Executor {
 
             let vk_create_instance = load_vk!(b"vkCreateInstance\0", PfnVkCreateInstance);
             let vk_destroy_instance = load_vk!(b"vkDestroyInstance\0", PfnDestroyInstance);
-            let vk_enum_devices = load_vk!(b"vkEnumeratePhysicalDevices\0", PfnVkEnumeratePhysicalDevices);
-            let vk_get_props = load_vk!(b"vkGetPhysicalDeviceProperties\0", PfnVkGetPhysicalDeviceProperties);
-            let vk_get_q_props = load_vk!(b"vkGetPhysicalDeviceQueueFamilyProperties\0", PfnVkGetPhysicalDeviceQueueFamilyProperties);
-            let vk_get_mem_props = load_vk!(b"vkGetPhysicalDeviceMemoryProperties\0", PfnVkGetPhysicalDeviceMemoryProperties);
+            let vk_enum_devices = load_vk!(
+                b"vkEnumeratePhysicalDevices\0",
+                PfnVkEnumeratePhysicalDevices
+            );
+            let vk_get_props = load_vk!(
+                b"vkGetPhysicalDeviceProperties\0",
+                PfnVkGetPhysicalDeviceProperties
+            );
+            let vk_get_q_props = load_vk!(
+                b"vkGetPhysicalDeviceQueueFamilyProperties\0",
+                PfnVkGetPhysicalDeviceQueueFamilyProperties
+            );
+            let vk_get_mem_props = load_vk!(
+                b"vkGetPhysicalDeviceMemoryProperties\0",
+                PfnVkGetPhysicalDeviceMemoryProperties
+            );
             let vk_create_device = load_vk!(b"vkCreateDevice\0", PfnVkCreateDevice);
             let vk_destroy_device = load_vk!(b"vkDestroyDevice\0", PfnVkDestroyDevice);
             let vk_get_queue = load_vk!(b"vkGetDeviceQueue\0", PfnVkGetDeviceQueue);
             let vk_create_buffer = load_vk!(b"vkCreateBuffer\0", PfnVkCreateBuffer);
             let vk_destroy_buffer = load_vk!(b"vkDestroyBuffer\0", PfnVkDestroyBuffer);
-            let vk_get_buf_req = load_vk!(b"vkGetBufferMemoryRequirements\0", PfnVkGetBufferMemoryRequirements);
+            let vk_get_buf_req = load_vk!(
+                b"vkGetBufferMemoryRequirements\0",
+                PfnVkGetBufferMemoryRequirements
+            );
             let vk_alloc_mem = load_vk!(b"vkAllocateMemory\0", PfnVkAllocateMemory);
             let vk_free_mem = load_vk!(b"vkFreeMemory\0", PfnVkFreeMemory);
             let vk_bind_buf_mem = load_vk!(b"vkBindBufferMemory\0", PfnVkBindBufferMemory);
             let vk_map_mem = load_vk!(b"vkMapMemory\0", PfnVkMapMemory);
             let vk_create_shader = load_vk!(b"vkCreateShaderModule\0", PfnVkCreateShaderModule);
             let vk_destroy_shader = load_vk!(b"vkDestroyShaderModule\0", PfnVkDestroyShaderModule);
-            let vk_create_dsl = load_vk!(b"vkCreateDescriptorSetLayout\0", PfnVkCreateDescriptorSetLayout);
-            let vk_destroy_dsl = load_vk!(b"vkDestroyDescriptorSetLayout\0", PfnVkDestroyDescriptorSetLayout);
+            let vk_create_dsl = load_vk!(
+                b"vkCreateDescriptorSetLayout\0",
+                PfnVkCreateDescriptorSetLayout
+            );
+            let vk_destroy_dsl = load_vk!(
+                b"vkDestroyDescriptorSetLayout\0",
+                PfnVkDestroyDescriptorSetLayout
+            );
             let vk_create_pl = load_vk!(b"vkCreatePipelineLayout\0", PfnVkCreatePipelineLayout);
             let vk_destroy_pl = load_vk!(b"vkDestroyPipelineLayout\0", PfnVkDestroyPipelineLayout);
-            let vk_create_pipeline = load_vk!(b"vkCreateComputePipelines\0", PfnVkCreateComputePipelines);
+            let vk_create_pipeline =
+                load_vk!(b"vkCreateComputePipelines\0", PfnVkCreateComputePipelines);
             let vk_destroy_pipeline = load_vk!(b"vkDestroyPipeline\0", PfnVkDestroyPipeline);
             let vk_create_pool = load_vk!(b"vkCreateDescriptorPool\0", PfnVkCreateDescriptorPool);
-            let vk_destroy_pool = load_vk!(b"vkDestroyDescriptorPool\0", PfnVkDestroyDescriptorPool);
-            let vk_alloc_sets = load_vk!(b"vkAllocateDescriptorSets\0", PfnVkAllocateDescriptorSets);
+            let vk_destroy_pool =
+                load_vk!(b"vkDestroyDescriptorPool\0", PfnVkDestroyDescriptorPool);
+            let vk_alloc_sets =
+                load_vk!(b"vkAllocateDescriptorSets\0", PfnVkAllocateDescriptorSets);
             let vk_update_sets = load_vk!(b"vkUpdateDescriptorSets\0", PfnVkUpdateDescriptorSets);
             let vk_create_cmd_pool = load_vk!(b"vkCreateCommandPool\0", PfnVkCreateCommandPool);
             let vk_destroy_cmd_pool = load_vk!(b"vkDestroyCommandPool\0", PfnVkDestroyCommandPool);
@@ -2918,7 +2763,9 @@ impl VulkanInt4Executor {
                 pp_enabled_extension_names: std::ptr::null(),
             };
             let mut instance: *mut c_void = std::ptr::null_mut();
-            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0 || instance.is_null() {
+            if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0
+                || instance.is_null()
+            {
                 libc::dlclose(lib);
                 return Err("vkCreateInstance failed".to_string());
             }
@@ -2940,8 +2787,14 @@ impl VulkanInt4Executor {
             for &p in &pdevs {
                 let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
                 vk_get_props(p, &mut props);
-                let n = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
-                let preferred = if prefer_nvidia { props.vendor_id == VENDOR_ID_NVIDIA } else { props.vendor_id == VENDOR_ID_AMD };
+                let n = CStr::from_ptr(props.device_name.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                let preferred = if prefer_nvidia {
+                    props.vendor_id == VENDOR_ID_NVIDIA
+                } else {
+                    props.vendor_id == VENDOR_ID_AMD
+                };
                 if name.is_empty() || preferred {
                     chosen = p;
                     name = n;
@@ -2949,7 +2802,6 @@ impl VulkanInt4Executor {
                     if preferred {
                         break;
                     }
-
                 }
             }
 
@@ -2958,7 +2810,9 @@ impl VulkanInt4Executor {
             vk_get_q_props(chosen, &mut qf_count, std::ptr::null_mut());
             let mut qf = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
             vk_get_q_props(chosen, &mut qf_count, qf.as_mut_ptr());
-            let qf_idx = qf.iter().position(|q| q.queue_count > 0 && (q.queue_flags & 0x1) != 0);
+            let qf_idx = qf
+                .iter()
+                .position(|q| q.queue_count > 0 && (q.queue_flags & 0x1) != 0);
             let qf_idx = match qf_idx {
                 Some(i) => i as u32,
                 None => {
@@ -2978,7 +2832,8 @@ impl VulkanInt4Executor {
                 queue_count: 1,
                 p_queue_priorities: &prio,
             };
-            let (coop_supported, _) = VulkanMemoryHostImporter::query_cooperative_matrix_support(lib, instance, chosen);
+            let (coop_supported, _) =
+                VulkanMemoryHostImporter::query_cooperative_matrix_support(lib, instance, chosen);
             let ext_name = b"VK_KHR_cooperative_matrix\0";
             let enabled_exts = [ext_name.as_ptr() as *const c_char];
             let mut coop_features = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
@@ -2990,18 +2845,28 @@ impl VulkanInt4Executor {
 
             let dev_info = VkDeviceCreateInfo {
                 s_type: 3,
-                p_next: if coop_supported { &mut coop_features as *mut _ as *mut c_void } else { std::ptr::null_mut() },
+                p_next: if coop_supported {
+                    &mut coop_features as *mut _ as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                },
                 flags: 0,
                 queue_create_info_count: 1,
                 p_queue_create_infos: &q_info,
                 enabled_layer_count: 0,
                 pp_enabled_layer_names: std::ptr::null(),
                 enabled_extension_count: if coop_supported { 1 } else { 0 },
-                pp_enabled_extension_names: if coop_supported { enabled_exts.as_ptr() } else { std::ptr::null() },
+                pp_enabled_extension_names: if coop_supported {
+                    enabled_exts.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
                 p_enabled_features: std::ptr::null(),
             };
             let mut device: *mut c_void = std::ptr::null_mut();
-            if vk_create_device(chosen, &dev_info, std::ptr::null(), &mut device) != 0 || device.is_null() {
+            if vk_create_device(chosen, &dev_info, std::ptr::null(), &mut device) != 0
+                || device.is_null()
+            {
                 vk_destroy_instance(instance, std::ptr::null());
                 libc::dlclose(lib);
                 return Err("vkCreateDevice failed".to_string());
@@ -3057,53 +2922,54 @@ impl VulkanInt4Executor {
             };
 
             // (buffer, memory, mapped-or-null)
-            let make_buffer = |bytes: usize, want_ptr: bool| -> Result<(u64, u64, *mut f32), String> {
-                let info = VkBufferCreateInfo {
-                    s_type: 12,
-                    p_next: std::ptr::null(),
-                    flags: 0,
-                    size: bytes as u64,
-                    usage: 0x20, // STORAGE_BUFFER
-                    sharing_mode: 0,
-                    queue_family_index_count: 0,
-                    p_queue_family_indices: std::ptr::null(),
-                };
-                let mut buf = 0u64;
-                if vk_create_buffer(device, &info, std::ptr::null(), &mut buf) != 0 {
-                    return Err("vkCreateBuffer failed".to_string());
-                }
-                let mut req: VkMemoryRequirements = std::mem::zeroed();
-                vk_get_buf_req(device, buf, &mut req);
-                let idx = find_mem(req.memory_type_bits, 0x02 | 0x04)
-                    .ok_or_else(|| "no HOST_VISIBLE|HOST_COHERENT memory type".to_string())?;
-                let alloc = VkMemoryAllocateInfo {
-                    s_type: 5,
-                    p_next: std::ptr::null(),
-                    allocation_size: req.size,
-                    memory_type_index: idx,
-                };
-                let mut mem = 0u64;
-                if vk_alloc_mem(device, &alloc, std::ptr::null(), &mut mem) != 0 {
-                    vk_destroy_buffer(device, buf, std::ptr::null());
-                    return Err("vkAllocateMemory failed".to_string());
-                }
-                if vk_bind_buf_mem(device, buf, mem, 0) != 0 {
-                    vk_free_mem(device, mem, std::ptr::null());
-                    vk_destroy_buffer(device, buf, std::ptr::null());
-                    return Err("vkBindBufferMemory failed".to_string());
-                }
-                let mut ptr: *mut f32 = std::ptr::null_mut();
-                if want_ptr {
-                    let mut raw: *mut c_void = std::ptr::null_mut();
-                    if vk_map_mem(device, mem, 0, u64::MAX, 0, &mut raw) != 0 {
+            let make_buffer =
+                |bytes: usize, want_ptr: bool| -> Result<(u64, u64, *mut f32), String> {
+                    let info = VkBufferCreateInfo {
+                        s_type: 12,
+                        p_next: std::ptr::null(),
+                        flags: 0,
+                        size: bytes as u64,
+                        usage: 0x20, // STORAGE_BUFFER
+                        sharing_mode: 0,
+                        queue_family_index_count: 0,
+                        p_queue_family_indices: std::ptr::null(),
+                    };
+                    let mut buf = 0u64;
+                    if vk_create_buffer(device, &info, std::ptr::null(), &mut buf) != 0 {
+                        return Err("vkCreateBuffer failed".to_string());
+                    }
+                    let mut req: VkMemoryRequirements = std::mem::zeroed();
+                    vk_get_buf_req(device, buf, &mut req);
+                    let idx = find_mem(req.memory_type_bits, 0x02 | 0x04)
+                        .ok_or_else(|| "no HOST_VISIBLE|HOST_COHERENT memory type".to_string())?;
+                    let alloc = VkMemoryAllocateInfo {
+                        s_type: 5,
+                        p_next: std::ptr::null(),
+                        allocation_size: req.size,
+                        memory_type_index: idx,
+                    };
+                    let mut mem = 0u64;
+                    if vk_alloc_mem(device, &alloc, std::ptr::null(), &mut mem) != 0 {
+                        vk_destroy_buffer(device, buf, std::ptr::null());
+                        return Err("vkAllocateMemory failed".to_string());
+                    }
+                    if vk_bind_buf_mem(device, buf, mem, 0) != 0 {
                         vk_free_mem(device, mem, std::ptr::null());
                         vk_destroy_buffer(device, buf, std::ptr::null());
-                        return Err("vkMapMemory failed".to_string());
+                        return Err("vkBindBufferMemory failed".to_string());
                     }
-                    ptr = raw as *mut f32;
-                }
-                Ok((buf, mem, ptr))
-            };
+                    let mut ptr: *mut f32 = std::ptr::null_mut();
+                    if want_ptr {
+                        let mut raw: *mut c_void = std::ptr::null_mut();
+                        if vk_map_mem(device, mem, 0, u64::MAX, 0, &mut raw) != 0 {
+                            vk_free_mem(device, mem, std::ptr::null());
+                            vk_destroy_buffer(device, buf, std::ptr::null());
+                            return Err("vkMapMemory failed".to_string());
+                        }
+                        ptr = raw as *mut f32;
+                    }
+                    Ok((buf, mem, ptr))
+                };
 
             // ---- shader + descriptor set layout (5 SSBOs) + pipeline ----
             let mut shader = 0u64;
@@ -3202,7 +3068,10 @@ impl VulkanInt4Executor {
 
             // ---- descriptor pool, one set per layer ----
             let n_layers = layer_hot_blocks.len() as u32;
-            let pool_size = VkDescriptorPoolSize { ty: 0x07, descriptor_count: n_layers * 5 };
+            let pool_size = VkDescriptorPoolSize {
+                ty: 0x07,
+                descriptor_count: n_layers * 5,
+            };
             let pool_info = VkDescriptorPoolCreateInfo {
                 s_type: 33,
                 p_next: std::ptr::null(),
@@ -3253,7 +3122,12 @@ impl VulkanInt4Executor {
 
             let (buf_x, mem_x, ptr_x) = make_buffer(d_model * 4, true)?;
             let (buf_h, mem_h, _) = make_buffer(
-                layer_hot_blocks.iter().map(|(_, n)| *n as usize).max().unwrap_or(1) * 4,
+                layer_hot_blocks
+                    .iter()
+                    .map(|(_, n)| *n as usize)
+                    .max()
+                    .unwrap_or(1)
+                    * 4,
                 false,
             )?;
             let (buf_y, mem_y, ptr_y) = make_buffer(d_model * 4, true)?;
@@ -3262,11 +3136,31 @@ impl VulkanInt4Executor {
             for (li, set) in sets.iter().enumerate() {
                 let (wbuf, _, _) = layer_buffers[li];
                 let infos = [
-                    VkDescriptorBufferInfo { buffer: wbuf, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: buf_x, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: wbuf, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: buf_h, offset: 0, range: u64::MAX },
-                    VkDescriptorBufferInfo { buffer: buf_y, offset: 0, range: u64::MAX },
+                    VkDescriptorBufferInfo {
+                        buffer: wbuf,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: buf_x,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: wbuf,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: buf_h,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
+                    VkDescriptorBufferInfo {
+                        buffer: buf_y,
+                        offset: 0,
+                        range: u64::MAX,
+                    },
                 ];
                 let writes: Vec<VkWriteDescriptorSet> = (0..5u32)
                     .map(|b| VkWriteDescriptorSet {
@@ -3282,7 +3176,13 @@ impl VulkanInt4Executor {
                         p_texel_buffer_view: std::ptr::null(),
                     })
                     .collect();
-                vk_update_sets(device, writes.len() as u32, writes.as_ptr(), 0, std::ptr::null());
+                vk_update_sets(
+                    device,
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                );
             }
 
             // ---- command pool / buffer / fence ----
@@ -3363,7 +3263,18 @@ impl VulkanInt4Executor {
                     src_access_mask: 0x40,
                     dst_access_mask: 0x20,
                 };
-                vk_barrier(cb, 0x800, 0x800, 0, 1, &mb, 0, std::ptr::null(), 0, std::ptr::null());
+                vk_barrier(
+                    cb,
+                    0x800,
+                    0x800,
+                    0,
+                    1,
+                    &mb,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                );
 
                 let pc1 = VulkanInt4PushConstants { pass_id: 1, ..pc0 };
                 vk_push(
@@ -3374,19 +3285,21 @@ impl VulkanInt4Executor {
                     std::mem::size_of::<VulkanInt4PushConstants>() as u32,
                     &pc1 as *const _ as *const c_void,
                 );
-                vk_dispatch(cb, ((d_model as u32) + 63) / 64, 1, 1);
+                vk_dispatch(cb, (d_model as u32).div_ceil(64), 1, 1);
 
                 if query_pool != 0 {
-
                     (qfns.write)(cb as u64, STAGE_BOTTOM_OF_PIPE, query_pool, 3);
-
                 }
 
                 if vk_end_cmd(cb) != 0 {
                     return Err("vkEndCommandBuffer failed".to_string());
                 }
             }
-            let fence_info = VkFenceCreateInfo { s_type: 8, p_next: std::ptr::null(), flags: 0 };
+            let fence_info = VkFenceCreateInfo {
+                s_type: 8,
+                p_next: std::ptr::null(),
+                flags: 0,
+            };
             let mut fence = 0u64;
             if vk_create_fence(device, &fence_info, std::ptr::null(), &mut fence) != 0 {
                 return Err("vkCreateFence failed".to_string());
@@ -3460,12 +3373,18 @@ impl VulkanInt4Executor {
     /// applies restitution to its own contribution).
     pub fn execute_layer(&mut self, layer: usize, x: &[f32], y: &mut [f32]) -> Result<(), String> {
         if layer >= self.layer_buffers.len() {
-            return Err(format!("layer {} out of range ({} layers)", layer, self.layer_buffers.len()));
+            return Err(format!(
+                "layer {} out of range ({} layers)",
+                layer,
+                self.layer_buffers.len()
+            ));
         }
         if x.len() != self.d_model || y.len() != self.d_model {
             return Err(format!(
                 "dimension mismatch: x={} y={} d_model={}",
-                x.len(), y.len(), self.d_model
+                x.len(),
+                y.len(),
+                self.d_model
             ));
         }
         let d = self.d_model;
@@ -3505,7 +3424,8 @@ impl VulkanInt4Executor {
         // ---- 3. host wait (spin or blocking) ----
         let t_wait = std::time::Instant::now();
         if self.wait_blocking {
-            let rc = unsafe { (self.fns.wait_fences)(self.device, 1, &self.fence, 1, 5_000_000_000) };
+            let rc =
+                unsafe { (self.fns.wait_fences)(self.device, 1, &self.fence, 1, 5_000_000_000) };
             if rc != 0 {
                 return Err("vkWaitForFences timed out on the INT4 pipeline".to_string());
             }
@@ -3519,8 +3439,9 @@ impl VulkanInt4Executor {
                 std::hint::spin_loop();
             }
             if !completed {
-                let rc =
-                    unsafe { (self.fns.wait_fences)(self.device, 1, &self.fence, 1, 5_000_000_000) };
+                let rc = unsafe {
+                    (self.fns.wait_fences)(self.device, 1, &self.fence, 1, 5_000_000_000)
+                };
                 if rc != 0 {
                     return Err("vkWaitForFences timed out on the INT4 pipeline".to_string());
                 }
@@ -3545,8 +3466,8 @@ impl VulkanInt4Executor {
                     QUERY_COUNT,
                     std::mem::size_of_val(&q),
                     q.as_mut_ptr() as *mut c_void,
-                    8,          // stride
-                    0x1 | 0x2,  // VK_QUERY_RESULT_64_BIT | WAIT_BIT
+                    8,         // stride
+                    0x1 | 0x2, // VK_QUERY_RESULT_64_BIT | WAIT_BIT
                 )
             };
             if rc == 0 {
@@ -3588,7 +3509,7 @@ impl Drop for VulkanInt4Executor {
     fn drop(&mut self) {
         unsafe {
             if !self.device.is_null() && !self.lib_handle.is_null() {
-                let sym_wait = libc::dlsym(self.lib_handle, b"vkDeviceWaitIdle\0".as_ptr() as *const _);
+                let sym_wait = libc::dlsym(self.lib_handle, c"vkDeviceWaitIdle".as_ptr());
                 if !sym_wait.is_null() {
                     let vk_device_wait_idle: PfnVkDeviceWaitIdle = std::mem::transmute(sym_wait);
                     let _ = vk_device_wait_idle(self.device);
@@ -3602,7 +3523,10 @@ impl Drop for VulkanInt4Executor {
                 (self.fns.destroy_buffer)(self.device, *buf, std::ptr::null());
                 (self.fns.free_memory)(self.device, *mem, std::ptr::null());
             }
-            for (buf, mem, _) in [self.buf_x, (self.buf_h.0, self.buf_h.1, std::ptr::null_mut())] {
+            for (buf, mem, _) in [
+                self.buf_x,
+                (self.buf_h.0, self.buf_h.1, std::ptr::null_mut()),
+            ] {
                 (self.fns.destroy_buffer)(self.device, buf, std::ptr::null());
                 (self.fns.free_memory)(self.device, mem, std::ptr::null());
             }

@@ -36,10 +36,17 @@ fn deepseek_forward_mechanics() {
         per_token * (st.prompt_tokens + st.tokens),
         "expert activation count"
     );
-    assert!(st.distinct_experts > per_token, "routing collapsed: {} distinct", st.distinct_experts);
+    assert!(
+        st.distinct_experts > per_token,
+        "routing collapsed: {} distinct",
+        st.distinct_experts
+    );
     // 2. logits finite and peaked
     assert!(m.logits.iter().all(|v| v.is_finite()), "non-finite logits");
-    assert!(st.majflt_per_token.iter().sum::<i64>() > 0, "no disk faults recorded");
+    assert!(
+        st.majflt_per_token.iter().sum::<i64>() > 0,
+        "no disk faults recorded"
+    );
     println!(
         "4 tokens | {:.2} tok/s | experts {} | majflt per token {:?}",
         st.tokens as f64 / st.seconds.max(1e-9),
@@ -50,7 +57,10 @@ fn deepseek_forward_mechanics() {
     let Some(mut m2) = open() else { return };
     let a = m.generate("def add(a, b):", 8).expect("gen a");
     let b = m2.generate("def add(a, b):", 8).expect("gen b");
-    assert_eq!(a.text, b.text, "temperature-0 generation is not deterministic");
+    assert_eq!(
+        a.text, b.text,
+        "temperature-0 generation is not deterministic"
+    );
     println!("deterministic: {:?}", a.text);
 }
 
@@ -61,7 +71,9 @@ fn deepseek_forward_mechanics() {
 #[test]
 fn deepseek_generates_coherent_english() {
     let Some(mut m) = open() else { return };
-    let st = m.generate("The capital of France is", 32).expect("generate");
+    let st = m
+        .generate("The capital of France is", 32)
+        .expect("generate");
     println!("TEXT: {:?}", st.text);
     println!(
         "{} tok in {:.2}s ({:.2} tok/s) | experts {} | majflt/token mean {:.0}",
@@ -74,19 +86,33 @@ fn deepseek_generates_coherent_english() {
     let chars = st.text.chars().count();
     let ascii = st.text.chars().filter(|c| c.is_ascii()).count();
     assert!(chars > 40, "output too short: {:?}", st.text);
-    assert!(ascii * 10 >= chars * 9, "output is not predominantly ASCII: {:?}", st.text);
+    assert!(
+        ascii * 10 >= chars * 9,
+        "output is not predominantly ASCII: {:?}",
+        st.text
+    );
     // no single short token repeated into oblivion
     let longest_run = st.text.split_whitespace().fold(0usize, |acc, w| {
         let mut best = 0;
         let mut run = 0;
         let mut prev = "";
         for t in w.split_inclusive(|c: char| !c.is_alphanumeric()) {
-            if t == prev { run += 1; } else { run = 1; prev = t; }
+            if t == prev {
+                run += 1;
+            } else {
+                run = 1;
+                prev = t;
+            }
             best = best.max(run);
         }
         acc.max(best)
     });
-    assert!(longest_run < 8, "degenerate repetition run of {}: {:?}", longest_run, st.text);
+    assert!(
+        longest_run < 8,
+        "degenerate repetition run of {}: {:?}",
+        longest_run,
+        st.text
+    );
 }
 
 /// Code continuation. Passes since BOS was added: the model emits
@@ -114,5 +140,9 @@ fn deepseek_generates_coherent_python() {
         "output is not predominantly ASCII: {:?}",
         st.text
     );
-    assert!(st.text.contains("return"), "no `return` in generated Python: {:?}", st.text);
+    assert!(
+        st.text.contains("return"),
+        "no `return` in generated Python: {:?}",
+        st.text
+    );
 }

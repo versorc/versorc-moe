@@ -13,9 +13,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use versorc_core::math::e8_lattice_decoder::E8LatticeCodebook;
 use versorc_core::GgufMmapTensorReader;
 use versorc_runtime::engine::VrcRuntimeEngine;
-use versorc_runtime::transformer::VersorCTransformer;
-use versorc_runtime::tokenizer::VersorCTokenizer;
 use versorc_runtime::sampler::SamplingParams;
+use versorc_runtime::tokenizer::VersorCTokenizer;
+use versorc_runtime::transformer::VersorCTransformer;
 use versorc_sys::ThermalHardwareGovernor;
 
 #[derive(Debug, Clone)]
@@ -83,7 +83,10 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     if !vrc_p.exists() || !gguf_p.exists() {
         return Err(format!(
             "Model files required for Audit 09 missing: {:?} (exists: {}) | {:?} (exists: {})",
-            vrc_p, vrc_p.exists(), gguf_p, gguf_p.exists()
+            vrc_p,
+            vrc_p.exists(),
+            gguf_p,
+            gguf_p.exists()
         ));
     }
 
@@ -92,13 +95,25 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let timestamp = format!(
         "{:?}s since epoch",
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
     );
-    log_entries.push(format!("================================================================================"));
-    log_entries.push(format!("VERSORC AUDIT 09: THROUGHPUT FRONTIER LOG — {}", timestamp));
+    log_entries.push(
+        "================================================================================"
+            .to_string(),
+    );
+    log_entries.push(format!(
+        "VERSORC AUDIT 09: THROUGHPUT FRONTIER LOG — {}",
+        timestamp
+    ));
     log_entries.push(format!("VRC Container:  {}", vrc_p.display()));
     log_entries.push(format!("GGUF Companion: {}", gguf_p.display()));
-    log_entries.push(format!("================================================================================"));
+    log_entries.push(
+        "================================================================================"
+            .to_string(),
+    );
 
     let mut governor = ThermalHardwareGovernor::new();
     let initial_telemetry = governor.sample_telemetry();
@@ -117,7 +132,9 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // Opt into GPU dispatch only when asked: VERSORC_DEVICE=igpu|dgpu|auto.
     if let Ok(t) = std::env::var("VERSORC_DEVICE") {
         let target = versorc_runtime::DeviceTarget::from_str(&t).map_err(|e| e.to_string())?;
-        engine.set_device_target(target).map_err(|e| e.to_string())?;
+        engine
+            .set_device_target(target)
+            .map_err(|e| e.to_string())?;
     }
 
     let d_model = engine.d_model();
@@ -139,7 +156,9 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let hot_bytes = engine.layers[0].hot_neurons_count as usize * d_model * 3 / 2;
 
         let (r_a, r_b) = {
-            let exec = engine.int4_executor_mut().expect("int4_gpu_active implies executor");
+            let exec = engine
+                .int4_executor_mut()
+                .expect("int4_gpu_active implies executor");
             let r_a = exec.execute_layer(0, &x_test, &mut y_a);
             let r_b = exec.execute_layer(0, &x_test, &mut y_b);
             (r_a, r_b)
@@ -213,8 +232,14 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 let passed = finite && non_zero;
                 (
                     passed,
-                    format!("GPU: {} (Wave{}) | Contiguous 256B Coalescing Certified", name, sub_size),
-                    format!("dur={:.1}us, hot_bytes={}B, bw={:.2}GB/s, finite={}, non_zero={}", dur_us, hot_bytes, bw_gbs, finite, non_zero),
+                    format!(
+                        "GPU: {} (Wave{}) | Contiguous 256B Coalescing Certified",
+                        name, sub_size
+                    ),
+                    format!(
+                        "dur={:.1}us, hot_bytes={}B, bw={:.2}GB/s, finite={}, non_zero={}",
+                        dur_us, hot_bytes, bw_gbs, finite, non_zero
+                    ),
                     true,
                     name,
                     bw_gbs,
@@ -248,7 +273,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         details: s1_details.clone(),
         debug_info: s1_debug.clone(),
     });
-    log_entries.push(format!("[STAGE 1] {} => {}", if s1_passed { "PASS" } else { "FAIL" }, s1_details));
+    log_entries.push(format!(
+        "[STAGE 1] {} => {}",
+        if s1_passed { "PASS" } else { "FAIL" },
+        s1_details
+    ));
     log_entries.push(format!("          DEBUG: {}", s1_debug));
 
     // ------------------------------------------------------------------------
@@ -279,7 +308,10 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             }
             Err(e) => {
                 ffn_finite = false;
-                log_entries.push(format!("          [ERROR] Layer {} forward failed: {}", l, e));
+                log_entries.push(format!(
+                    "          [ERROR] Layer {} forward failed: {}",
+                    l, e
+                ));
             }
         }
     }
@@ -301,7 +333,10 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         "layers_evaluated={}, total_us={:.1}, min_layer_us={:.1}, max_layer_us={:.1}",
         layer_breakdowns.len(),
         total_ffn_time_us,
-        layer_breakdowns.iter().cloned().fold(f64::INFINITY, f64::min),
+        layer_breakdowns
+            .iter()
+            .cloned()
+            .fold(f64::INFINITY, f64::min),
         layer_breakdowns.iter().cloned().fold(0.0, f64::max)
     );
     stages.push(StageResult {
@@ -312,7 +347,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         details: s2_details.clone(),
         debug_info: s2_debug.clone(),
     });
-    log_entries.push(format!("[STAGE 2] {} => {}", if s2_passed { "PASS" } else { "FAIL" }, s2_details));
+    log_entries.push(format!(
+        "[STAGE 2] {} => {}",
+        if s2_passed { "PASS" } else { "FAIL" },
+        s2_details
+    ));
     log_entries.push(format!("          DEBUG: {}", s2_debug));
 
     // ------------------------------------------------------------------------
@@ -365,11 +404,22 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let s3_passed = e8_correct && matvec_parity_correct;
     let s3_details = format!(
         "E8 Gosset Nibble Codebook: {} | VrcAsym64 Numerical Parity: {} (max rel err: {:.2e})",
-        if e8_correct { "Exact (-1.5, -0.5, +0.5, +1.5)" } else { "Mismatch" },
-        if matvec_parity_correct { "Verified" } else { "Failed" },
+        if e8_correct {
+            "Exact (-1.5, -0.5, +0.5, +1.5)"
+        } else {
+            "Mismatch"
+        },
+        if matvec_parity_correct {
+            "Verified"
+        } else {
+            "Failed"
+        },
         max_rel_err
     );
-    let s3_debug = format!("e8_correct={}, matvec_parity_correct={}, max_rel_err={:.2e}, lat_us={:.2}", e8_correct, matvec_parity_correct, max_rel_err, s3_lat);
+    let s3_debug = format!(
+        "e8_correct={}, matvec_parity_correct={}, max_rel_err={:.2e}, lat_us={:.2}",
+        e8_correct, matvec_parity_correct, max_rel_err, s3_lat
+    );
     stages.push(StageResult {
         name: "Stage 3: E8 Lattice & VrcAsym64 Numerical Parity".to_string(),
         passed: s3_passed,
@@ -378,7 +428,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         details: s3_details.clone(),
         debug_info: s3_debug.clone(),
     });
-    log_entries.push(format!("[STAGE 3] {} => {}", if s3_passed { "PASS" } else { "FAIL" }, s3_details));
+    log_entries.push(format!(
+        "[STAGE 3] {} => {}",
+        if s3_passed { "PASS" } else { "FAIL" },
+        s3_details
+    ));
     log_entries.push(format!("          DEBUG: {}", s3_debug));
 
     // ------------------------------------------------------------------------
@@ -386,42 +440,66 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // ------------------------------------------------------------------------
     let _t_s4 = Instant::now();
     let gguf_str = gguf_p.to_string_lossy().to_string();
-    let reader = Arc::new(GgufMmapTensorReader::open(&gguf_str)
-        .map_err(|e| format!("Failed to open companion GGUF reader: {}", e))?);
+    let reader = Arc::new(
+        GgufMmapTensorReader::open(&gguf_str)
+            .map_err(|e| format!("Failed to open companion GGUF reader: {}", e))?,
+    );
 
-    let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".to_string());
-    let n_heads = reader.get_u32_meta(&format!("{}.attention.head_count", arch)).unwrap_or(12) as usize;
-    let n_kv_heads = reader.get_u32_meta(&format!("{}.attention.head_count_kv", arch)).unwrap_or(2) as usize;
+    let arch = reader
+        .get_architecture()
+        .unwrap_or_else(|| "qwen2".to_string());
+    let n_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count", arch))
+        .unwrap_or(12) as usize;
+    let n_kv_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count_kv", arch))
+        .unwrap_or(2) as usize;
     let head_dim = d_model / n_heads.max(1);
-    let rope_theta = reader.get_f32_meta(&format!("{}.rope.freq_base", arch)).unwrap_or(1_000_000.0);
+    let rope_theta = reader
+        .get_f32_meta(&format!("{}.rope.freq_base", arch))
+        .unwrap_or(1_000_000.0);
 
     let tokenizer = VersorCTokenizer::from_gguf_reader(&reader)
         .ok_or_else(|| "Companion GGUF missing tokenizer metadata".to_string())?;
     let vocab_size = tokenizer.vocab_size();
 
-    let emb_info = reader.tensors.get("token_embd.weight")
+    let emb_info = reader
+        .tensors
+        .get("token_embd.weight")
         .ok_or_else(|| "Missing tensor 'token_embd.weight'".to_string())?;
-    let raw_emb = reader.get_tensor_data("token_embd.weight")
+    let raw_emb = reader
+        .get_tensor_data("token_embd.weight")
         .ok_or_else(|| "Missing raw data for 'token_embd.weight'".to_string())?;
     let mut token_embd = vec![0.0f32; vocab_size * d_model];
     let bpr_emb = raw_emb.len() / vocab_size;
     for r in 0..vocab_size {
         let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-        versorc_core::gguf::dequantize_tensor_chunk_into(emb_info.tensor_type, &raw_emb[r * bpr_emb..(r + 1) * bpr_emb], d_model, row)
-            .map_err(|e| format!("Failed dequantizing token_embd row {}: {}", r, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            emb_info.tensor_type,
+            &raw_emb[r * bpr_emb..(r + 1) * bpr_emb],
+            d_model,
+            row,
+        )
+        .map_err(|e| format!("Failed dequantizing token_embd row {}: {}", r, e))?;
     }
 
     let mut output_weights = Vec::new();
     if let Some(info) = reader.tensors.get("output.weight") {
         if info.tensor_type != 14 && info.tensor_type != 6 && info.tensor_type != 12 {
-            let raw = reader.get_tensor_data("output.weight")
+            let raw = reader
+                .get_tensor_data("output.weight")
                 .ok_or_else(|| "Missing raw data for 'output.weight'".to_string())?;
             output_weights.resize(vocab_size * d_model, 0.0f32);
             let bpr_out = raw.len() / vocab_size;
             for r in 0..vocab_size {
                 let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, &raw[r * bpr_out..(r + 1) * bpr_out], d_model, row)
-                    .map_err(|e| format!("Failed dequantizing output.weight row {}: {}", r, e))?;
+                versorc_core::gguf::dequantize_tensor_chunk_into(
+                    info.tensor_type,
+                    &raw[r * bpr_out..(r + 1) * bpr_out],
+                    d_model,
+                    row,
+                )
+                .map_err(|e| format!("Failed dequantizing output.weight row {}: {}", r, e))?;
             }
         }
     } else {
@@ -433,32 +511,56 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     } else {
         "norm.weight"
     };
-    let n_info = reader.tensors.get(norm_name)
+    let n_info = reader
+        .tensors
+        .get(norm_name)
         .ok_or_else(|| format!("Missing '{}'", norm_name))?;
-    let raw_norm = reader.get_tensor_data(norm_name)
+    let raw_norm = reader
+        .get_tensor_data(norm_name)
         .ok_or_else(|| format!("Missing raw data for '{}'", norm_name))?;
     let mut final_norm = vec![0.0f32; d_model];
-    versorc_core::gguf::dequantize_tensor_chunk_into(n_info.tensor_type, raw_norm, d_model, &mut final_norm)
-        .map_err(|e| format!("Failed dequantizing final norm: {}", e))?;
+    versorc_core::gguf::dequantize_tensor_chunk_into(
+        n_info.tensor_type,
+        raw_norm,
+        d_model,
+        &mut final_norm,
+    )
+    .map_err(|e| format!("Failed dequantizing final norm: {}", e))?;
 
     let mut attn_norm = vec![vec![1.0f32; d_model]; total_layers];
     let mut ffn_norm = vec![vec![1.0f32; d_model]; total_layers];
     for l in 0..total_layers {
         let a_name = format!("blk.{}.attn_norm.weight", l);
-        let a_info = reader.tensors.get(&a_name)
+        let a_info = reader
+            .tensors
+            .get(&a_name)
             .ok_or_else(|| format!("Missing '{}'", a_name))?;
-        let raw_a = reader.get_tensor_data(&a_name)
+        let raw_a = reader
+            .get_tensor_data(&a_name)
             .ok_or_else(|| format!("Missing raw data for '{}'", a_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(a_info.tensor_type, raw_a, d_model, &mut attn_norm[l])
-            .map_err(|e| format!("Failed dequantizing '{}': {}", a_name, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            a_info.tensor_type,
+            raw_a,
+            d_model,
+            &mut attn_norm[l],
+        )
+        .map_err(|e| format!("Failed dequantizing '{}': {}", a_name, e))?;
 
         let f_name = format!("blk.{}.ffn_norm.weight", l);
-        let f_info = reader.tensors.get(&f_name)
+        let f_info = reader
+            .tensors
+            .get(&f_name)
             .ok_or_else(|| format!("Missing '{}'", f_name))?;
-        let raw_f = reader.get_tensor_data(&f_name)
+        let raw_f = reader
+            .get_tensor_data(&f_name)
             .ok_or_else(|| format!("Missing raw data for '{}'", f_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(f_info.tensor_type, raw_f, d_model, &mut ffn_norm[l])
-            .map_err(|e| format!("Failed dequantizing '{}': {}", f_name, e))?;
+        versorc_core::gguf::dequantize_tensor_chunk_into(
+            f_info.tensor_type,
+            raw_f,
+            d_model,
+            &mut ffn_norm[l],
+        )
+        .map_err(|e| format!("Failed dequantizing '{}': {}", f_name, e))?;
     }
 
     let mut transformer = VersorCTransformer::new(
@@ -469,7 +571,15 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         attn_norm,
         ffn_norm,
         final_norm,
-    ).with_gqa(n_heads, n_kv_heads, head_dim, rope_theta, 2048, Arc::clone(&reader));
+    )
+    .with_gqa(
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_theta,
+        2048,
+        Arc::clone(&reader),
+    );
 
     // ------------------------------------------------------------------------
     // STAGE 4: End-to-end generation over MULTIPLE prompts and LONG horizons.
@@ -479,10 +589,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     const PROMPTS: [(&str, &str); 3] = [
         ("code", "def add(a, b):"),
         ("prose", "The capital of France is"),
-        (
-            "code2",
-            "fn multiply(a: i32, b: i32) -> i32 {",
-        ),
+        ("code2", "fn multiply(a: i32, b: i32) -> i32 {"),
     ];
     /// Tokens generated per prompt before the run is cut.
     const DECODE_BUDGET: usize = 128;
@@ -516,7 +623,10 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     for (label, prompt) in PROMPTS {
         let prompt_tokens = tokenizer.encode(prompt);
         if prompt_tokens.len() < 2 {
-            return Err(format!("tokenizer produced an empty prompt for '{}'", label));
+            return Err(format!(
+                "tokenizer produced an empty prompt for '{}'",
+                label
+            ));
         }
         transformer.reset_cache();
         if let Err(e) = transformer.prefill(&prompt_tokens[..prompt_tokens.len() - 1]) {
@@ -704,7 +814,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         details: s4_details.clone(),
         debug_info: s4_debug.clone(),
     });
-    log_entries.push(format!("[STAGE 4] {} => {}", if s4_passed { "PASS" } else { "FAIL" }, s4_details));
+    log_entries.push(format!(
+        "[STAGE 4] {} => {}",
+        if s4_passed { "PASS" } else { "FAIL" },
+        s4_details
+    ));
     log_entries.push(format!("          DEBUG: {}", s4_debug));
 
     // ------------------------------------------------------------------------
@@ -743,7 +857,12 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let mut min_cos_layer = 0usize;
 
     for l in 0..total_layers {
-        versorc_runtime::rms_norm(&hid, &transformer.attn_norm_weights[l], transformer.eps, &mut norm);
+        versorc_runtime::rms_norm(
+            &hid,
+            &transformer.attn_norm_weights[l],
+            transformer.eps,
+            &mut norm,
+        );
         attn_out.iter_mut().for_each(|v| *v = 0.0);
         if let Some(versorc_runtime::LayerSequenceOperator::Attention(gqa)) =
             transformer.sequence_operators.get_mut(l)
@@ -754,22 +873,42 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         for i in 0..d_model {
             hid[i] += attn_out[i];
         }
-        versorc_runtime::rms_norm(&hid, &transformer.ffn_norm_weights[l], transformer.eps, &mut norm);
+        versorc_runtime::rms_norm(
+            &hid,
+            &transformer.ffn_norm_weights[l],
+            transformer.eps,
+            &mut norm,
+        );
 
         let g_name = format!("blk.{}.ffn_gate.weight", l);
         let u_name = format!("blk.{}.ffn_up.weight", l);
         let dn_name = format!("blk.{}.ffn_down.weight", l);
         let (gi, gr) = (
-            reader.tensors.get(&g_name).ok_or_else(|| format!("missing {}", g_name))?,
-            reader.get_tensor_data(&g_name).ok_or_else(|| format!("unmapped {}", g_name))?,
+            reader
+                .tensors
+                .get(&g_name)
+                .ok_or_else(|| format!("missing {}", g_name))?,
+            reader
+                .get_tensor_data(&g_name)
+                .ok_or_else(|| format!("unmapped {}", g_name))?,
         );
         let (ui, ur) = (
-            reader.tensors.get(&u_name).ok_or_else(|| format!("missing {}", u_name))?,
-            reader.get_tensor_data(&u_name).ok_or_else(|| format!("unmapped {}", u_name))?,
+            reader
+                .tensors
+                .get(&u_name)
+                .ok_or_else(|| format!("missing {}", u_name))?,
+            reader
+                .get_tensor_data(&u_name)
+                .ok_or_else(|| format!("unmapped {}", u_name))?,
         );
         let (di, dr) = (
-            reader.tensors.get(&dn_name).ok_or_else(|| format!("missing {}", dn_name))?,
-            reader.get_tensor_data(&dn_name).ok_or_else(|| format!("unmapped {}", dn_name))?,
+            reader
+                .tensors
+                .get(&dn_name)
+                .ok_or_else(|| format!("missing {}", dn_name))?,
+            reader
+                .get_tensor_data(&dn_name)
+                .ok_or_else(|| format!("unmapped {}", dn_name))?,
         );
 
         versorc_core::gguf::matvec::gguf_matvec_in_place(gi, gr, &norm, &mut gate_buf, None)
@@ -795,8 +934,16 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             .zip(y_vrc.iter())
             .map(|(a, b)| (*a as f64) * (*b as f64))
             .sum();
-        let na: f64 = y_dense.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
-        let nb: f64 = y_vrc.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
+        let na: f64 = y_dense
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = y_vrc
+            .iter()
+            .map(|v| (*v as f64) * (*v as f64))
+            .sum::<f64>()
+            .sqrt();
         if na > 1e-12 && nb > 1e-12 {
             let cos = dot / (na * nb);
             cos_sum += cos;
@@ -908,20 +1055,41 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 let u_name = format!("blk.{}.ffn_up.weight", l);
                 let dn_name = format!("blk.{}.ffn_down.weight", l);
                 let (gi, gr) = (
-                    reader.tensors.get(&g_name).ok_or_else(|| format!("missing {}", g_name))?,
-                    reader.get_tensor_data(&g_name).ok_or_else(|| format!("unmapped {}", g_name))?,
+                    reader
+                        .tensors
+                        .get(&g_name)
+                        .ok_or_else(|| format!("missing {}", g_name))?,
+                    reader
+                        .get_tensor_data(&g_name)
+                        .ok_or_else(|| format!("unmapped {}", g_name))?,
                 );
                 let (ui, ur) = (
-                    reader.tensors.get(&u_name).ok_or_else(|| format!("missing {}", u_name))?,
-                    reader.get_tensor_data(&u_name).ok_or_else(|| format!("unmapped {}", u_name))?,
+                    reader
+                        .tensors
+                        .get(&u_name)
+                        .ok_or_else(|| format!("missing {}", u_name))?,
+                    reader
+                        .get_tensor_data(&u_name)
+                        .ok_or_else(|| format!("unmapped {}", u_name))?,
                 );
                 let (di, dr) = (
-                    reader.tensors.get(&dn_name).ok_or_else(|| format!("missing {}", dn_name))?,
-                    reader.get_tensor_data(&dn_name).ok_or_else(|| format!("unmapped {}", dn_name))?,
+                    reader
+                        .tensors
+                        .get(&dn_name)
+                        .ok_or_else(|| format!("missing {}", dn_name))?,
+                    reader
+                        .get_tensor_data(&dn_name)
+                        .ok_or_else(|| format!("unmapped {}", dn_name))?,
                 );
 
-                versorc_core::gguf::matvec::gguf_matvec_in_place(gi, gr, &norm, &mut gate_buf, None)
-                    .map_err(|e| format!("stage6 dense gate {}: {}", l, e))?;
+                versorc_core::gguf::matvec::gguf_matvec_in_place(
+                    gi,
+                    gr,
+                    &norm,
+                    &mut gate_buf,
+                    None,
+                )
+                .map_err(|e| format!("stage6 dense gate {}: {}", l, e))?;
                 versorc_core::gguf::matvec::gguf_matvec_in_place(ui, ur, &norm, &mut up_buf, None)
                     .map_err(|e| format!("stage6 dense up {}: {}", l, e))?;
                 for i in 0..d_ff {
@@ -929,8 +1097,14 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                     act_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
                 }
                 y_dense.iter_mut().for_each(|v| *v = 0.0);
-                versorc_core::gguf::matvec::gguf_matvec_in_place(di, dr, &act_buf, &mut y_dense, None)
-                    .map_err(|e| format!("stage6 dense down {}: {}", l, e))?;
+                versorc_core::gguf::matvec::gguf_matvec_in_place(
+                    di,
+                    dr,
+                    &act_buf,
+                    &mut y_dense,
+                    None,
+                )
+                .map_err(|e| format!("stage6 dense down {}: {}", l, e))?;
 
                 y_vrc.iter_mut().for_each(|v| *v = 0.0);
                 let t0 = Instant::now();
@@ -947,9 +1121,21 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                     .zip(y_vrc.iter())
                     .map(|(a, b)| (*a as f64) * (*b as f64))
                     .sum();
-                let na: f64 = y_dense.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
-                let nb: f64 = y_vrc.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>().sqrt();
-                let cos = if na > 1e-12 && nb > 1e-12 { dot / (na * nb) } else { 0.0 };
+                let na: f64 = y_dense
+                    .iter()
+                    .map(|v| (*v as f64) * (*v as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                let nb: f64 = y_vrc
+                    .iter()
+                    .map(|v| (*v as f64) * (*v as f64))
+                    .sum::<f64>()
+                    .sqrt();
+                let cos = if na > 1e-12 && nb > 1e-12 {
+                    dot / (na * nb)
+                } else {
+                    0.0
+                };
                 cos_sum += cos;
                 amp_sum += if na > 1e-12 { nb / na } else { 0.0 };
                 min_cos = min_cos.min(cos);
@@ -968,7 +1154,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             } else {
                 0.0
             };
-            let speedup = if per_layer_us > 0.0 { ungated_us / per_layer_us } else { 1.0 };
+            let speedup = if per_layer_us > 0.0 {
+                ungated_us / per_layer_us
+            } else {
+                1.0
+            };
             let ok = mean_cos >= 0.92 && per_layer_us < ungated_us;
             s6_passed_any |= ok;
             if per_layer_us < best_us {
@@ -998,7 +1188,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             debug_info: "acceptance: mean cosine >= 0.92 AND latency below ungated".to_string(),
         });
     }
-    log_entries.push(format!("[STAGE 5] {} => {}", if s5_passed { "PASS" } else { "FAIL" }, s5_details));
+    log_entries.push(format!(
+        "[STAGE 5] {} => {}",
+        if s5_passed { "PASS" } else { "FAIL" },
+        s5_details
+    ));
     log_entries.push(format!("          DEBUG: {}", s5_debug));
 
     if let Some(s6) = stages.iter().find(|s| s.name.starts_with("Stage 6")) {
@@ -1014,12 +1208,22 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // Write Structured Persistent Approval Log
     // ------------------------------------------------------------------------
     let all_passed = stages.iter().all(|s| s.passed);
-    log_entries.push(format!("================================================================================"));
+    log_entries.push(
+        "================================================================================"
+            .to_string(),
+    );
     log_entries.push(format!(
         "AUDIT 09 CERTIFICATION STATUS: {}",
-        if all_passed { "ALL CRITERIA APPROVED" } else { "FAILURES DETECTED IN PIPELINE" }
+        if all_passed {
+            "ALL CRITERIA APPROVED"
+        } else {
+            "FAILURES DETECTED IN PIPELINE"
+        }
     ));
-    log_entries.push(format!("================================================================================"));
+    log_entries.push(
+        "================================================================================"
+            .to_string(),
+    );
 
     let log_file_buf = vrc_p
         .parent()
@@ -1027,7 +1231,12 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         .unwrap_or_else(|| PathBuf::from("audit_throughput_frontier.log"));
     let log_file_path = log_file_buf.to_string_lossy().to_string();
 
-    if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_file_buf) {
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_file_buf)
+    {
         for line in &log_entries {
             let _ = writeln!(file, "{}", line);
         }
@@ -1035,7 +1244,12 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // Also mirror to workspace root models/ if existing
     let root_mirror = Path::new("models/audit_throughput_frontier.log");
     if root_mirror.parent().map(|p| p.exists()).unwrap_or(false) && root_mirror != log_file_buf {
-        if let Ok(mut file) = OpenOptions::new().create(true).write(true).truncate(true).open(root_mirror) {
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(root_mirror)
+        {
             for line in &log_entries {
                 let _ = writeln!(file, "{}", line);
             }
@@ -1043,7 +1257,11 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     }
 
     Ok(ThroughputFrontierReport {
-        target_model: vrc_p.file_name().and_then(|s| s.to_str()).unwrap_or("model").to_string(),
+        target_model: vrc_p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string(),
         d_model,
         total_layers,
         hardware_device: gpu_name,

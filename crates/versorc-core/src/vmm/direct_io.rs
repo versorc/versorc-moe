@@ -67,7 +67,7 @@ impl DirectAlignedBuffer {
 
     #[inline(always)]
     pub fn is_aligned(&self) -> bool {
-        (self.ptr.as_ptr() as usize) % DIRECT_IO_ALIGNMENT == 0
+        (self.ptr.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGNMENT)
     }
 }
 
@@ -111,8 +111,12 @@ impl DirectIoReader {
 
     /// Reads aligned block directly from disk via pread, completely bypassing kernel page cache.
     /// Offset and buffer pointer must be strictly aligned to DIRECT_IO_ALIGNMENT (4096 bytes).
-    pub fn read_direct(&self, file_offset: u64, buf: &mut DirectAlignedBuffer) -> Result<usize, String> {
-        if file_offset % (DIRECT_IO_ALIGNMENT as u64) != 0 {
+    pub fn read_direct(
+        &self,
+        file_offset: u64,
+        buf: &mut DirectAlignedBuffer,
+    ) -> Result<usize, String> {
+        if !file_offset.is_multiple_of(DIRECT_IO_ALIGNMENT as u64) {
             return Err(format!(
                 "Direct I/O file offset {} not aligned to 4096 bytes",
                 file_offset

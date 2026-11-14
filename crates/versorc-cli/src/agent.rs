@@ -34,9 +34,7 @@ impl DopTokenWord {
 
     #[inline(always)]
     pub fn new(token_id: u32, flags: u16, turn_id: u16) -> Self {
-        let packed = ((token_id as u64) << 32)
-            | ((flags as u64) << 16)
-            | (turn_id as u64);
+        let packed = ((token_id as u64) << 32) | ((flags as u64) << 16) | (turn_id as u64);
         Self(packed)
     }
 
@@ -78,12 +76,17 @@ impl DopSessionBuffer {
     pub fn push_token(&mut self, token_id: u32, flags: u16) {
         if self.words.len() >= self.max_capacity {
             // Drop oldest user/assistant turns while preserving system header
-            let keep_system = self.words.iter().take_while(|w| w.flags() & DopTokenWord::FLAG_SYSTEM != 0).count();
+            let keep_system = self
+                .words
+                .iter()
+                .take_while(|w| w.flags() & DopTokenWord::FLAG_SYSTEM != 0)
+                .count();
             let drop_count = self.max_capacity / 4;
             let end_idx = (keep_system + drop_count).min(self.words.len());
             self.words.drain(keep_system..end_idx);
         }
-        self.words.push(DopTokenWord::new(token_id, flags, self.curr_turn));
+        self.words
+            .push(DopTokenWord::new(token_id, flags, self.curr_turn));
     }
 
     #[inline(always)]
@@ -259,7 +262,7 @@ pub fn sanitize_llm_json(s: &str) -> String {
         }
 
         // Replace Python literals outside strings (e.g. False -> false, True -> true, None -> null)
-        if c == 'F' && i + 4 < n && &chars[i..i + 5] == &['F', 'a', 'l', 's', 'e'] {
+        if c == 'F' && i + 4 < n && chars[i..i + 5] == ['F', 'a', 'l', 's', 'e'] {
             let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
             let next_ok = i + 5 == n || !chars[i + 5].is_alphanumeric();
             if prev_ok && next_ok {
@@ -269,7 +272,7 @@ pub fn sanitize_llm_json(s: &str) -> String {
             }
         }
 
-        if c == 'T' && i + 3 < n && &chars[i..i + 4] == &['T', 'r', 'u', 'e'] {
+        if c == 'T' && i + 3 < n && chars[i..i + 4] == ['T', 'r', 'u', 'e'] {
             let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
             let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
             if prev_ok && next_ok {
@@ -279,7 +282,7 @@ pub fn sanitize_llm_json(s: &str) -> String {
             }
         }
 
-        if c == 'N' && i + 3 < n && &chars[i..i + 4] == &['N', 'o', 'n', 'e'] {
+        if c == 'N' && i + 3 < n && chars[i..i + 4] == ['N', 'o', 'n', 'e'] {
             let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
             let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
             if prev_ok && next_ok {
@@ -491,7 +494,8 @@ fn recover_tool_json_fields(s: &str) -> Option<serde_json::Value> {
 
         if let Some(start_idx) = content_start {
             let tail = s[start_idx..].trim_end();
-            let stripped_braces = tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
+            let stripped_braces =
+                tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
             let raw_body = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
             let clean_body = unescape_llm_code_body(raw_body);
             let name = raw_name.unwrap_or_else(|| "write_file".to_string());
@@ -510,7 +514,8 @@ fn recover_tool_json_fields(s: &str) -> Option<serde_json::Value> {
         .or_else(|| find_json_str_value_start(s, "cmd", 0));
     if let Some(start_idx) = cmd_start {
         let tail = s[start_idx..].trim_end();
-        let stripped_braces = tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
+        let stripped_braces =
+            tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
         let raw_cmd = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
         let clean_cmd = unescape_llm_code_body(raw_cmd);
         if !clean_cmd.trim().is_empty() {
@@ -596,8 +601,8 @@ pub fn has_complete_tool_call(text: &str) -> bool {
                     if saw_open && depth == 0 {
                         let candidate = &sub[..=idx];
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
-                            if val.is_object() {
-                                if val.get("name").is_some()
+                            if val.is_object()
+                                && (val.get("name").is_some()
                                     || val.get("function").is_some()
                                     || val.get("tool").is_some()
                                     || val.get("command").is_some()
@@ -607,10 +612,9 @@ pub fn has_complete_tool_call(text: &str) -> bool {
                                     || val.get("action").is_some()
                                     || val.get("arguments").is_some()
                                     || val.get("parameters").is_some()
-                                    || val.get("code").is_some()
-                                {
-                                    return true;
-                                }
+                                    || val.get("code").is_some())
+                            {
+                                return true;
                             }
                         }
                     }
@@ -660,7 +664,12 @@ After tool execution, you will receive the exact tool output to continue reasoni
         let clean_name = name.trim();
         let parsed: serde_json::Value = match try_parse_llm_json(args_json) {
             Some(v) => v,
-            None => return format!("[Tool Execution Error] Invalid JSON arguments: {}", args_json),
+            None => {
+                return format!(
+                    "[Tool Execution Error] Invalid JSON arguments: {}",
+                    args_json
+                )
+            }
         };
 
         let clean_lower = clean_name.to_lowercase();
@@ -668,17 +677,30 @@ After tool execution, you will receive the exact tool output to continue reasoni
             "bash" | "exec" | "terminal" | "sh" | "cmd" | "run" => "terminal",
             "read_file" | "read" | "cat" | "view_file" => "read_file",
             "write_file" | "create_file" | "write" | "save_file" | "write_to_file" => "write_file",
-            "list_dir" | "list_directory" | "ls" | "dir" | "list_files" | "search_files" => "list_dir",
+            "list_dir" | "list_directory" | "ls" | "dir" | "list_files" | "search_files" => {
+                "list_dir"
+            }
             other => {
-                let has_path = parsed.get("path").is_some() || parsed.get("file").is_some() || parsed.get("filename").is_some() || parsed.get("filepath").is_some();
-                let has_content = parsed.get("content").is_some() || parsed.get("text").is_some() || parsed.get("code").is_some() || parsed.get("data").is_some();
+                let has_path = parsed.get("path").is_some()
+                    || parsed.get("file").is_some()
+                    || parsed.get("filename").is_some()
+                    || parsed.get("filepath").is_some();
+                let has_content = parsed.get("content").is_some()
+                    || parsed.get("text").is_some()
+                    || parsed.get("code").is_some()
+                    || parsed.get("data").is_some();
                 let has_cmd = parsed.get("command").is_some() || parsed.get("cmd").is_some();
 
                 if has_path && has_content {
                     "write_file"
                 } else if has_path && !has_content && !has_cmd {
                     "read_file"
-                } else if has_cmd || other.contains("bash") || other.contains("term") || other.contains("exec") || other.contains("run") {
+                } else if has_cmd
+                    || other.contains("bash")
+                    || other.contains("term")
+                    || other.contains("exec")
+                    || other.contains("run")
+                {
                     "terminal"
                 } else {
                     clean_name
@@ -688,18 +710,17 @@ After tool execution, you will receive the exact tool output to continue reasoni
 
         match effective_name {
             "terminal" | "bash" | "exec" | "sh" => {
-                let raw_cmd = match parsed.get("command")
+                let raw_cmd = match parsed
+                    .get("command")
                     .or_else(|| parsed.get("cmd"))
-                    .and_then(|c| c.as_str()) {
+                    .and_then(|c| c.as_str())
+                {
                     Some(c) => c,
                     None => return "[Tool Execution Error] 'command' argument missing".to_string(),
                 };
                 let cmd = sanitize_terminal_command(raw_cmd);
                 let t0 = Instant::now();
-                let output = Command::new("bash")
-                    .arg("-c")
-                    .arg(&cmd)
-                    .output();
+                let output = Command::new("bash").arg("-c").arg(&cmd).output();
 
                 match output {
                     Ok(out) => {
@@ -719,22 +740,35 @@ After tool execution, you will receive the exact tool output to continue reasoni
                         if res.is_empty() {
                             res = "(No output, exit code 0)".to_string();
                         }
-                        format!("[exit code: {} | {} ms]\n{}", out.status.code().unwrap_or(-1), elapsed, res)
+                        format!(
+                            "[exit code: {} | {} ms]\n{}",
+                            out.status.code().unwrap_or(-1),
+                            elapsed,
+                            res
+                        )
                     }
                     Err(e) => format!("[Execution Error] Failed to launch bash: {}", e),
                 }
             }
             "read_file" | "read" | "cat" => {
-                let path_str = match parsed.get("path")
+                let path_str = match parsed
+                    .get("path")
                     .or_else(|| parsed.get("filename"))
                     .or_else(|| parsed.get("file_path"))
                     .or_else(|| parsed.get("file"))
-                    .and_then(|p| p.as_str()) {
+                    .and_then(|p| p.as_str())
+                {
                     Some(p) => p,
                     None => return "[Tool Execution Error] 'path' argument missing".to_string(),
                 };
-                let start_line = parsed.get("start_line").and_then(|l| l.as_u64()).map(|l| l as usize);
-                let end_line = parsed.get("end_line").and_then(|l| l.as_u64()).map(|l| l as usize);
+                let start_line = parsed
+                    .get("start_line")
+                    .and_then(|l| l.as_u64())
+                    .map(|l| l as usize);
+                let end_line = parsed
+                    .get("end_line")
+                    .and_then(|l| l.as_u64())
+                    .map(|l| l as usize);
 
                 match fs::read_to_string(path_str) {
                     Ok(content) => {
@@ -742,7 +776,11 @@ After tool execution, you will receive the exact tool output to continue reasoni
                         let start = start_line.unwrap_or(1).saturating_sub(1);
                         let end = end_line.unwrap_or(lines.len()).min(lines.len());
                         if start >= lines.len() {
-                            return format!("[Read Error] start_line {} exceeds total lines ({})", start + 1, lines.len());
+                            return format!(
+                                "[Read Error] start_line {} exceeds total lines ({})",
+                                start + 1,
+                                lines.len()
+                            );
                         }
                         let selected = &lines[start..end];
                         let mut numbered = String::new();
@@ -755,19 +793,23 @@ After tool execution, you will receive the exact tool output to continue reasoni
                 }
             }
             "write_file" | "create_file" | "write" | "save_file" => {
-                let path_str = match parsed.get("path")
+                let path_str = match parsed
+                    .get("path")
                     .or_else(|| parsed.get("filename"))
                     .or_else(|| parsed.get("file_path"))
                     .or_else(|| parsed.get("file"))
-                    .and_then(|p| p.as_str()) {
+                    .and_then(|p| p.as_str())
+                {
                     Some(p) => p,
                     None => return "[Tool Execution Error] 'path' argument missing".to_string(),
                 };
-                let content = match parsed.get("content")
+                let content = match parsed
+                    .get("content")
                     .or_else(|| parsed.get("code"))
                     .or_else(|| parsed.get("text"))
                     .or_else(|| parsed.get("data"))
-                    .and_then(|c| c.as_str()) {
+                    .and_then(|c| c.as_str())
+                {
                     Some(c) => c,
                     None => return "[Tool Execution Error] 'content' argument missing".to_string(),
                 };
@@ -775,20 +817,29 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     let _ = fs::create_dir_all(parent);
                 }
                 match fs::write(path_str, content) {
-                    Ok(_) => format!("[OK] File '{}' written successfully ({} bytes)", path_str, content.len()),
+                    Ok(_) => format!(
+                        "[OK] File '{}' written successfully ({} bytes)",
+                        path_str,
+                        content.len()
+                    ),
                     Err(e) => format!("[Write Error] Failed to write {}: {}", path_str, e),
                 }
             }
             "list_dir" | "list_directory" | "ls" | "dir" | "list_files" => {
-                let dir_str = parsed.get("path")
+                let dir_str = parsed
+                    .get("path")
                     .or_else(|| parsed.get("dir"))
                     .or_else(|| parsed.get("directory"))
-                    .and_then(|p| p.as_str()).unwrap_or(".");
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(".");
                 match fs::read_dir(dir_str) {
                     Ok(entries) => {
                         let mut list = Vec::new();
                         for e in entries.flatten() {
-                            let ft = e.file_type().map(|t| if t.is_dir() { "dir" } else { "file" }).unwrap_or("unknown");
+                            let ft = e
+                                .file_type()
+                                .map(|t| if t.is_dir() { "dir" } else { "file" })
+                                .unwrap_or("unknown");
                             list.push(format!("{:<6} {}", ft, e.file_name().to_string_lossy()));
                         }
                         list.sort();
@@ -808,8 +859,16 @@ After tool execution, you will receive the exact tool output to continue reasoni
             if let Some(end_pos) = text[json_start..].find("</tool_call>") {
                 let json_slice = text[json_start..json_start + end_pos].trim();
                 if let Some(val) = try_parse_llm_json(json_slice) {
-                    let name = val.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().to_string();
-                    let args = val.get("arguments").map(|a| a.to_string()).unwrap_or_else(|| "{}".to_string());
+                    let name = val
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let args = val
+                        .get("arguments")
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
                     if !name.is_empty() {
                         return Some((name, args));
                     }
@@ -823,8 +882,15 @@ After tool execution, you will receive the exact tool output to continue reasoni
             if let Some(end_pos) = text[json_start..].find("```") {
                 let json_slice = text[json_start..json_start + end_pos].trim();
                 if let Some(val) = try_parse_llm_json(json_slice) {
-                    if let Some(name) = val.get("name").and_then(|n| n.as_str()).map(|n| n.trim().to_string()) {
-                        let args = val.get("arguments").map(|a| a.to_string()).unwrap_or_else(|| "{}".to_string());
+                    if let Some(name) = val
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.trim().to_string())
+                    {
+                        let args = val
+                            .get("arguments")
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
                         return Some((name, args));
                     }
                 }
@@ -840,8 +906,8 @@ After tool execution, you will receive the exact tool output to continue reasoni
             let mut in_str = false;
             let mut escaped = false;
             let mut end = None;
-            for i in 0..bytes.len() {
-                let c = bytes[i] as char;
+            for (i, &byte) in bytes.iter().enumerate() {
+                let c = byte as char;
                 if in_str {
                     if escaped {
                         escaped = false;
@@ -868,18 +934,34 @@ After tool execution, you will receive the exact tool output to continue reasoni
             if let Some(end_idx) = end {
                 let candidate = &norm[0..end_idx];
                 if let Some(val) = try_parse_llm_json(candidate) {
-                    if let Some(name) = val.get("name").and_then(|n| n.as_str()).map(|n| n.trim().to_string()) {
-                        let args = val.get("arguments").map(|a| a.to_string()).unwrap_or_else(|| "{}".to_string());
+                    if let Some(name) = val
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.trim().to_string())
+                    {
+                        let args = val
+                            .get("arguments")
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "{}".to_string());
                         return Some((name, args));
                     }
                     // Inferred tool calls from arguments
                     if val.get("command").is_some() || val.get("cmd").is_some() {
                         return Some(("bash".to_string(), val.to_string()));
                     }
-                    if (val.get("content").is_some() || val.get("text").is_some() || val.get("code").is_some()) && (val.get("path").is_some() || val.get("file").is_some() || val.get("filename").is_some()) {
+                    if (val.get("content").is_some()
+                        || val.get("text").is_some()
+                        || val.get("code").is_some())
+                        && (val.get("path").is_some()
+                            || val.get("file").is_some()
+                            || val.get("filename").is_some())
+                    {
                         return Some(("write_file".to_string(), val.to_string()));
                     }
-                    if (val.get("path").is_some() || val.get("file").is_some()) && val.get("content").is_none() && val.get("code").is_none() {
+                    if (val.get("path").is_some() || val.get("file").is_some())
+                        && val.get("content").is_none()
+                        && val.get("code").is_none()
+                    {
                         return Some(("read_file".to_string(), val.to_string()));
                     }
                 }
@@ -892,7 +974,10 @@ After tool execution, you will receive the exact tool output to continue reasoni
             if let Some(end_pos) = text[cmd_start..].find("```") {
                 let cmd_slice = text[cmd_start..cmd_start + end_pos].trim();
                 if !cmd_slice.is_empty() {
-                    return Some(("bash".to_string(), serde_json::json!({"command": cmd_slice}).to_string()));
+                    return Some((
+                        "bash".to_string(),
+                        serde_json::json!({"command": cmd_slice}).to_string(),
+                    ));
                 }
             }
         }
@@ -914,7 +999,9 @@ pub fn handle_agent(args: &[String]) {
         println!("  --model, -m <tag>    Model tag or path (default: qwen2.5-coder-1.5b)");
         println!("  --task, -t <task>    Autonomous single-task execution mode (non-interactive)");
         println!("  --gguf, -g <path>    Optional base GGUF file for tensor weights");
-        println!("  --port, -p <port>    Background wire compatibility bridge port (default: 11434)");
+        println!(
+            "  --port, -p <port>    Background wire compatibility bridge port (default: 11434)"
+        );
         println!("  --no-server          Disable secondary background HTTP bridge\n");
         return;
     }
@@ -947,7 +1034,11 @@ pub fn handle_agent(args: &[String]) {
     let start_bg_server = !args.iter().any(|a| a == "--no-server");
 
     // 1. Load Model into Silicon
-    let (backend, tokenizer, model_filename) = match crate::serve::load_configured_backend(model_tag, gguf_path, cluster_spec) {
+    let (backend, tokenizer, model_filename) = match crate::serve::load_configured_backend(
+        model_tag,
+        gguf_path,
+        cluster_spec,
+    ) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
@@ -974,13 +1065,11 @@ pub fn handle_agent(args: &[String]) {
         match std::net::TcpListener::bind(&bind_addr) {
             Ok(listener) => {
                 thread::spawn(move || {
-                    for stream_result in listener.incoming() {
-                        if let Ok(stream) = stream_result {
-                            let state_conn = Arc::clone(&state_clone);
-                            thread::spawn(move || {
-                                crate::serve::handle_connection(stream, state_conn);
-                            });
-                        }
+                    for stream in listener.incoming().flatten() {
+                        let state_conn = Arc::clone(&state_clone);
+                        thread::spawn(move || {
+                            crate::serve::handle_connection(stream, state_conn);
+                        });
                     }
                 });
                 println!("\x1b[90m* Secondary Wire Bridge: Active in background on http://127.0.0.1:{}/v1 (Continue/Cursor Ready)\x1b[0m", port);
@@ -1000,14 +1089,18 @@ pub fn handle_agent(args: &[String]) {
     println!("\x1b[1;32m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;32m║  VERSORC NATIVE 64-BIT DOP AGENTIC WORKSPACE                                 ║\x1b[0m");
     println!("\x1b[1;32m║  Architecture:  Pure Rust Silicon Pipeline | In-Process Tools (Zero IPC)     ║\x1b[0m");
-    println!("\x1b[1;32m║  Active Model:  {:<60} ║\x1b[0m", model_filename);
+    println!(
+        "\x1b[1;32m║  Active Model:  {:<60} ║\x1b[0m",
+        model_filename
+    );
     println!("\x1b[1;32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
     if initial_task.is_none() {
         println!("\x1b[90mCommands: '/reset' to clear memory | '/tools' to view tools | '/exit' to quit\x1b[0m\n");
     }
 
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_olmoe = !has_chatml && (model_filename.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
+    let is_olmoe = !has_chatml
+        && (model_filename.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
 
     // 3. Initialize 64-bit DOP Memory Buffer
     let mut dop_buffer = DopSessionBuffer::with_capacity(4096);
@@ -1061,9 +1154,15 @@ pub fn handle_agent(args: &[String]) {
 
         if trimmed == "/tools" {
             println!("\n\x1b[36mNative In-Process Tools Registered:\x1b[0m");
-            println!("  - \x1b[1mbash(command)\x1b[0m: Executes terminal command in current workspace");
-            println!("  - \x1b[1mread_file(path, start_line, end_line)\x1b[0m: Reads lines from disk");
-            println!("  - \x1b[1mwrite_file(path, content)\x1b[0m: Creates or updates file on disk");
+            println!(
+                "  - \x1b[1mbash(command)\x1b[0m: Executes terminal command in current workspace"
+            );
+            println!(
+                "  - \x1b[1mread_file(path, start_line, end_line)\x1b[0m: Reads lines from disk"
+            );
+            println!(
+                "  - \x1b[1mwrite_file(path, content)\x1b[0m: Creates or updates file on disk"
+            );
             println!("  - \x1b[1mlist_dir(path)\x1b[0m: Explores directory structure\n");
             continue;
         }
@@ -1073,10 +1172,16 @@ pub fn handle_agent(args: &[String]) {
 
         // Format user turn according to model template
         let user_turn_str = if has_chatml {
-            format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", trimmed)
+            format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                trimmed
+            )
         } else if is_olmoe {
             if dop_buffer.curr_turn <= 1 {
-                format!("<|user|>\n{}\n\nTask: {}\n<|assistant|>\n", system_str, trimmed)
+                format!(
+                    "<|user|>\n{}\n\nTask: {}\n<|assistant|>\n",
+                    system_str, trimmed
+                )
             } else {
                 format!("<|user|>\n{}\n<|assistant|>\n", trimmed)
             }
@@ -1099,13 +1204,14 @@ pub fn handle_agent(args: &[String]) {
             let active_tokens = dop_buffer.as_token_slice();
 
             let t_start = Instant::now();
-            let (mut pos, _cached_prefix) = match shared_state.backend.prefill_cached(&active_tokens) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("\x1b[31m[Prefill Error] {}\x1b[0m", e);
-                    break;
-                }
-            };
+            let (mut pos, _cached_prefix) =
+                match shared_state.backend.prefill_cached(&active_tokens) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("\x1b[31m[Prefill Error] {}\x1b[0m", e);
+                        break;
+                    }
+                };
             let mut curr_tok = *active_tokens.last().unwrap_or(&1);
 
             let mut generated_text = String::new();
@@ -1113,10 +1219,14 @@ pub fn handle_agent(args: &[String]) {
             let mut rng = versorc_runtime::FastRng::from_entropy(active_tokens.len() as u64);
 
             for _ in 0..1024 {
-                let next_tok = match shared_state.backend.step_generate(curr_tok, pos, &params, rng.next_f32()) {
-                    Ok(t) => t,
-                    Err(_) => break,
-                };
+                let next_tok =
+                    match shared_state
+                        .backend
+                        .step_generate(curr_tok, pos, &params, rng.next_f32())
+                    {
+                        Ok(t) => t,
+                        Err(_) => break,
+                    };
                 pos += 1;
 
                 let piece = tokenizer.decode(&[next_tok]);
@@ -1143,30 +1253,62 @@ pub fn handle_agent(args: &[String]) {
             }
 
             let elapsed = t_start.elapsed().as_secs_f64();
-            let tok_s = if elapsed > 0.0 { gen_tokens as f64 / elapsed } else { 0.0 };
-            println!("\n\x1b[90m[{:.2}s | {:.1} tok/s | {} tokens | DOP words: {}]\x1b[0m", elapsed, tok_s, gen_tokens, dop_buffer.words.len());
+            let tok_s = if elapsed > 0.0 {
+                gen_tokens as f64 / elapsed
+            } else {
+                0.0
+            };
+            println!(
+                "\n\x1b[90m[{:.2}s | {:.1} tok/s | {} tokens | DOP words: {}]\x1b[0m",
+                elapsed,
+                tok_s,
+                gen_tokens,
+                dop_buffer.words.len()
+            );
 
             // Check if model emitted a tool call
-            if let Some((tool_name, tool_args)) = NativeToolRegistry::extract_tool_call(&generated_text) {
-                let duplicate_count = tool_history.iter().filter(|(n, a)| n == &tool_name && a == &tool_args).count();
+            if let Some((tool_name, tool_args)) =
+                NativeToolRegistry::extract_tool_call(&generated_text)
+            {
+                let duplicate_count = tool_history
+                    .iter()
+                    .filter(|(n, a)| n == &tool_name && a == &tool_args)
+                    .count();
                 if duplicate_count >= 1 {
                     println!("\n\x1b[33m[Agent Loop Breaker] Suppressed duplicate tool call {}({}). Task finalized.\x1b[0m\n", tool_name, tool_args);
                     break;
                 }
                 tool_history.push((tool_name.clone(), tool_args.clone()));
 
-                println!("\n\x1b[1;35m⚡ [In-Process Tool Call]\x1b[0m \x1b[33m{}({})\x1b[0m", tool_name, tool_args);
+                println!(
+                    "\n\x1b[1;35m⚡ [In-Process Tool Call]\x1b[0m \x1b[33m{}({})\x1b[0m",
+                    tool_name, tool_args
+                );
                 let tool_output = NativeToolRegistry::execute_tool(&tool_name, &tool_args);
 
-                println!("\x1b[90m── Tool Result ──\n{}\n────────────────\x1b[0m\n", tool_output.trim());
+                println!(
+                    "\x1b[90m── Tool Result ──\n{}\n────────────────\x1b[0m\n",
+                    tool_output.trim()
+                );
 
                 // Inject tool result into 64-bit DOP session buffer
                 let tool_resp_str = if has_chatml {
-                    format!("<|im_end|>\n<|im_start|>tool\n{}\n<|im_end|>\n<|im_start|>assistant\n", tool_output)
+                    format!(
+                        "<|im_end|>\n<|im_start|>tool\n{}\n<|im_end|>\n<|im_start|>assistant\n",
+                        tool_output
+                    )
                 } else if is_olmoe {
-                    format!("<|user|>\n[Tool Result: {}]\n{}\n<|assistant|>\n", tool_name, tool_output.trim())
+                    format!(
+                        "<|user|>\n[Tool Result: {}]\n{}\n<|assistant|>\n",
+                        tool_name,
+                        tool_output.trim()
+                    )
                 } else {
-                    format!("\n[Tool Result: {}]\n{}\nAssistant: ", tool_name, tool_output.trim())
+                    format!(
+                        "\n[Tool Result: {}]\n{}\nAssistant: ",
+                        tool_name,
+                        tool_output.trim()
+                    )
                 };
                 let tool_resp_tokens = tokenizer.encode(&tool_resp_str);
                 dop_buffer.push_tokens(&tool_resp_tokens, DopTokenWord::FLAG_TOOL_RESULT);
@@ -1192,7 +1334,10 @@ mod tests {
     fn test_sanitize_llm_json_invalid_escapes() {
         let raw = r#"{"path": "agent\_test.txt", "content": "\"VersorC Agent Active\""}"#;
         let cleaned = sanitize_llm_json(raw);
-        assert_eq!(cleaned, r#"{"path": "agent_test.txt", "content": "\"VersorC Agent Active\""}"#);
+        assert_eq!(
+            cleaned,
+            r#"{"path": "agent_test.txt", "content": "\"VersorC Agent Active\""}"#
+        );
         let parsed = try_parse_llm_json(raw).expect("Must parse successfully");
         assert_eq!(parsed["path"], "agent_test.txt");
         assert_eq!(parsed["content"], "\"VersorC Agent Active\"");
@@ -1201,13 +1346,15 @@ mod tests {
     #[test]
     fn test_extract_and_execute_tool_with_whitespace_and_aliases() {
         let text = r#"{"name": "write_file ", "arguments": {"path": "target/tmp_agent_test.txt", "content": "Hello Rust Native"}}"#;
-        let (name, args) = NativeToolRegistry::extract_tool_call(text).expect("Must extract tool call");
+        let (name, args) =
+            NativeToolRegistry::extract_tool_call(text).expect("Must extract tool call");
         assert_eq!(name, "write_file");
         let result = NativeToolRegistry::execute_tool(&name, &args);
         assert!(result.contains("[OK] File 'target/tmp_agent_test.txt' written successfully"));
 
         // Verify read_file with alias cat
-        let read_res = NativeToolRegistry::execute_tool("cat", r#"{"file": "target/tmp_agent_test.txt"}"#);
+        let read_res =
+            NativeToolRegistry::execute_tool("cat", r#"{"file": "target/tmp_agent_test.txt"}"#);
         assert!(read_res.contains("Hello Rust Native"));
 
         // Cleanup
@@ -1218,14 +1365,16 @@ mod tests {
     fn test_extract_tool_with_curly_quotes_and_inferred_tools() {
         // Curly quotes as generated by LLM
         let text = "assistant> {\"name\": \"write_file”, \"arguments\": {\"path\": \"mi\\_script.py\", \"content\": \"print(42)\"}}";
-        let (name, args) = NativeToolRegistry::extract_tool_call(text).expect("Must extract curly quoted tool call");
+        let (name, args) = NativeToolRegistry::extract_tool_call(text)
+            .expect("Must extract curly quoted tool call");
         assert_eq!(name, "write_file");
         let parsed: serde_json::Value = serde_json::from_str(&args).unwrap();
         assert_eq!(parsed["path"], "mi_script.py");
 
         // Inferred read_file from single quotes and path only
         let text2 = "assistant> {'path': 'agent\\_test.txt'}";
-        let (name2, args2) = NativeToolRegistry::extract_tool_call(text2).expect("Must infer read_file");
+        let (name2, args2) =
+            NativeToolRegistry::extract_tool_call(text2).expect("Must infer read_file");
         assert_eq!(name2, "read_file");
         let parsed2: serde_json::Value = serde_json::from_str(&args2).unwrap();
         assert_eq!(parsed2["path"], "agent_test.txt");
@@ -1233,18 +1382,27 @@ mod tests {
 
     #[test]
     fn test_has_complete_tool_call() {
-        assert!(has_complete_tool_call("<tool_call>{\"name\": \"bash\"}</tool_call>"));
+        assert!(has_complete_tool_call(
+            "<tool_call>{\"name\": \"bash\"}</tool_call>"
+        ));
         assert!(has_complete_tool_call("```bash\nls -la\n```"));
-        assert!(has_complete_tool_call("```json\n{\"name\": \"list_dir\"}\n```"));
-        assert!(has_complete_tool_call(r#"{"name": "write_file", "arguments": {}}"#));
-        assert!(!has_complete_tool_call(r#"{"name": "write_file", "arguments": {"#));
+        assert!(has_complete_tool_call(
+            "```json\n{\"name\": \"list_dir\"}\n```"
+        ));
+        assert!(has_complete_tool_call(
+            r#"{"name": "write_file", "arguments": {}}"#
+        ));
+        assert!(!has_complete_tool_call(
+            r#"{"name": "write_file", "arguments": {"#
+        ));
         assert!(!has_complete_tool_call("I will now write a file:"));
     }
 
     #[test]
     fn test_sanitize_python_booleans_and_trailing_commas() {
         let raw = r#"{"name": "terminal", "arguments": {"background": False, "reset": True, "data": None, "command": "echo 'hi'",}}"#;
-        let parsed = try_parse_llm_json(raw).expect("Must parse Python booleans and trailing commas");
+        let parsed =
+            try_parse_llm_json(raw).expect("Must parse Python booleans and trailing commas");
         assert_eq!(parsed["arguments"]["background"], false);
         assert_eq!(parsed["arguments"]["reset"], true);
         assert_eq!(parsed["arguments"]["data"], serde_json::Value::Null);
@@ -1259,7 +1417,8 @@ mod tests {
         assert_eq!(parsed["arguments"]["background"], false);
 
         let multiline = "{\n  \"code\": \"import math\nprint(math.pi)\"\n}";
-        let parsed_multiline = try_parse_llm_json(multiline).expect("Must parse unescaped newlines in JSON strings");
+        let parsed_multiline =
+            try_parse_llm_json(multiline).expect("Must parse unescaped newlines in JSON strings");
         assert_eq!(parsed_multiline["code"], "import math\nprint(math.pi)");
     }
 
@@ -1276,7 +1435,8 @@ mod tests {
         let args = serde_json::json!({
             "path": tmp_path,
             "code": "print('CCO successfully parsed')"
-        }).to_string();
+        })
+        .to_string();
         let res = NativeToolRegistry::execute_tool("parse_smiles", &args);
         assert!(res.contains("[OK] File 'target/tmp_parse_smiles.py' written successfully"));
         assert!(std::path::Path::new(tmp_path).exists());

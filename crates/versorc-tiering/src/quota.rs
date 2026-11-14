@@ -58,6 +58,8 @@ impl CommunityQuota {
 
 impl Drop for QuotaLease<'_> {
     fn drop(&mut self) {
-        self.quota.used_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.quota
+            .used_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }

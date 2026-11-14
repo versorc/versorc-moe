@@ -31,9 +31,13 @@ fn friction_paths_agree_and_are_timed() {
         let mut a = [0u64; 4];
         let mut b = [0u64; 4];
         for w in 0..4 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             a[w] = seed;
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             // correlated pair: flip a few bits
             b[w] = a[w] ^ (seed >> 58);
         }
@@ -70,10 +74,17 @@ fn friction_paths_agree_and_are_timed() {
     }
     let lut_ns = t.elapsed().as_nanos() as f64 / iters as f64;
 
-    assert_eq!(acc, acc2, "accumulated pops differ between scalar and AVX2 LUT");
+    assert_eq!(
+        acc, acc2,
+        "accumulated pops differ between scalar and AVX2 LUT"
+    );
 
     println!("scalar 4x POPCNT   : {:.2} ns/op", scalar_ns);
-    println!("AVX2 nibble-LUT    : {:.2} ns/op  ({:.2}x vs scalar)", lut_ns, scalar_ns / lut_ns);
+    println!(
+        "AVX2 nibble-LUT    : {:.2} ns/op  ({:.2}x vs scalar)",
+        lut_ns,
+        scalar_ns / lut_ns
+    );
 
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
@@ -85,7 +96,11 @@ fn friction_paths_agree_and_are_timed() {
         }
         let ext_ns = t.elapsed().as_nanos() as f64 / iters as f64;
         assert_eq!(acc, acc3);
-        println!("AVX2 extract-chain : {:.2} ns/op  ({:.2}x vs scalar)", ext_ns, scalar_ns / ext_ns);
+        println!(
+            "AVX2 extract-chain : {:.2} ns/op  ({:.2}x vs scalar)",
+            ext_ns,
+            scalar_ns / ext_ns
+        );
     }
 
     // Correctness is asserted exactly above. Timing is reported, not gated on a

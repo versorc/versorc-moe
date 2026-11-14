@@ -1,4 +1,3 @@
-#![allow(deprecated)]
 // ============================================================================
 // VERSORC-CORE: .vrc CONTAINER FORMAT SPECIFICATION & ZERO-COPY MMAP ENGINE
 // License: Apache-2.0
@@ -32,13 +31,11 @@ pub const VRC_MAGIC: [u8; 4] = [b'V', b'R', b'C', 0];
 /// Container format version.
 ///
 /// v2 changes the FFN payload encoding:
-///   * hot stratum  : symmetric per-row INT8 (`HOT8` header + f32 row scales)
-///   * cold stratum : 2-bit codes for gate/up, INT4 nibbles for down,
-///                    evaluated against an INT8-quantized activation.
-/// v3 adds the IP-RHT input rotation: gate/up rows are stored rotated and the
-/// runtime rotates the layer input with the same isometry before quantization,
-/// which removes the activation outliers that otherwise dominate the 2-bit
-/// gate/up dot products.
+///   * hot stratum: symmetric per-row INT8 (`HOT8` header + f32 row scales)
+///   * cold stratum: 2-bit codes for gate/up, INT4 nibbles for down, evaluated against an INT8-quantized activation.
+///
+/// v3 adds the IP-RHT input rotation: gate/up rows are stored rotated and the runtime rotates the layer input with the same isometry before quantization, which removes the activation outliers that otherwise dominate the 2-bit gate/up dot products.
+///
 /// v2 and v1 files are rejected by `VrcMmapModel::open` with `UnsupportedVersion`.
 pub const VRC_VERSION: u32 = 4;
 
@@ -225,7 +222,11 @@ impl std::fmt::Display for VrcError {
             VrcError::InvalidMagic(m) => write!(f, "Invalid magic bytes: {:?}", m),
             VrcError::UnsupportedVersion(v) => write!(f, "Unsupported format version: {}", v),
             VrcError::FileTooSmall { size, min_required } => {
-                write!(f, "File size {} B is smaller than required {} B", size, min_required)
+                write!(
+                    f,
+                    "File size {} B is smaller than required {} B",
+                    size, min_required
+                )
             }
             VrcError::InvalidAlignment { offset, expected } => {
                 write!(f, "Offset {} is not aligned to {} bytes", offset, expected)
@@ -320,12 +321,13 @@ impl VrcMmapModel {
 
         if layer_table_end > file_size {
             unsafe { libc::munmap(mmap_ptr, file_size) };
-            return Err(VrcError::BoundsViolation("Layer table exceeds file boundaries"));
+            return Err(VrcError::BoundsViolation(
+                "Layer table exceeds file boundaries",
+            ));
         }
 
-        let layer_table_ptr = unsafe {
-            mmap_u8.add(header.layer_table_offset as usize) as *const VrcLayerEntry
-        };
+        let layer_table_ptr =
+            unsafe { mmap_u8.add(header.layer_table_offset as usize) as *const VrcLayerEntry };
 
         Ok(Self {
             mmap_ptr: mmap_u8,
@@ -451,8 +453,8 @@ impl VrcMmapModel {
         if expert_idx >= layer.n_experts as usize {
             return None;
         }
-        let off = layer.expert_table_offset as usize
-            + expert_idx * std::mem::size_of::<VrcExpertEntry>();
+        let off =
+            layer.expert_table_offset as usize + expert_idx * std::mem::size_of::<VrcExpertEntry>();
         if off + std::mem::size_of::<VrcExpertEntry>() <= self.file_size {
             unsafe { Some(&*(self.mmap_ptr.add(off) as *const VrcExpertEntry)) }
         } else {
@@ -812,7 +814,10 @@ impl VrcFileWriter {
                 writer.write_all(&zero_64[..pad_layer])?;
                 cur_file_pos += pad_layer;
             }
-            debug_assert_eq!(cur_file_pos, moe_headers[l_idx].expert_table_offset as usize);
+            debug_assert_eq!(
+                cur_file_pos,
+                moe_headers[l_idx].expert_table_offset as usize
+            );
 
             let entries = &all_expert_entries[l_idx];
 
@@ -864,8 +869,7 @@ impl VrcFileWriter {
                 writer.write_all(&exp.gate_asym64)?;
                 writer.write_all(&exp.up_asym64)?;
                 writer.write_all(&exp.down_asym64)?;
-                cur_file_pos +=
-                    exp.gate_asym64.len() + exp.up_asym64.len() + exp.down_asym64.len();
+                cur_file_pos += exp.gate_asym64.len() + exp.up_asym64.len() + exp.down_asym64.len();
             }
         }
 
@@ -979,7 +983,7 @@ mod tests {
         let entry1 = model.layer_entry(1).expect("layer 1 missing");
         assert_eq!(entry1.layer_idx, 1);
         assert_eq!(entry1.hot_block_bytes, 192); // 130 padded to 192
-        assert_eq!(entry1.w_ridge_bytes, 128);   // 100 padded to 128
+        assert_eq!(entry1.w_ridge_bytes, 128); // 100 padded to 128
         assert_eq!(model.hot_block_bytes(1).unwrap()[..130], vec![55u8; 130]);
         assert_eq!(model.w_ridge_bytes(1).unwrap()[..100], vec![66u8; 100]);
 
@@ -1036,6 +1040,7 @@ mod tests {
 // compiled model in a fidelity or throughput claim.
 // ============================================================================
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn codec_fixture_layer_payload(
     layer_idx: usize,
     d_model: usize,
@@ -1045,14 +1050,17 @@ pub fn codec_fixture_layer_payload(
 ) -> VrcLayerPayload {
     use crate::quant::{quantize_2bit_rows, quantize_int4_rows};
 
-    assert!(d_model % 2 == 0, "fixture requires an even d_model");
+    assert!(
+        d_model.is_multiple_of(2),
+        "fixture requires an even d_model"
+    );
     let cold_count = d_ff.saturating_sub(hot_count);
     let cold_clusters = if cold_count == 0 {
         0
     } else {
-        (cold_count + cluster_size - 1) / cluster_size
+        cold_count.div_ceil(cluster_size)
     };
-    let words_per_row = (d_model + 63) / 64;
+    let words_per_row = d_model.div_ceil(64);
 
     // Deterministic weights in [-0.08, 0.08): same values on every run and host.
     let mut state: u64 = 0x243F_6A88_85A3_08D3 ^ (layer_idx as u64).wrapping_mul(0x9E37_79B9);
@@ -1086,10 +1094,9 @@ pub fn codec_fixture_layer_payload(
 
     // --- ridge routing matrix ---
     let w_ridge = weights(cold_clusters * d_model + cold_clusters);
-    let ridge_bytes = unsafe {
-        std::slice::from_raw_parts(w_ridge.as_ptr() as *const u8, w_ridge.len() * 4)
-    }
-    .to_vec();
+    let ridge_bytes =
+        unsafe { std::slice::from_raw_parts(w_ridge.as_ptr() as *const u8, w_ridge.len() * 4) }
+            .to_vec();
 
     // --- cluster table: one 256-bit signature per cluster ---
     let cluster_table = vec![0x5Au8; cold_clusters.max(1) * 32];
@@ -1100,7 +1107,8 @@ pub fn codec_fixture_layer_payload(
 
     let gate_codes = quantize_2bit_rows(&weights(cold_count * d_model), cold_count, d_model);
     let up_codes = quantize_2bit_rows(&weights(cold_count * d_model), cold_count, d_model);
-    let (down_q, down_scales) = quantize_int4_rows(&weights(cold_count * d_model), cold_count, d_model);
+    let (down_q, down_scales) =
+        quantize_int4_rows(&weights(cold_count * d_model), cold_count, d_model);
 
     let bp0_off = cold_payload.len();
     cold_payload.extend_from_slice(u64s_as_bytes(&gate_codes.bitplane_0));
@@ -1122,7 +1130,11 @@ pub fn codec_fixture_layer_payload(
         cold_payload.extend_from_slice(&s.to_le_bytes());
     }
     // Per-64-weight-block scales: gate then up (the runtime reads exactly this layout).
-    for s in gate_codes.block_scales.iter().chain(up_codes.block_scales.iter()) {
+    for s in gate_codes
+        .block_scales
+        .iter()
+        .chain(up_codes.block_scales.iter())
+    {
         cold_payload.extend_from_slice(&s.to_le_bytes());
     }
 
@@ -1163,98 +1175,98 @@ pub fn codec_fixture_layer_payload(
     }
 }
 
-    #[test]
-    fn test_vrc_moe_file_write_and_mmap_roundtrip() {
-        let temp_dir = std::env::temp_dir();
-        let file_path = temp_dir.join("test_moe_roundtrip.vrc");
+#[test]
+fn test_vrc_moe_file_write_and_mmap_roundtrip() {
+    let temp_dir = std::env::temp_dir();
+    let file_path = temp_dir.join("test_moe_roundtrip.vrc");
 
-        let header = VrcHeader {
-            magic: VRC_MAGIC,
-            version: VRC_VERSION,
-            d_model: 2048,
-            intermediate_size: 512,
-            hot_ratio: 0.15,
-            iir_lambda: 0.85,
-            layer_table_offset: 0,
-            data_payload_offset: 0,
-            total_layers: 2,
-            cluster_size: 64,
-            quant_mode: 5,
-            reserved_flags: VRC_FLAG_MOE,
-            rotation_seed: 0,
-        };
+    let header = VrcHeader {
+        magic: VRC_MAGIC,
+        version: VRC_VERSION,
+        d_model: 2048,
+        intermediate_size: 512,
+        hot_ratio: 0.15,
+        iir_lambda: 0.85,
+        layer_table_offset: 0,
+        data_payload_offset: 0,
+        total_layers: 2,
+        cluster_size: 64,
+        quant_mode: 5,
+        reserved_flags: VRC_FLAG_MOE,
+        rotation_seed: 0,
+    };
 
-        let mut layers = Vec::new();
-        for l in 0..2 {
-            let mut experts = Vec::new();
-            for e in 0..4 {
-                let gate = vec![(e + 1) as u8; 288];
-                let up = vec![(e + 2) as u8; 288];
-                let down = vec![(e + 3) as u8; 288];
-                experts.push(VrcMoeExpertPayload {
-                    expert_idx: e as u32,
-                    gate_asym64: gate,
-                    up_asym64: up,
-                    down_asym64: down,
-                    format_type: VRC_EXPERT_FORMAT_ASYM64,
-                });
-            }
-            layers.push(VrcMoeLayerPayload {
-                layer_idx: l as u32,
-                n_experts: 4,
-                top_k: 2,
-                d_ff_exp: 512,
-                router_weights: vec![0xAA; 128],
-                shexp_payload: vec![0xBB; 256],
-                routing_scale: 1.0,
-                norm_topk_prob: true,
-                experts,
+    let mut layers = Vec::new();
+    for l in 0..2 {
+        let mut experts = Vec::new();
+        for e in 0..4 {
+            let gate = vec![(e + 1) as u8; 288];
+            let up = vec![(e + 2) as u8; 288];
+            let down = vec![(e + 3) as u8; 288];
+            experts.push(VrcMoeExpertPayload {
+                expert_idx: e as u32,
+                gate_asym64: gate,
+                up_asym64: up,
+                down_asym64: down,
+                format_type: VRC_EXPERT_FORMAT_ASYM64,
             });
         }
-
-        VrcFileWriter::write_moe_to_file(&file_path, header, &layers).expect("write_moe");
-
-        let model = VrcMmapModel::open(&file_path).expect("open moe model");
-        assert!(model.is_moe());
-        assert_eq!(model.total_layers(), 2);
-
-        for l in 0..2 {
-            let lh = model.moe_layer_header(l).expect("layer header");
-            assert_eq!(lh.n_experts, 4);
-            assert_eq!(lh.top_k, 2);
-            assert_eq!(lh.d_ff_exp, 512);
-            assert_eq!(lh.norm_topk_prob, 1);
-            assert_eq!(lh.routing_scale, 1.0);
-
-            let router_bytes = model.moe_router_bytes(l).expect("router bytes");
-            assert_eq!(router_bytes.len(), 128);
-            assert!(router_bytes.iter().all(|&b| b == 0xAA));
-
-            let shexp_bytes = model.moe_shexp_bytes(l).expect("shexp bytes");
-            assert_eq!(shexp_bytes.len(), 256);
-            assert!(shexp_bytes.iter().all(|&b| b == 0xBB));
-
-            for e in 0..4 {
-                let ee = model.moe_expert_entry(l, e).expect("expert entry");
-                assert_eq!(ee.expert_idx, e as u32);
-                assert_eq!(ee.cold_payload_offset % 4096, 0); // Must be 4096B page-aligned!
-                assert_eq!(ee.format_type, VRC_EXPERT_FORMAT_ASYM64);
-                assert_eq!(ee.gate_bytes, 288);
-                assert_eq!(ee.up_bytes, 288);
-                assert_eq!(ee.down_bytes, 288);
-                assert_eq!(ee.cold_payload_bytes, 288 * 3);
-
-                let exp_bytes = model.moe_expert_bytes(l, e).expect("expert bytes");
-                assert_eq!(exp_bytes.len(), 288 * 3);
-                assert_eq!(compute_crc32(exp_bytes), ee.crc32);
-                assert!(exp_bytes[0..288].iter().all(|&b| b == (e + 1) as u8));
-                assert!(exp_bytes[288..576].iter().all(|&b| b == (e + 2) as u8));
-                assert!(exp_bytes[576..864].iter().all(|&b| b == (e + 3) as u8));
-            }
-        }
-
-        let _ = std::fs::remove_file(file_path);
+        layers.push(VrcMoeLayerPayload {
+            layer_idx: l as u32,
+            n_experts: 4,
+            top_k: 2,
+            d_ff_exp: 512,
+            router_weights: vec![0xAA; 128],
+            shexp_payload: vec![0xBB; 256],
+            routing_scale: 1.0,
+            norm_topk_prob: true,
+            experts,
+        });
     }
+
+    VrcFileWriter::write_moe_to_file(&file_path, header, &layers).expect("write_moe");
+
+    let model = VrcMmapModel::open(&file_path).expect("open moe model");
+    assert!(model.is_moe());
+    assert_eq!(model.total_layers(), 2);
+
+    for l in 0..2 {
+        let lh = model.moe_layer_header(l).expect("layer header");
+        assert_eq!(lh.n_experts, 4);
+        assert_eq!(lh.top_k, 2);
+        assert_eq!(lh.d_ff_exp, 512);
+        assert_eq!(lh.norm_topk_prob, 1);
+        assert_eq!(lh.routing_scale, 1.0);
+
+        let router_bytes = model.moe_router_bytes(l).expect("router bytes");
+        assert_eq!(router_bytes.len(), 128);
+        assert!(router_bytes.iter().all(|&b| b == 0xAA));
+
+        let shexp_bytes = model.moe_shexp_bytes(l).expect("shexp bytes");
+        assert_eq!(shexp_bytes.len(), 256);
+        assert!(shexp_bytes.iter().all(|&b| b == 0xBB));
+
+        for e in 0..4 {
+            let ee = model.moe_expert_entry(l, e).expect("expert entry");
+            assert_eq!(ee.expert_idx, e as u32);
+            assert_eq!(ee.cold_payload_offset % 4096, 0); // Must be 4096B page-aligned!
+            assert_eq!(ee.format_type, VRC_EXPERT_FORMAT_ASYM64);
+            assert_eq!(ee.gate_bytes, 288);
+            assert_eq!(ee.up_bytes, 288);
+            assert_eq!(ee.down_bytes, 288);
+            assert_eq!(ee.cold_payload_bytes, 288 * 3);
+
+            let exp_bytes = model.moe_expert_bytes(l, e).expect("expert bytes");
+            assert_eq!(exp_bytes.len(), 288 * 3);
+            assert_eq!(compute_crc32(exp_bytes), ee.crc32);
+            assert!(exp_bytes[0..288].iter().all(|&b| b == (e + 1) as u8));
+            assert!(exp_bytes[288..576].iter().all(|&b| b == (e + 2) as u8));
+            assert!(exp_bytes[576..864].iter().all(|&b| b == (e + 3) as u8));
+        }
+    }
+
+    let _ = std::fs::remove_file(file_path);
+}
 
 #[inline]
 fn u64s_as_bytes(words: &[u64]) -> &[u8] {

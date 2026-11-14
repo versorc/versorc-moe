@@ -3,7 +3,9 @@
 //! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
 
 use std::path::Path;
-use versorc_audit::audit_20_competitive_viability::{run_viability_benchmark, ViabilityBenchmarkConfig};
+use versorc_audit::audit_20_competitive_viability::{
+    run_viability_benchmark, ViabilityBenchmarkConfig,
+};
 
 fn resolve_olmoe_vrc() -> Option<String> {
     for p in [
@@ -62,10 +64,16 @@ fn test_audit_20_competitive_viability_empirical_battery() {
     );
 
     // Gate 3: Prefill scaling must be computed with real non-zero latencies
-    assert!(!report.prefill_scaling.is_empty(), "Prefill scaling measurements must not be empty");
+    assert!(
+        !report.prefill_scaling.is_empty(),
+        "Prefill scaling measurements must not be empty"
+    );
     for p in &report.prefill_scaling {
         assert!(p.ttft_ms > 0.0, "TTFT must be strictly positive");
-        assert!(p.prefill_tok_s > 0.0, "Prefill tok/s must be strictly positive");
+        assert!(
+            p.prefill_tok_s > 0.0,
+            "Prefill tok/s must be strictly positive"
+        );
     }
 
     // Gate 4: Multi-Turn KV-Cache Prefix Reuse Speedup
@@ -77,8 +85,14 @@ fn test_audit_20_competitive_viability_empirical_battery() {
 
     // Gate 5: Sustained decode must achieve valid non-zero throughput
     assert_eq!(report.decode_performance.generated_tokens, 16);
-    assert!(report.decode_performance.decode_tok_s > 0.0, "Decode throughput must be strictly positive");
-    assert!(report.decode_performance.itl_median_ms > 0.0, "ITL median must be strictly positive");
+    assert!(
+        report.decode_performance.decode_tok_s > 0.0,
+        "Decode throughput must be strictly positive"
+    );
+    assert!(
+        report.decode_performance.itl_median_ms > 0.0,
+        "ITL median must be strictly positive"
+    );
 
     // Gate 6: Roofline Bandwidth & MoE Sparsity Compression (> 2.0x active byte reduction)
     assert!(
@@ -92,25 +106,52 @@ fn test_audit_20_competitive_viability_empirical_battery() {
     );
 
     // Gate 7 & 8: Memory footprint & Guardrail I-2 (zero VRAM->CPU readbacks, zero swap thrashing)
-    assert!(report.memory_footprint.host_rss_peak_mb > 0.0, "Peak RSS must be positive");
+    assert!(
+        report.memory_footprint.host_rss_peak_mb > 0.0,
+        "Peak RSS must be positive"
+    );
     assert!(
         report.memory_footprint.decode_major_page_faults <= 10,
         "Zero decode major page faults allowed (no OS paging thrashing during active generation, got {})",
         report.memory_footprint.decode_major_page_faults
     );
     assert_eq!(
-        report.memory_footprint.vram_cpu_readbacks,
-        0,
+        report.memory_footprint.vram_cpu_readbacks, 0,
         "Guardrail I-2 violated: zero VRAM->CPU readbacks allowed"
     );
 
     println!("\n[AUDIT 20 9-STAGE TEST SUMMARY]");
-    println!("  Compute Standard:      {}", report.vulkan_portability.api_standard);
-    println!("  dGPU / iGPU Parity:    {:.2e} / {:.2e}", report.vulkan_portability.dgpu_spirv_parity_err, report.vulkan_portability.igpu_spirv_parity_err);
+    println!(
+        "  Compute Standard:      {}",
+        report.vulkan_portability.api_standard
+    );
+    println!(
+        "  dGPU / iGPU Parity:    {:.2e} / {:.2e}",
+        report.vulkan_portability.dgpu_spirv_parity_err,
+        report.vulkan_portability.igpu_spirv_parity_err
+    );
     println!("  Model Architecture:    {}", report.model_arch);
-    println!("  Decode Tok/s:          {:.1} tok/s (ITL p50: {:.2} ms, Jitter: {:.1}%)", report.decode_performance.decode_tok_s, report.decode_performance.itl_median_ms, report.decode_performance.itl_jitter_pct);
-    println!("  Turn-2 Prefix Speedup: {:.2}x", report.prefix_cache_reuse.turn2_speedup_factor);
-    println!("  Active / Equiv BW:     {:.1} GB/s / {:.1} GB/s ({:.2}x MoE Sparsity)", report.roofline_bandwidth.achieved_active_bandwidth_gbps, report.roofline_bandwidth.equivalent_dense_bandwidth_gbps, report.roofline_bandwidth.moe_sparsity_compression_ratio);
-    println!("  Avg System Power:      {:.1} W ({:.3} J/tok, {:.0} tok/Wh)", report.energy_efficiency.avg_total_watts, report.energy_efficiency.joules_per_token, report.energy_efficiency.tokens_per_watt_hour);
+    println!(
+        "  Decode Tok/s:          {:.1} tok/s (ITL p50: {:.2} ms, Jitter: {:.1}%)",
+        report.decode_performance.decode_tok_s,
+        report.decode_performance.itl_median_ms,
+        report.decode_performance.itl_jitter_pct
+    );
+    println!(
+        "  Turn-2 Prefix Speedup: {:.2}x",
+        report.prefix_cache_reuse.turn2_speedup_factor
+    );
+    println!(
+        "  Active / Equiv BW:     {:.1} GB/s / {:.1} GB/s ({:.2}x MoE Sparsity)",
+        report.roofline_bandwidth.achieved_active_bandwidth_gbps,
+        report.roofline_bandwidth.equivalent_dense_bandwidth_gbps,
+        report.roofline_bandwidth.moe_sparsity_compression_ratio
+    );
+    println!(
+        "  Avg System Power:      {:.1} W ({:.3} J/tok, {:.0} tok/Wh)",
+        report.energy_efficiency.avg_total_watts,
+        report.energy_efficiency.joules_per_token,
+        report.energy_efficiency.tokens_per_watt_hour
+    );
     println!("  Status:                Certified 9-Stage Empirical Parity & Viability");
 }

@@ -13,6 +13,12 @@ pub struct PermissiveWhitelist {
     pub detected_whitelisted_process: Option<String>,
 }
 
+impl Default for PermissiveWhitelist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PermissiveWhitelist {
     pub fn new() -> Self {
         let mut default_entries = vec![

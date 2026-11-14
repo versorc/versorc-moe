@@ -63,12 +63,15 @@ impl ComputeShardKernel for GgufShardKernel {
     }
 }
 
+/// Tuple of `(w_gate_packed, gate_scale, w_up_packed, up_scale, w_down_packed, down_scale)`.
+pub type VrcExpertPayload = (Vec<u8>, f32, Vec<u8>, f32, Vec<u8>, f32);
+
 /// .vrc-backed implementation of the decoupled `ComputeShardKernel` trait for signed INT4 weights.
 pub struct VrcInt4ShardKernel {
     pub d_model: usize,
     pub d_ff: usize,
     /// Vector of (w_gate_packed, gate_scale, w_up_packed, up_scale, w_down_packed, down_scale) per expert.
-    pub experts: Vec<(Vec<u8>, f32, Vec<u8>, f32, Vec<u8>, f32)>,
+    pub experts: Vec<VrcExpertPayload>,
 }
 
 impl ComputeShardKernel for VrcInt4ShardKernel {
@@ -141,15 +144,8 @@ pub struct MoeWorkerServer<K: ComputeShardKernel + 'static = GgufShardKernel> {
 }
 
 impl MoeWorkerServer<GgufShardKernel> {
-    pub fn new(
-        reader: Arc<GgufMmapTensorReader>,
-        shape: MoeShape,
-        bind_addr: SocketAddr,
-    ) -> Self {
-        let kernel = Arc::new(GgufShardKernel {
-            reader,
-            shape,
-        });
+    pub fn new(reader: Arc<GgufMmapTensorReader>, shape: MoeShape, bind_addr: SocketAddr) -> Self {
+        let kernel = Arc::new(GgufShardKernel { reader, shape });
         Self {
             kernel,
             d_model: shape.d_model,
@@ -205,7 +201,8 @@ impl<K: ComputeShardKernel + 'static> MoeWorkerServer<K> {
         auth_key: Option<&[u8; 32]>,
     ) -> Result<(), String> {
         let mut x = Vec::new();
-        let header = read_forward_request_auth(stream, &mut x, auth_key).map_err(|e| e.to_string())?;
+        let header =
+            read_forward_request_auth(stream, &mut x, auth_key).map_err(|e| e.to_string())?;
         tune_low_latency_tcp_socket(stream);
 
         let mut out_acc = vec![0.0f32; d_model];
@@ -218,7 +215,8 @@ impl<K: ComputeShardKernel + 'static> MoeWorkerServer<K> {
             &mut out_acc,
         )?;
 
-        send_forward_response_auth(stream, header.seq, 0, &out_acc, auth_key).map_err(|e| e.to_string())?;
+        send_forward_response_auth(stream, header.seq, 0, &out_acc, auth_key)
+            .map_err(|e| e.to_string())?;
         tune_low_latency_tcp_socket(stream);
         Ok(())
     }
@@ -248,7 +246,9 @@ impl<K: ComputeShardKernel + 'static> MoeWorkerServer<K> {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         // CWE-400 mitigation: reject connection if active >= max_connections
-                        if self.active_connections.fetch_add(1, Ordering::SeqCst) >= self.max_connections {
+                        if self.active_connections.fetch_add(1, Ordering::SeqCst)
+                            >= self.max_connections
+                        {
                             self.active_connections.fetch_sub(1, Ordering::SeqCst);
                             drop(stream);
                             continue;
@@ -395,6 +395,7 @@ impl ParallelDistributedMoEDispatcher {
         self.profiler.generate_report()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_remote_tasks(
         sock_pool: &Arc<PersistentSocketPool>,
         prof: &Arc<LibdisBottleneckProfiler>,
@@ -410,7 +411,11 @@ impl ParallelDistributedMoEDispatcher {
         out_lane: &mut [f32],
     ) -> Result<f32, String> {
         if out_lane.len() < d {
-            return Err(format!("out_lane buffer length {} < d_model {}", out_lane.len(), d));
+            return Err(format!(
+                "out_lane buffer length {} < d_model {}",
+                out_lane.len(),
+                d
+            ));
         }
         out_lane[..d].fill(0.0);
 
@@ -482,8 +487,8 @@ impl ParallelDistributedMoEDispatcher {
 
         // Canonical deterministic sort order by expert index (ISO/IEC 42001 AI Determinism)
         let mut order: [usize; MAX_TOP_K] = [0; MAX_TOP_K];
-        for i in 0..active_count {
-            order[i] = i;
+        for (i, slot) in order[..active_count].iter_mut().enumerate() {
+            *slot = i;
         }
         order[..active_count].sort_by_key(|&idx| task_slots[idx].expert);
 
@@ -671,6 +676,6 @@ mod tests {
         assert_eq!(MAX_TOP_K, 16);
         let slot = RemoteTaskSlot::default();
         assert_eq!(slot.expert, 0);
-        assert_eq!(slot.success, false);
+        assert!(!slot.success);
     }
 }

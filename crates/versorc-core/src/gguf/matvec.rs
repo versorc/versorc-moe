@@ -36,6 +36,11 @@ pub fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// AVX2 F32 dot product.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and valid readable `a` and `b` buffers of at least `len` `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_product_f32_avx2(a: *const f32, b: *const f32, len: usize) -> f32 {
@@ -56,6 +61,11 @@ pub unsafe fn dot_product_f32_avx2(a: *const f32, b: *const f32, len: usize) -> 
     sum
 }
 
+/// AVX2 + F16C FP16xFP32 dot product.
+///
+/// # Safety
+///
+/// Requires `avx2`, `fma`, `f16c` and valid readable `raw_f16` and `x` buffers of at least `len` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dot_product_f16_f32_avx2(raw_f16: *const u16, x: *const f32, len: usize) -> f32 {
@@ -80,9 +90,19 @@ pub unsafe fn dot_product_f16_f32_avx2(raw_f16: *const u16, x: *const f32, len: 
 /// Parallelized Matrix-Vector Multiplication for FP16 weights and FP32 activations:
 /// `out = W [rows, cols] * x [cols]`
 /// Vectorized via hardware AVX2 + F16C instructions and partitioned via Rayon across all CPU cores.
-pub fn matvec_f16_f32_parallel(raw_f16: &[u16], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
+pub fn matvec_f16_f32_parallel(
+    raw_f16: &[u16],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) {
     use rayon::prelude::*;
-    assert_eq!(raw_f16.len(), rows * cols, "FP16 weight matrix shape mismatch");
+    assert_eq!(
+        raw_f16.len(),
+        rows * cols,
+        "FP16 weight matrix shape mismatch"
+    );
     assert_eq!(x.len(), cols, "Vector length mismatch");
     assert_eq!(out.len(), rows, "Output buffer length mismatch");
 
@@ -100,13 +120,18 @@ pub fn matvec_f16_f32_parallel(raw_f16: &[u16], x: &[f32], out: &mut [f32], rows
         }
 
         let mut sum = 0.0f32;
-        for c in 0..cols {
-            sum += fp16_to_fp32(unsafe { *row_ptr.add(c) }) * x[c];
+        for (c, &xc) in x.iter().enumerate().take(cols) {
+            sum += fp16_to_fp32(unsafe { *row_ptr.add(c) }) * xc;
         }
         *out_val = sum;
     });
 }
 
+/// AVX2 Q6_K block dot product.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and `x.len() >= 256`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_block_q6_k_avx2(block: &BlockQ6K, x: &[f32]) -> f32 {
@@ -120,7 +145,7 @@ pub unsafe fn dot_block_q6_k_avx2(block: &BlockQ6K, x: &[f32]) -> f32 {
         let y_offset = n * 128;
 
         for is in 0..2 {
-            let sc1 = block.scales[sc_offset + is + 0] as f32;
+            let sc1 = block.scales[sc_offset + is] as f32;
             let sc2 = block.scales[sc_offset + is + 2] as f32;
             let sc3 = block.scales[sc_offset + is + 4] as f32;
             let sc4 = block.scales[sc_offset + is + 6] as f32;
@@ -144,7 +169,7 @@ pub unsafe fn dot_block_q6_k_avx2(block: &BlockQ6K, x: &[f32]) -> f32 {
                     let ql32 = block.ql[ql_offset + l + 32];
                     let qh_byte = block.qh[qh_offset + l];
 
-                    q1_arr[i] = (((ql0 & 0xF) | (((qh_byte >> 0) & 3) << 4)) as i8 - 32) as f32;
+                    q1_arr[i] = (((ql0 & 0xF) | ((qh_byte & 3) << 4)) as i8 - 32) as f32;
                     q2_arr[i] = (((ql32 & 0xF) | (((qh_byte >> 2) & 3) << 4)) as i8 - 32) as f32;
                     q3_arr[i] = (((ql0 >> 4) | (((qh_byte >> 4) & 3) << 4)) as i8 - 32) as f32;
                     q4_arr[i] = (((ql32 >> 4) | (((qh_byte >> 6) & 3) << 4)) as i8 - 32) as f32;
@@ -209,12 +234,12 @@ pub fn dot_block_q6_k_fused(block: &BlockQ6K, x: &[f32]) -> f32 {
             let ql32 = block.ql[ql_offset + l + 32];
             let qh_byte = block.qh[qh_offset + l];
 
-            let q1 = ((ql0 & 0xF) | (((qh_byte >> 0) & 3) << 4)) as i8 - 32;
+            let q1 = ((ql0 & 0xF) | ((qh_byte & 3) << 4)) as i8 - 32;
             let q2 = ((ql32 & 0xF) | (((qh_byte >> 2) & 3) << 4)) as i8 - 32;
             let q3 = ((ql0 >> 4) | (((qh_byte >> 4) & 3) << 4)) as i8 - 32;
             let q4 = ((ql32 >> 4) | (((qh_byte >> 6) & 3) << 4)) as i8 - 32;
 
-            let sc1 = block.scales[sc_offset + is + 0] as f32;
+            let sc1 = block.scales[sc_offset + is] as f32;
             let sc2 = block.scales[sc_offset + is + 2] as f32;
             let sc3 = block.scales[sc_offset + is + 4] as f32;
             let sc4 = block.scales[sc_offset + is + 6] as f32;
@@ -273,9 +298,7 @@ pub fn dot_row_q5_k(raw_row: &[u8], x: &[f32]) -> f32 {
 #[inline(always)]
 pub fn dot_row_bf16(raw_row: &[u8], x: &[f32]) -> f32 {
     let k = x.len();
-    let u16_slice = unsafe {
-        std::slice::from_raw_parts(raw_row.as_ptr() as *const u16, k)
-    };
+    let u16_slice = unsafe { std::slice::from_raw_parts(raw_row.as_ptr() as *const u16, k) };
     let mut sum = 0.0f32;
     for j in 0..k {
         sum += bf16_to_fp32(u16_slice[j]) * x[j];
@@ -342,24 +365,23 @@ pub fn dot_block_q4_k_fused(block: &BlockQ4K, x: &[f32]) -> f32 {
     block_sum
 }
 
-
-
 /// Precomputes the 32-element sub-block sums of vector x once, eliminating millions of redundant additions.
 #[inline(always)]
 pub fn compute_x_sub_sums(x: &[f32]) -> Vec<f32> {
     let num_sub_blocks = x.len() / 32;
     let mut sums = vec![0.0f32; num_sub_blocks];
-    for sb in 0..num_sub_blocks {
+    for (sb, sum_slot) in sums.iter_mut().enumerate() {
         let chunk = &x[sb * 32..(sb + 1) * 32];
-        let mut s = 0.0f32;
-        for i in 0..32 {
-            s += chunk[i];
-        }
-        sums[sb] = s;
+        *sum_slot = chunk.iter().sum();
     }
     sums
 }
 
+/// AVX2 Q4 subblock dual dot product.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and valid readable `qs_32` (32 bytes) and `x0`/`x1` (32 floats each).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_subblock_q4_avx2(qs_32: *const u8, x0: *const f32, x1: *const f32) -> (f32, f32) {
@@ -445,7 +467,9 @@ pub fn dot_block_q4_k_with_x_sums(block: &BlockQ4K, x: &[f32], x_sums: &[f32]) -
 
         let (sum0, sum1) = if has_avx2 {
             #[cfg(target_arch = "x86_64")]
-            unsafe { dot_subblock_q4_avx2(qs_chunk.as_ptr(), x0.as_ptr(), x1.as_ptr()) }
+            unsafe {
+                dot_subblock_q4_avx2(qs_chunk.as_ptr(), x0.as_ptr(), x1.as_ptr())
+            }
             #[cfg(not(target_arch = "x86_64"))]
             (0.0, 0.0)
         } else {
@@ -507,7 +531,7 @@ pub fn dot_row_q4_k(raw_row: &[u8], x: &[f32]) -> f32 {
 pub fn gguf_gemm_batched_in_place(
     tensor_info: &GgufTensorInfo,
     raw_data: &[u8],
-    x_batch: &[f32], // Length: batch_size * k
+    x_batch: &[f32],     // Length: batch_size * k
     y_batch: &mut [f32], // Length: batch_size * n
     batch_size: usize,
     bias: Option<&[f32]>,
@@ -519,50 +543,66 @@ pub fn gguf_gemm_batched_in_place(
     let n = tensor_info.dims[1] as usize;
 
     if x_batch.len() < batch_size * k {
-        return Err(format!("Input batch length {} < required {}", x_batch.len(), batch_size * k));
+        return Err(format!(
+            "Input batch length {} < required {}",
+            x_batch.len(),
+            batch_size * k
+        ));
     }
     if y_batch.len() < batch_size * n {
-        return Err(format!("Output batch length {} < required {}", y_batch.len(), batch_size * n));
+        return Err(format!(
+            "Output batch length {} < required {}",
+            y_batch.len(),
+            batch_size * n
+        ));
     }
 
     let bpr = raw_data.len() / n; // Bytes per row
 
     match tensor_info.tensor_type {
-        12 => { // Q4_K (256-element superblock)
+        12 => {
+            // Q4_K (256-element superblock)
             let num_blocks = k / 256;
             let block_size = std::mem::size_of::<BlockQ4K>();
             use rayon::prelude::*;
 
             // Compute in row-major [n, batch_size] with 4-row tiling for L1/L2 hardware prefetcher streaming
             let mut y_transposed = vec![0.0f32; n * batch_size];
-            y_transposed.par_chunks_mut(batch_size * 32).enumerate().for_each(|(chunk_idx, y_chunk)| {
-                let base_r = chunk_idx * 32;
-                let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
-                let mut stack_row = vec![0.0f32; k];
+            y_transposed
+                .par_chunks_mut(batch_size * 32)
+                .enumerate()
+                .for_each(|(chunk_idx, y_chunk)| {
+                    let base_r = chunk_idx * 32;
+                    let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
+                    let mut stack_row = vec![0.0f32; k];
 
-                for r_sub in 0..rows_in_chunk {
-                    let r = base_r + r_sub;
-                    let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
-                    let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
-                    let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
+                    for r_sub in 0..rows_in_chunk {
+                        let r = base_r + r_sub;
+                        let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
+                        let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
+                        let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
 
-                    // Dequantize full row contiguously into L1 cache once
-                    for blk in 0..num_blocks {
-                        let off = blk * block_size;
-                        if off + block_size <= raw_row.len() {
-                            let block_ptr = unsafe { &*(raw_row.as_ptr().add(off) as *const BlockQ4K) };
-                            let dst_block: &mut [f32; 256] = (&mut stack_row[blk * 256..(blk + 1) * 256]).try_into().unwrap();
-                            dequantize_block_q4_k(block_ptr, dst_block);
+                        // Dequantize full row contiguously into L1 cache once
+                        for blk in 0..num_blocks {
+                            let off = blk * block_size;
+                            if off + block_size <= raw_row.len() {
+                                let block_ptr =
+                                    unsafe { &*(raw_row.as_ptr().add(off) as *const BlockQ4K) };
+                                let dst_block: &mut [f32; 256] = (&mut stack_row
+                                    [blk * 256..(blk + 1) * 256])
+                                    .try_into()
+                                    .unwrap();
+                                dequantize_block_q4_k(block_ptr, dst_block);
+                            }
+                        }
+
+                        // Stream sequentially through x_batch once
+                        for b in 0..batch_size {
+                            let x_slice = &x_batch[b * k..(b + 1) * k];
+                            out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
                         }
                     }
-
-                    // Stream sequentially through x_batch once
-                    for b in 0..batch_size {
-                        let x_slice = &x_batch[b * k..(b + 1) * k];
-                        out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
-                    }
-                }
-            });
+                });
 
             for b in 0..batch_size {
                 let dst = &mut y_batch[b * n..(b + 1) * n];
@@ -572,38 +612,46 @@ pub fn gguf_gemm_batched_in_place(
             }
             Ok(())
         }
-        14 => { // Q6_K
+        14 => {
+            // Q6_K
             let num_blocks = k / 256;
             let block_size = std::mem::size_of::<BlockQ6K>();
             use rayon::prelude::*;
 
             let mut y_transposed = vec![0.0f32; n * batch_size];
-            y_transposed.par_chunks_mut(batch_size * 32).enumerate().for_each(|(chunk_idx, y_chunk)| {
-                let base_r = chunk_idx * 32;
-                let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
-                let mut stack_row = vec![0.0f32; k];
+            y_transposed
+                .par_chunks_mut(batch_size * 32)
+                .enumerate()
+                .for_each(|(chunk_idx, y_chunk)| {
+                    let base_r = chunk_idx * 32;
+                    let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
+                    let mut stack_row = vec![0.0f32; k];
 
-                for r_sub in 0..rows_in_chunk {
-                    let r = base_r + r_sub;
-                    let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
-                    let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
-                    let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
+                    for r_sub in 0..rows_in_chunk {
+                        let r = base_r + r_sub;
+                        let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
+                        let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
+                        let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
 
-                    for blk in 0..num_blocks {
-                        let off = blk * block_size;
-                        if off + block_size <= raw_row.len() {
-                            let block_ptr = unsafe { &*(raw_row.as_ptr().add(off) as *const BlockQ6K) };
-                            let dst_block: &mut [f32; 256] = (&mut stack_row[blk * 256..(blk + 1) * 256]).try_into().unwrap();
-                            dequantize_block_q6_k(block_ptr, dst_block);
+                        for blk in 0..num_blocks {
+                            let off = blk * block_size;
+                            if off + block_size <= raw_row.len() {
+                                let block_ptr =
+                                    unsafe { &*(raw_row.as_ptr().add(off) as *const BlockQ6K) };
+                                let dst_block: &mut [f32; 256] = (&mut stack_row
+                                    [blk * 256..(blk + 1) * 256])
+                                    .try_into()
+                                    .unwrap();
+                                dequantize_block_q6_k(block_ptr, dst_block);
+                            }
+                        }
+
+                        for b in 0..batch_size {
+                            let x_slice = &x_batch[b * k..(b + 1) * k];
+                            out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
                         }
                     }
-
-                    for b in 0..batch_size {
-                        let x_slice = &x_batch[b * k..(b + 1) * k];
-                        out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
-                    }
-                }
-            });
+                });
 
             for b in 0..batch_size {
                 let dst = &mut y_batch[b * n..(b + 1) * n];
@@ -626,27 +674,37 @@ pub fn gguf_gemm_batched_in_place(
             )?;
             let failed = std::sync::atomic::AtomicBool::new(false);
             let mut y_transposed = vec![0.0f32; n * batch_size];
-            y_transposed.par_chunks_mut(batch_size * 32).enumerate().for_each(|(chunk_idx, y_chunk)| {
-                let base_r = chunk_idx * 32;
-                let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
-                let mut stack_row = vec![0.0f32; k];
+            y_transposed
+                .par_chunks_mut(batch_size * 32)
+                .enumerate()
+                .for_each(|(chunk_idx, y_chunk)| {
+                    let base_r = chunk_idx * 32;
+                    let rows_in_chunk = (y_chunk.len() / batch_size).min(n - base_r);
+                    let mut stack_row = vec![0.0f32; k];
 
-                for r_sub in 0..rows_in_chunk {
-                    let r = base_r + r_sub;
-                    let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
-                    let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
-                    let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
+                    for r_sub in 0..rows_in_chunk {
+                        let r = base_r + r_sub;
+                        let raw_row = &raw_data[r * bpr..(r + 1) * bpr];
+                        let out_row = &mut y_chunk[r_sub * batch_size..(r_sub + 1) * batch_size];
+                        let b_val = bias.map(|b| b[r]).unwrap_or(0.0);
 
-                    if crate::gguf::dequantize_tensor_chunk_into(other_type, raw_row, k, &mut stack_row).is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        continue;
+                        if crate::gguf::dequantize_tensor_chunk_into(
+                            other_type,
+                            raw_row,
+                            k,
+                            &mut stack_row,
+                        )
+                        .is_err()
+                        {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                        for b in 0..batch_size {
+                            let x_slice = &x_batch[b * k..(b + 1) * k];
+                            out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
+                        }
                     }
-                    for b in 0..batch_size {
-                        let x_slice = &x_batch[b * k..(b + 1) * k];
-                        out_row[b] = b_val + dot_product_f32(&stack_row, x_slice);
-                    }
-                }
-            });
+                });
             if failed.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(format!(
                     "ggml type {}: batch dequantization failed mid-matrix",
@@ -715,6 +773,10 @@ unsafe fn hsum256_ps(v: __m256) -> f32 {
 
 /// AVX2 dot product of one Q5_0 block: 5-bit quants widened to i32 and FMA'd
 /// against the activation vector (scalar fallback handled by the caller).
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma` and `x` valid for at least 32 readable `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn vec_dot_q5_0_block_avx2(block: &BlockQ5_0, x: *const f32) -> f32 {
@@ -828,23 +890,25 @@ pub fn gguf_matvec_in_place(
     match tensor_info.tensor_type {
         // GGML_TYPE_F32 (type 0)
         0 => {
-            let float_data = unsafe {
-                std::slice::from_raw_parts(raw_data.as_ptr() as *const f32, n * k)
-            };
+            let float_data =
+                unsafe { std::slice::from_raw_parts(raw_data.as_ptr() as *const f32, n * k) };
             if n >= 64 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let row = &float_data[r * k..(r + 1) * k];
-                        let mut dot = dot_product_f32(row, &x[..k]);
-                        if let Some(b) = bias {
-                            dot += b[r];
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let row = &float_data[r * k..(r + 1) * k];
+                            let mut dot = dot_product_f32(row, &x[..k]);
+                            if let Some(b) = bias {
+                                dot += b[r];
+                            }
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let row = &float_data[r * k..(r + 1) * k];
@@ -860,11 +924,12 @@ pub fn gguf_matvec_in_place(
 
         // GGML_TYPE_F16 (type 1)
         1 => {
-            let u16_data = unsafe {
-                std::slice::from_raw_parts(raw_data.as_ptr() as *const u16, n * k)
-            };
+            let u16_data =
+                unsafe { std::slice::from_raw_parts(raw_data.as_ptr() as *const u16, n * k) };
             #[cfg(target_arch = "x86_64")]
-            let has_f16c = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+            let has_f16c = is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("f16c");
             #[cfg(not(target_arch = "x86_64"))]
             let has_f16c = false;
 
@@ -873,29 +938,33 @@ pub fn gguf_matvec_in_place(
 
             if n >= 64 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    let u16_local = u16_ptr as *const u16;
-                    let x_local = x_ptr as *const f32;
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        let u16_local = u16_ptr as *const u16;
+                        let x_local = x_ptr as *const f32;
 
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let row_ptr = unsafe { u16_local.add(r * k) };
-                        let mut dot = if has_f16c {
-                            unsafe { dot_product_f16_f32_avx2(row_ptr, x_local, k) }
-                        } else {
-                            let mut s = 0.0f32;
-                            for j in 0..k {
-                                s += fp16_to_fp32(unsafe { *row_ptr.add(j) }) * unsafe { *x_local.add(j) };
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let row_ptr = unsafe { u16_local.add(r * k) };
+                            let mut dot = if has_f16c {
+                                unsafe { dot_product_f16_f32_avx2(row_ptr, x_local, k) }
+                            } else {
+                                let mut s = 0.0f32;
+                                for j in 0..k {
+                                    s += fp16_to_fp32(unsafe { *row_ptr.add(j) })
+                                        * unsafe { *x_local.add(j) };
+                                }
+                                s
+                            };
+                            if let Some(b) = bias {
+                                dot += b[r];
                             }
-                            s
-                        };
-                        if let Some(b) = bias {
-                            dot += b[r];
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let row_ptr = unsafe { u16_data.as_ptr().add(r * k) };
@@ -903,8 +972,8 @@ pub fn gguf_matvec_in_place(
                         unsafe { dot_product_f16_f32_avx2(row_ptr, x.as_ptr(), k) }
                     } else {
                         let mut s = 0.0f32;
-                        for j in 0..k {
-                            s += fp16_to_fp32(unsafe { *row_ptr.add(j) }) * x[j];
+                        for (j, &xj) in x.iter().enumerate().take(k) {
+                            s += fp16_to_fp32(unsafe { *row_ptr.add(j) }) * xj;
                         }
                         s
                     };
@@ -925,20 +994,23 @@ pub fn gguf_matvec_in_place(
             // so only genuinely wide projections are parallelised.
             if n > 256 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let start = r * bpr;
-                        let end = start + bpr;
-                        let raw_row = &raw_data[start..end];
-                        let mut dot = dot_row_q4_k_with_x_sums(raw_row, &x[..k], x_sums_ref);
-                        if let Some(b) = bias {
-                            dot += b[r];
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let start = r * bpr;
+                            let end = start + bpr;
+                            let raw_row = &raw_data[start..end];
+                            let mut dot = dot_row_q4_k_with_x_sums(raw_row, &x[..k], x_sums_ref);
+                            if let Some(b) = bias {
+                                dot += b[r];
+                            }
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let start = r * bpr;
@@ -958,20 +1030,23 @@ pub fn gguf_matvec_in_place(
         14 => {
             if n > 256 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let start = r * bpr;
-                        let end = start + bpr;
-                        let raw_row = &raw_data[start..end];
-                        let mut dot = dot_row_q6_k(raw_row, &x[..k]);
-                        if let Some(b) = bias {
-                            dot += b[r];
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let start = r * bpr;
+                            let end = start + bpr;
+                            let raw_row = &raw_data[start..end];
+                            let mut dot = dot_row_q6_k(raw_row, &x[..k]);
+                            if let Some(b) = bias {
+                                dot += b[r];
+                            }
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let start = r * bpr;
@@ -991,20 +1066,23 @@ pub fn gguf_matvec_in_place(
         13 => {
             if n > 256 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let start = r * bpr;
-                        let end = start + bpr;
-                        let raw_row = &raw_data[start..end];
-                        let mut dot = dot_row_q5_k(raw_row, &x[..k]);
-                        if let Some(b) = bias {
-                            dot += b[r];
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let start = r * bpr;
+                            let end = start + bpr;
+                            let raw_row = &raw_data[start..end];
+                            let mut dot = dot_row_q5_k(raw_row, &x[..k]);
+                            if let Some(b) = bias {
+                                dot += b[r];
+                            }
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let start = r * bpr;
@@ -1024,20 +1102,23 @@ pub fn gguf_matvec_in_place(
         24 | 30 => {
             if n > 256 {
                 use rayon::prelude::*;
-                y[..n].par_chunks_mut(64).enumerate().for_each(|(chunk_idx, chunk)| {
-                    let base_r = chunk_idx * 64;
-                    for (i, out_val) in chunk.iter_mut().enumerate() {
-                        let r = base_r + i;
-                        let start = r * bpr;
-                        let end = start + bpr;
-                        let raw_row = &raw_data[start..end];
-                        let mut dot = dot_row_bf16(raw_row, &x[..k]);
-                        if let Some(b) = bias {
-                            dot += b[r];
+                y[..n]
+                    .par_chunks_mut(64)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_r = chunk_idx * 64;
+                        for (i, out_val) in chunk.iter_mut().enumerate() {
+                            let r = base_r + i;
+                            let start = r * bpr;
+                            let end = start + bpr;
+                            let raw_row = &raw_data[start..end];
+                            let mut dot = dot_row_bf16(raw_row, &x[..k]);
+                            if let Some(b) = bias {
+                                dot += b[r];
+                            }
+                            *out_val = dot;
                         }
-                        *out_val = dot;
-                    }
-                });
+                    });
             } else {
                 for r in 0..n {
                     let start = r * bpr;
@@ -1062,7 +1143,7 @@ pub fn gguf_matvec_in_place(
                 6 => std::mem::size_of::<BlockQ5_0>(),
                 _ => std::mem::size_of::<BlockQ8_0>(),
             };
-            if k % 32 != 0 {
+            if !k.is_multiple_of(32) {
                 return Err(format!(
                     "ggml type {}: K={} is not a multiple of the 32-element block size",
                     tensor_info.tensor_type, k
@@ -1200,7 +1281,11 @@ mod tests {
     fn test_real_qwen_q4k_matvec() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        let target_path = if std::path::Path::new(path).exists() { path } else { fallback_path };
+        let target_path = if std::path::Path::new(path).exists() {
+            path
+        } else {
+            fallback_path
+        };
 
         if let Ok(reader) = crate::GgufMmapTensorReader::open(target_path) {
             // Find blk.0.attn_q.weight: shape is (1536, 1536)
@@ -1215,7 +1300,10 @@ mod tests {
                     let res = gguf_matvec_in_place(t_info, raw, &x, &mut y, None);
                     assert!(res.is_ok(), "Matvec in place must execute cleanly");
                     let sum: f32 = y.iter().sum();
-                    assert!(!sum.is_nan() && sum != 0.0, "Result must be real non-zero floats");
+                    assert!(
+                        !sum.is_nan() && sum != 0.0,
+                        "Result must be real non-zero floats"
+                    );
                 }
             }
         }
@@ -1225,7 +1313,11 @@ mod tests {
     fn test_real_qwen_q6k_matvec() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        let target_path = if std::path::Path::new(path).exists() { path } else { fallback_path };
+        let target_path = if std::path::Path::new(path).exists() {
+            path
+        } else {
+            fallback_path
+        };
 
         if let Ok(reader) = crate::GgufMmapTensorReader::open(target_path) {
             let tensor_name = "output.weight";
@@ -1237,7 +1329,10 @@ mod tests {
                     let bpr = raw.len() / (t_info.dims[1] as usize);
                     let x = vec![0.01f32; k];
                     let dot_first_row = dot_row_q6_k(&raw[..bpr], &x);
-                    assert!(!dot_first_row.is_nan() && dot_first_row != 0.0, "Dot product must be non-zero");
+                    assert!(
+                        !dot_first_row.is_nan() && dot_first_row != 0.0,
+                        "Dot product must be non-zero"
+                    );
                 }
             }
         }
@@ -1260,7 +1355,8 @@ mod tests {
                 }
 
                 // 1. AVX2 version
-                let (avx_s0, avx_s1) = unsafe { dot_subblock_q4_avx2(qs.as_ptr(), x0.as_ptr(), x1.as_ptr()) };
+                let (avx_s0, avx_s1) =
+                    unsafe { dot_subblock_q4_avx2(qs.as_ptr(), x0.as_ptr(), x1.as_ptr()) };
 
                 // 2. Scalar version
                 let mut sc_s0 = 0.0f32;
@@ -1271,8 +1367,18 @@ mod tests {
                     sc_s1 += (((byte >> 4) & 0x0F) as f32) * x1[i];
                 }
 
-                assert!((avx_s0 - sc_s0).abs() < 1e-4, "Q4_K s0 mismatch: avx={}, sc={}", avx_s0, sc_s0);
-                assert!((avx_s1 - sc_s1).abs() < 1e-4, "Q4_K s1 mismatch: avx={}, sc={}", avx_s1, sc_s1);
+                assert!(
+                    (avx_s0 - sc_s0).abs() < 1e-4,
+                    "Q4_K s0 mismatch: avx={}, sc={}",
+                    avx_s0,
+                    sc_s0
+                );
+                assert!(
+                    (avx_s1 - sc_s1).abs() < 1e-4,
+                    "Q4_K s1 mismatch: avx={}, sc={}",
+                    avx_s1,
+                    sc_s1
+                );
             }
         }
     }
@@ -1319,12 +1425,12 @@ mod tests {
                         let ql32 = block.ql[ql_offset + l + 32];
                         let qh_byte = block.qh[qh_offset + l];
 
-                        let q1 = ((ql0 & 0xF) | (((qh_byte >> 0) & 3) << 4)) as i8 - 32;
+                        let q1 = ((ql0 & 0xF) | ((qh_byte & 3) << 4)) as i8 - 32;
                         let q2 = ((ql32 & 0xF) | (((qh_byte >> 2) & 3) << 4)) as i8 - 32;
                         let q3 = ((ql0 >> 4) | (((qh_byte >> 4) & 3) << 4)) as i8 - 32;
                         let q4 = ((ql32 >> 4) | (((qh_byte >> 6) & 3) << 4)) as i8 - 32;
 
-                        let sc1 = block.scales[sc_offset + is + 0] as f32;
+                        let sc1 = block.scales[sc_offset + is] as f32;
                         let sc2 = block.scales[sc_offset + is + 2] as f32;
                         let sc3 = block.scales[sc_offset + is + 4] as f32;
                         let sc4 = block.scales[sc_offset + is + 6] as f32;
@@ -1343,7 +1449,13 @@ mod tests {
                 sc_dot *= d;
 
                 let diff = (avx_dot - sc_dot).abs();
-                assert!(diff < 1e-3, "Q6_K mismatch: avx={}, sc={}, diff={}", avx_dot, sc_dot, diff);
+                assert!(
+                    diff < 1e-3,
+                    "Q6_K mismatch: avx={}, sc={}, diff={}",
+                    avx_dot,
+                    sc_dot,
+                    diff
+                );
             }
         }
     }
@@ -1473,7 +1585,7 @@ mod tests {
         super::gguf_matvec_in_place(&info, &data, &x, &mut y, None)
             .expect("Q5_0 matvec must dispatch successfully");
 
-        for r in 0..rows {
+        for (r, &y_val) in y.iter().enumerate().take(rows) {
             let mut reference = 0.0f64;
             for b in 0..(k / 32) {
                 let block = unsafe {
@@ -1487,7 +1599,7 @@ mod tests {
                     reference += (vals[j] as f64) * (x[b * 32 + j] as f64);
                 }
             }
-            let rel = (y[r] as f64 - reference).abs() / reference.abs().max(1e-9);
+            let rel = (y_val as f64 - reference).abs() / reference.abs().max(1e-9);
             assert!(
                 rel <= 1e-5,
                 "row {} Q5_0 matvec rel err {:.3e} (got {}, ref {})",
@@ -1500,5 +1612,3 @@ mod tests {
         }
     }
 }
-
-

@@ -14,8 +14,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use versorc_core::GgufMmapTensorReader;
 use versorc_core::vrc::{VrcAutonomousHeader, VrcBpeMergeEntry, VrcTokenizerHeader};
+use versorc_core::GgufMmapTensorReader;
 
 /// DOP zero-copy mmap backing for VersorCTokenizer.
 #[derive(Debug, Clone)]
@@ -34,9 +34,15 @@ fn build_bytes_to_unicode() -> (HashMap<u8, char>, HashMap<char, u8>) {
     // Byte intervals that map directly to their identical Unicode codepoints:
     // '!'..='~' (33..=126), '¡'..='¬' (161..=172), '®'..='ÿ' (174..=255)
     let mut bs = Vec::with_capacity(256);
-    for b in 33u8..=126u8 { bs.push(b); }
-    for b in 161u8..=172u8 { bs.push(b); }
-    for b in 174u8..=255u8 { bs.push(b); }
+    for b in 33u8..=126u8 {
+        bs.push(b);
+    }
+    for b in 161u8..=172u8 {
+        bs.push(b);
+    }
+    for b in 174u8..=255u8 {
+        bs.push(b);
+    }
 
     let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
     let mut n = 0u32;
@@ -48,7 +54,7 @@ fn build_bytes_to_unicode() -> (HashMap<u8, char>, HashMap<char, u8>) {
         }
     }
 
-    for (b, c_u32) in bs.into_iter().zip(cs.into_iter()) {
+    for (b, c_u32) in bs.into_iter().zip(cs) {
         let ch = std::char::from_u32(c_u32).unwrap();
         byte_to_char.insert(b, ch);
         char_to_byte.insert(ch, b);
@@ -75,7 +81,9 @@ impl VersorCTokenizer {
     /// Loads vocabulary directly from GGUF metadata (`tokenizer.ggml.tokens` and `tokenizer.ggml.merges`).
     pub fn from_gguf_reader(reader: &GgufMmapTensorReader) -> Option<Self> {
         let tokens = reader.get_string_array("tokenizer.ggml.tokens")?;
-        let merges_list = reader.get_string_array("tokenizer.ggml.merges").unwrap_or_default();
+        let merges_list = reader
+            .get_string_array("tokenizer.ggml.merges")
+            .unwrap_or_default();
         let bos_id = if reader
             .metadata
             .get("tokenizer.ggml.add_bos_token")
@@ -100,7 +108,7 @@ impl VersorCTokenizer {
         }
 
         // Sort special tokens by length descending for greedy prefix matching
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let mut merges = HashMap::with_capacity(merges_list.len());
         for (rank, merge_rule) in merges_list.into_iter().enumerate() {
@@ -152,16 +160,15 @@ impl VersorCTokenizer {
     }
 
     /// Loads tokenizer directly from autonomous .vrc v6 mmap with < 2 ms cold-start latency.
-    pub fn from_vrc_mmap(
-        mmap_slice: &[u8],
-        header: &VrcAutonomousHeader,
-    ) -> Result<Self, String> {
+    pub fn from_vrc_mmap(mmap_slice: &[u8], header: &VrcAutonomousHeader) -> Result<Self, String> {
         let tok_header_offset = header.tokenizer_offset as usize;
         if tok_header_offset + std::mem::size_of::<VrcTokenizerHeader>() > mmap_slice.len() {
             return Err("Tokenizer header offset out of bounds".into());
         }
         let tok_header: VrcTokenizerHeader = unsafe {
-            std::ptr::read_unaligned(mmap_slice.as_ptr().add(tok_header_offset) as *const VrcTokenizerHeader)
+            std::ptr::read_unaligned(
+                mmap_slice.as_ptr().add(tok_header_offset) as *const VrcTokenizerHeader
+            )
         };
 
         let vocab_size = tok_header.vocab_size as usize;
@@ -181,47 +188,51 @@ impl VersorCTokenizer {
             return Err("Tokenizer payload slices out of bounds".into());
         }
 
-        let raw_offsets: Vec<u32> = if (unsafe { mmap_slice.as_ptr().add(offsets_start) } as usize) % 4 == 0 {
-            unsafe {
-                std::slice::from_raw_parts(
-                    mmap_slice.as_ptr().add(offsets_start) as *const u32,
-                    vocab_size + 1,
-                ).to_vec()
-            }
-        } else {
-            let mut v = vec![0u32; vocab_size + 1];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    mmap_slice.as_ptr().add(offsets_start),
-                    v.as_mut_ptr() as *mut u8,
-                    offsets_bytes,
-                );
-            }
-            v
-        };
+        let raw_offsets: Vec<u32> =
+            if (unsafe { mmap_slice.as_ptr().add(offsets_start) } as usize).is_multiple_of(4) {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        mmap_slice.as_ptr().add(offsets_start) as *const u32,
+                        vocab_size + 1,
+                    )
+                    .to_vec()
+                }
+            } else {
+                let mut v = vec![0u32; vocab_size + 1];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        mmap_slice.as_ptr().add(offsets_start),
+                        v.as_mut_ptr() as *mut u8,
+                        offsets_bytes,
+                    );
+                }
+                v
+            };
 
         let raw_pool = unsafe {
             std::slice::from_raw_parts(mmap_slice.as_ptr().add(pool_start), pool_bytes).to_vec()
         };
 
-        let raw_merges: Vec<VrcBpeMergeEntry> = if (unsafe { mmap_slice.as_ptr().add(merges_start) } as usize) % 16 == 0 {
-            unsafe {
-                std::slice::from_raw_parts(
-                    mmap_slice.as_ptr().add(merges_start) as *const VrcBpeMergeEntry,
-                    n_merges,
-                ).to_vec()
-            }
-        } else {
-            let mut v = vec![VrcBpeMergeEntry::default(); n_merges];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    mmap_slice.as_ptr().add(merges_start),
-                    v.as_mut_ptr() as *mut u8,
-                    merges_bytes,
-                );
-            }
-            v
-        };
+        let raw_merges: Vec<VrcBpeMergeEntry> =
+            if (unsafe { mmap_slice.as_ptr().add(merges_start) } as usize).is_multiple_of(16) {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        mmap_slice.as_ptr().add(merges_start) as *const VrcBpeMergeEntry,
+                        n_merges,
+                    )
+                    .to_vec()
+                }
+            } else {
+                let mut v = vec![VrcBpeMergeEntry::default(); n_merges];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        mmap_slice.as_ptr().add(merges_start),
+                        v.as_mut_ptr() as *mut u8,
+                        merges_bytes,
+                    );
+                }
+                v
+            };
 
         let (byte_to_char, char_to_byte) = build_bytes_to_unicode();
 
@@ -248,7 +259,8 @@ impl VersorCTokenizer {
                         byte_to_token[b as usize] = id as u32;
                     }
                 }
-                if (slice.starts_with(b"<|") && slice.ends_with(b"|>")) || slice.starts_with(b"<0x") {
+                if (slice.starts_with(b"<|") && slice.ends_with(b"|>")) || slice.starts_with(b"<0x")
+                {
                     if let Ok(st) = std::str::from_utf8(slice) {
                         special_tokens.push((st.to_string(), id as u32));
                         token_to_id.insert(st.to_string(), id as u32);
@@ -257,7 +269,7 @@ impl VersorCTokenizer {
             }
         }
 
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let dop = DopMmapTokenizer {
             string_offsets: Arc::new(raw_offsets),
@@ -271,8 +283,16 @@ impl VersorCTokenizer {
             token_to_id,
             merges: HashMap::new(),
             special_tokens,
-            bos_id: if tok_header.bos_token_id > 0 { Some(tok_header.bos_token_id) } else { None },
-            eos_id: if tok_header.eos_token_id > 0 { Some(tok_header.eos_token_id) } else { None },
+            bos_id: if tok_header.bos_token_id > 0 {
+                Some(tok_header.bos_token_id)
+            } else {
+                None
+            },
+            eos_id: if tok_header.eos_token_id > 0 {
+                Some(tok_header.eos_token_id)
+            } else {
+                None
+            },
             dop_mmap: Some(dop),
             byte_to_char,
             char_to_byte,
@@ -485,7 +505,10 @@ impl VersorCTokenizer {
                             byte_buffer.extend_from_slice(tok_bytes);
                             continue;
                         }
-                        if tok_bytes.starts_with(b"<0x") && tok_bytes.ends_with(b">") && tok_bytes.len() == 6 {
+                        if tok_bytes.starts_with(b"<0x")
+                            && tok_bytes.ends_with(b">")
+                            && tok_bytes.len() == 6
+                        {
                             if let Ok(s) = std::str::from_utf8(&tok_bytes[3..5]) {
                                 if let Ok(b) = u8::from_str_radix(s, 16) {
                                     byte_buffer.push(b);
@@ -500,7 +523,8 @@ impl VersorCTokenizer {
                                     byte_buffer.push(b);
                                 } else {
                                     let mut buf = [0u8; 4];
-                                    byte_buffer.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                    byte_buffer
+                                        .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                                 }
                             }
                         } else {
@@ -556,7 +580,10 @@ impl VersorCTokenizer {
                         byte_buffer.extend_from_slice(tok_bytes);
                         return byte_buffer;
                     }
-                    if tok_bytes.starts_with(b"<0x") && tok_bytes.ends_with(b">") && tok_bytes.len() == 6 {
+                    if tok_bytes.starts_with(b"<0x")
+                        && tok_bytes.ends_with(b">")
+                        && tok_bytes.len() == 6
+                    {
                         if let Ok(s) = std::str::from_utf8(&tok_bytes[3..5]) {
                             if let Ok(b) = u8::from_str_radix(s, 16) {
                                 byte_buffer.push(b);
@@ -649,10 +676,15 @@ mod tests {
     fn test_qwen_gguf_tokenizer_roundtrip() {
         let path = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
         let fallback_path = "models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
-        let target_path = if std::path::Path::new(path).exists() { path } else { fallback_path };
+        let target_path = if std::path::Path::new(path).exists() {
+            path
+        } else {
+            fallback_path
+        };
 
         if let Ok(reader) = GgufMmapTensorReader::open(target_path) {
-            let tokenizer = VersorCTokenizer::from_gguf_reader(&reader).expect("Failed to build tokenizer");
+            let tokenizer =
+                VersorCTokenizer::from_gguf_reader(&reader).expect("Failed to build tokenizer");
             assert!(tokenizer.vocab_size() >= 151936);
 
             // Test 1: Special tokens
@@ -666,7 +698,10 @@ mod tests {
             assert!(encoded.contains(&151645), "<|im_end|> must map to 151645");
 
             let decoded = tokenizer.decode(&encoded);
-            assert_eq!(decoded, prompt, "Roundtrip must be 100% exact character-for-character");
+            assert_eq!(
+                decoded, prompt,
+                "Roundtrip must be 100% exact character-for-character"
+            );
         }
     }
 
@@ -705,7 +740,7 @@ mod tests {
         let vocab_size = string_offsets.len() - 1;
 
         // BPE merge rule: 't' (t_id) + 'h' (h_id) -> 257 with rank 0
-        let merges = vec![VrcBpeMergeEntry {
+        let merges = [VrcBpeMergeEntry {
             token_left: t_id,
             token_right: h_id,
             rank: 0,
@@ -799,13 +834,20 @@ mod tests {
             .expect("Failed to create tokenizer from vrc mmap");
         let elapsed = t0.elapsed();
         println!("Tokenizer from vrc mmap init elapsed: {:?}", elapsed);
-        assert!(elapsed.as_secs_f64() < 0.002, "Initialization must be < 2 ms (Cold-Start Gate)");
+        assert!(
+            elapsed.as_secs_f64() < 0.002,
+            "Initialization must be < 2 ms (Cold-Start Gate)"
+        );
 
         // Test encoding with BPE merge
         let prompt = "<|im_start|>th";
         let encoded = tokenizer.encode(prompt);
         println!("Encoded: {:?}", encoded);
-        assert_eq!(encoded, vec![256, 257], "Must encode special token 256 and merged 'th' as 257");
+        assert_eq!(
+            encoded,
+            vec![256, 257],
+            "Must encode special token 256 and merged 'th' as 257"
+        );
 
         // Test decoding
         let decoded = tokenizer.decode(&encoded);

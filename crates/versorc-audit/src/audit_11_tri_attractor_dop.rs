@@ -53,7 +53,8 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
     println!("  Vulkan dual context initialized in {:.2} ms", init_ms);
 
-    let (dgpu_name, dgpu_rebar, dgpu_wave, dgpu_usable_vram) = if let Some(ref dgpu) = dual_ctx.dgpu {
+    let (dgpu_name, dgpu_rebar, dgpu_wave, dgpu_usable_vram) = if let Some(ref dgpu) = dual_ctx.dgpu
+    {
         let pipe = VulkanTriAttractorPipeline::create(Arc::clone(dgpu))?;
         println!(
             "  [Attractor 0] dGPU: {} (ReBAR: {}, Wave: {}, Total VRAM: {:.2} GiB)",
@@ -100,12 +101,16 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
     let io_uring_active = probe_buf[0] == 0xEE && probe_buf[4095] == 0xEE;
     println!(
         "  [Attractor 2] Host CPU: {} threads, io_uring DMA active: {}",
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(16),
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(16),
         io_uring_active
     );
 
     // 3. Elastic Knapsack Consolidation Engine Evaluation (using real physical VRAM + DRAM + zram telemetry)
-    println!("\n\x1b[1m── Stage 3: Knapsack Dynamic Density Packing & Elastic Consolidation ──\x1b[0m");
+    println!(
+        "\n\x1b[1m── Stage 3: Knapsack Dynamic Density Packing & Elastic Consolidation ──\x1b[0m"
+    );
     let host_telemetry = probe_host_memory_telemetry();
     println!(
         "  Host DRAM Total: {:.2} GiB, Available: {:.2} GiB, zram: {:.2} GiB",
@@ -172,15 +177,16 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
         let att = dop_table.get_attractor(l, e).unwrap();
         sum_attractors += att as u64;
     }
-    let dop_lookup_ns =
-        (t_dop.elapsed().as_secs_f64() * 1_000_000_000.0) / (iterations as f64);
+    let dop_lookup_ns = (t_dop.elapsed().as_secs_f64() * 1_000_000_000.0) / (iterations as f64);
     println!(
         "  Benchmarked 100,000 branchless SoA lookups: {:.2} ns/lookup (sum: {})",
         dop_lookup_ns, sum_attractors
     );
 
     // 5. Page-Aligned TriAttractorLayerVault SIMD Reduction
-    println!("\n\x1b[1m── Stage 5: Isolated 4096B Page-Aligned Layer Vault SIMD Reduction ──\x1b[0m");
+    println!(
+        "\n\x1b[1m── Stage 5: Isolated 4096B Page-Aligned Layer Vault SIMD Reduction ──\x1b[0m"
+    );
     let d_model = 2048;
     let mut vault = TriAttractorLayerVault::new(d_model);
     for j in 0..d_model {
@@ -210,12 +216,15 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
         && vault.y_reduced[0] == 0.0;
 
     // 6. End-to-End Concurrent Tri-Attractor MoE Layer Execution on Real Hardware Queues
-    println!("\n\x1b[1m── Stage 6: End-to-End Heterogeneous MoE Coordinator Layer Forward ──\x1b[0m");
-    let mut coordinator =
-        HeterogeneousMoECoordinator::init(0.75, d_model, 48, 512)?;
+    println!(
+        "\n\x1b[1m── Stage 6: End-to-End Heterogeneous MoE Coordinator Layer Forward ──\x1b[0m"
+    );
+    let mut coordinator = HeterogeneousMoECoordinator::init(0.75, d_model, 48, 512)?;
     coordinator.tag_table = dop_table;
 
-    let x: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let x: Vec<f32> = (0..d_model)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        .collect();
     let w0: Vec<f32> = (0..d_model * d_model)
         .map(|i| ((i as f32) * 0.0071).cos() * 0.001)
         .collect(); // Expert 0 -> DiscreteGpu (RTX 4050 Wave32)
@@ -290,11 +299,12 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
     println!("  Output sample y[0..4]: {:?}", &y_out[..4]);
 
     // SEC-01: Verify genuine 4096-byte OS page alignment on all heap response lanes
-    let sec_01_alignment_passed = (coordinator.vault.dgpu_lane.as_ptr() as usize % 4096 == 0)
-        && (coordinator.vault.igpu_lane.as_ptr() as usize % 4096 == 0)
-        && (coordinator.vault.cpu_lane.as_ptr() as usize % 4096 == 0)
-        && (coordinator.vault.remote_lane.as_ptr() as usize % 4096 == 0)
-        && (coordinator.vault.y_reduced.as_ptr() as usize % 4096 == 0);
+    let sec_01_alignment_passed = (coordinator.vault.dgpu_lane.as_ptr() as usize)
+        .is_multiple_of(4096)
+        && (coordinator.vault.igpu_lane.as_ptr() as usize).is_multiple_of(4096)
+        && (coordinator.vault.cpu_lane.as_ptr() as usize).is_multiple_of(4096)
+        && (coordinator.vault.remote_lane.as_ptr() as usize).is_multiple_of(4096)
+        && (coordinator.vault.y_reduced.as_ptr() as usize).is_multiple_of(4096);
 
     // SEC-02 & SEC-05: Empirically verify rejection of non-finite routing weights and out-of-bounds slices
     let nan_active = [(0usize, f32::NAN)];
@@ -338,7 +348,9 @@ pub fn run_audit_11_tri_attractor() -> Result<TriAttractorAuditReport, String> {
         igpu_name,
         igpu_uma_supported: igpu_uma,
         igpu_wave_size: igpu_wave,
-        host_cpu_threads: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(16),
+        host_cpu_threads: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(16),
         io_uring_active,
         dop_lookup_ns,
         vault_reduction_us,

@@ -42,7 +42,11 @@ pub fn handle_chat(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let (backend, tokenizer, model_filename) = match crate::serve::load_configured_backend(model_path, gguf_path, cluster_spec) {
+    let (backend, tokenizer, model_filename) = match crate::serve::load_configured_backend(
+        model_path,
+        gguf_path,
+        cluster_spec,
+    ) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
@@ -55,7 +59,14 @@ pub fn handle_chat(args: &[String]) {
     println!("\n\x1b[32m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[32m║  VERSORC-MOE INTERACTIVE TERMINAL CHAT READY                                 ║\x1b[0m");
     println!("\x1b[32m║  Active Model: {:<61} ║\x1b[0m", model_filename);
-    println!("\x1b[32m║  Engine:       {:<61} ║\x1b[0m", if backend.is_moe() { "Multi-Strata MoE (VRAM / DRAM / ZRAM LZ4 / NVMe Cold)" } else { "Dense INT4 VRC Engine" });
+    println!(
+        "\x1b[32m║  Engine:       {:<61} ║\x1b[0m",
+        if backend.is_moe() {
+            "Multi-Strata MoE (VRAM / DRAM / ZRAM LZ4 / NVMe Cold)"
+        } else {
+            "Dense INT4 VRC Engine"
+        }
+    );
     println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
     println!("\x1b[90mCommands: '/exit' or 'exit' to quit | '/reset' to clear context\x1b[0m\n");
 
@@ -103,9 +114,16 @@ pub fn handle_chat(args: &[String]) {
         let is_base = lower_name.contains("-base");
         let is_granite = lower_name.contains("granite");
         let prompt_str = if is_base {
-            if trimmed.starts_with("def ") || trimmed.starts_with("class ") || trimmed.starts_with("import ") || trimmed.contains('{') {
+            if trimmed.starts_with("def ")
+                || trimmed.starts_with("class ")
+                || trimmed.starts_with("import ")
+                || trimmed.contains('{')
+            {
                 format!("{}\n", trimmed)
-            } else if trimmed.ends_with(':') || trimmed.ends_with(" is") || trimmed.ends_with(" are") {
+            } else if trimmed.ends_with(':')
+                || trimmed.ends_with(" is")
+                || trimmed.ends_with(" are")
+            {
                 format!("{} ", trimmed)
             } else {
                 format!("User: {}\nAssistant: ", trimmed)
@@ -132,12 +150,22 @@ pub fn handle_chat(args: &[String]) {
         backend.reset_cache();
         if prompt_tokens.len() > 1 {
             let prefill_tokens = &prompt_tokens[..prompt_tokens.len() - 1];
-            print!("\x1b[90m[prefilling {} prompt tokens...\x1b[0m", prefill_tokens.len());
+            print!(
+                "\x1b[90m[prefilling {} prompt tokens...\x1b[0m",
+                prefill_tokens.len()
+            );
             let _ = io::stdout().flush();
             let _ = backend.prefill(prefill_tokens);
             let p_dur = t0.elapsed().as_secs_f64();
-            let p_tok_s = if p_dur > 0.0 { prefill_tokens.len() as f64 / p_dur } else { 0.0 };
-            println!("\x1b[90m done ({:.2}s | {:.1} tok/s)]\x1b[0m", p_dur, p_tok_s);
+            let p_tok_s = if p_dur > 0.0 {
+                prefill_tokens.len() as f64 / p_dur
+            } else {
+                0.0
+            };
+            println!(
+                "\x1b[90m done ({:.2}s | {:.1} tok/s)]\x1b[0m",
+                p_dur, p_tok_s
+            );
         }
 
         print!("\x1b[1;32massistant>\x1b[0m ");
@@ -152,7 +180,9 @@ pub fn handle_chat(args: &[String]) {
         for step in 0..max_gen {
             let gen_pos = prompt_tokens.len().saturating_sub(1) + step;
             // Linear congruential generator for uniform rng_unit in [0.0, 1.0)
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
             let next_tok = match backend.step_generate(curr_token, gen_pos, &params, rng_unit) {
@@ -173,7 +203,9 @@ pub fn handle_chat(args: &[String]) {
                 break;
             }
 
-            if gen_tokens == 0 && (piece == "\n" || piece == "\r" || piece == "\r\n" || piece.trim().is_empty()) {
+            if gen_tokens == 0
+                && (piece == "\n" || piece == "\r" || piece == "\r\n" || piece.trim().is_empty())
+            {
                 continue;
             }
 
@@ -189,20 +221,36 @@ pub fn handle_chat(args: &[String]) {
                 break;
             }
 
-            if is_base && gen_tokens > 4 && (piece.contains("\nUser:") || piece.contains("\ndef ") || piece.contains("\nclass ") || piece.contains("\n\n\n")) {
+            if is_base
+                && gen_tokens > 4
+                && (piece.contains("\nUser:")
+                    || piece.contains("\ndef ")
+                    || piece.contains("\nclass ")
+                    || piece.contains("\n\n\n"))
+            {
                 break;
             }
         }
 
         let dur = t_gen_start.elapsed().as_secs_f64();
-        let tok_s = if dur > 0.0 { gen_tokens as f64 / dur } else { 0.0 };
-        println!("\n\x1b[90m[{:.2}s generation | {:.1} tok/s | {} tokens]\x1b[0m", dur, tok_s, gen_tokens);
+        let tok_s = if dur > 0.0 {
+            gen_tokens as f64 / dur
+        } else {
+            0.0
+        };
+        println!(
+            "\n\x1b[90m[{:.2}s generation | {:.1} tok/s | {} tokens]\x1b[0m",
+            dur, tok_s, gen_tokens
+        );
 
         let telem = backend.telemetry();
         if telem.is_moe {
-            let dram_lat = telem.latencies_ns[versorc_tiering::MemoryTier::DramWarm as usize] as f64 / 1000.0;
-            let zram_lat = telem.latencies_ns[versorc_tiering::MemoryTier::ZramCool as usize] as f64 / 1000.0;
-            let nvme_lat = telem.latencies_ns[versorc_tiering::MemoryTier::NvmeCold as usize] as f64 / 1000.0;
+            let dram_lat =
+                telem.latencies_ns[versorc_tiering::MemoryTier::DramWarm as usize] as f64 / 1000.0;
+            let zram_lat =
+                telem.latencies_ns[versorc_tiering::MemoryTier::ZramCool as usize] as f64 / 1000.0;
+            let nvme_lat =
+                telem.latencies_ns[versorc_tiering::MemoryTier::NvmeCold as usize] as f64 / 1000.0;
             println!(
                 "\x1b[36m[MoE Strata Telemetry] DRAM: {:.1} MB ({} hits) | ZRAM LZ4: {:.1} MB ({} hits, {} dem) | NVMe: {:.1} MB ({} hits, {} blks) | Lat: DRAM {:.1}µs, ZRAM {:.1}µs, NVMe {:.1}µs\x1b[0m\n",
                 telem.dram_bytes_used as f64 / 1_048_576.0,

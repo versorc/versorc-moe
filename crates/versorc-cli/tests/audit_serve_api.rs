@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use versorc_cli::serve::{load_configured_backend, spawn_server_daemon, ServerState, MAX_HTTP_PAYLOAD_SIZE};
+use versorc_cli::serve::{
+    load_configured_backend, spawn_server_daemon, ServerState, MAX_HTTP_PAYLOAD_SIZE,
+};
 
 fn resolve_model_path() -> Option<&'static str> {
     if Path::new("../../models/deepseek-moe-16b-base-q4_k_m.gguf").exists() {
@@ -90,12 +92,14 @@ impl Drop for TestServerHarness {
     }
 }
 
+type HttpResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
+
 /// Helper to execute an HTTP request and parse status, headers, and body.
 fn request_http(
     addr: SocketAddr,
     request: &str,
     read_timeout: Duration,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+) -> Result<HttpResponseParts, String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("Connect error: {}", e))?;
     stream
@@ -164,6 +168,7 @@ fn request_http(
     } else if !is_chunked {
         let _ = reader.read_to_end(&mut body);
     } else {
+        // Chunked transfer fallback also reads until socket EOF
         let _ = reader.read_to_end(&mut body);
     }
 
@@ -185,7 +190,9 @@ fn test_serve_full_api_battery() {
     // 1. CWE-770 (ISO/IEC 5055): 16 MiB Payload Size Limit
     // ------------------------------------------------------------------------
     {
-        println!("\n[1/8] CWE-770 (ISO/IEC 5055): Testing oversized payload rejection (> 16 MiB)...");
+        println!(
+            "\n[1/8] CWE-770 (ISO/IEC 5055): Testing oversized payload rejection (> 16 MiB)..."
+        );
         let oversized_len = MAX_HTTP_PAYLOAD_SIZE + 1024;
         let raw_request = format!(
             "POST /v1/chat/completions HTTP/1.1\r\n\
@@ -204,17 +211,24 @@ fn test_serve_full_api_battery() {
         assert_eq!(status, 413, "Server must return 413 Payload Too Large");
         let json: Value = serde_json::from_slice(&body).expect("HTTP 413 body must be JSON");
         assert!(
-            json["error"]["message"].as_str().unwrap().contains("CWE-770"),
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("CWE-770"),
             "Error response must state CWE-770 violation"
         );
-        println!("  \x1b[32m[PASS]\x1b[0m Rejected payload with HTTP 413 and valid JSON error body.");
+        println!(
+            "  \x1b[32m[PASS]\x1b[0m Rejected payload with HTTP 413 and valid JSON error body."
+        );
     }
 
     // ------------------------------------------------------------------------
     // 2. CWE-400 / Slowloris & ISO 25010 Fault Isolation
     // ------------------------------------------------------------------------
     {
-        println!("\n[2/8] ISO/IEC 25010: Testing abrupt socket termination & thread panic isolation...");
+        println!(
+            "\n[2/8] ISO/IEC 25010: Testing abrupt socket termination & thread panic isolation..."
+        );
         // Abrupt disconnect
         {
             let mut stream = TcpStream::connect(&harness.addr).expect("Connect abrupt");
@@ -245,7 +259,9 @@ fn test_serve_full_api_battery() {
         assert_eq!(status, 200);
         let json: Value = serde_json::from_slice(&body).expect("Health check JSON");
         assert_eq!(json["status"], "ok");
-        println!("  \x1b[32m[PASS]\x1b[0m Worker threads isolated safely; server is 100% responsive.");
+        println!(
+            "  \x1b[32m[PASS]\x1b[0m Worker threads isolated safely; server is 100% responsive."
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -271,7 +287,10 @@ fn test_serve_full_api_battery() {
             .find(|(k, _)| k == "content-type")
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
-        assert!(ct.starts_with("text/plain"), "Ollama probe must be text/plain");
+        assert!(
+            ct.starts_with("text/plain"),
+            "Ollama probe must be text/plain"
+        );
         assert_eq!(
             std::str::from_utf8(&body).unwrap(),
             "Ollama is running\n",
@@ -344,7 +363,11 @@ fn test_serve_full_api_battery() {
             .iter()
             .find(|(k, _)| k == "access-control-allow-origin")
             .map(|(_, v)| v.as_str());
-        assert_eq!(allow_origin, Some("*"), "Wildcard CORS required for webviews");
+        assert_eq!(
+            allow_origin,
+            Some("*"),
+            "Wildcard CORS required for webviews"
+        );
 
         // GET /v1/models
         let (status, _headers, body) = request_http(
@@ -445,7 +468,9 @@ fn test_serve_full_api_battery() {
         );
 
         let mut stream = TcpStream::connect(&harness.addr).expect("Connect for SSE");
-        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         stream.write_all(raw_request.as_bytes()).unwrap();
         stream.flush().unwrap();
 
@@ -461,7 +486,10 @@ fn test_serve_full_api_battery() {
             if line == "\r\n" || line == "\n" || line.is_empty() {
                 break;
             }
-            if line.to_lowercase().contains("content-type: text/event-stream") {
+            if line
+                .to_lowercase()
+                .contains("content-type: text/event-stream")
+            {
                 is_event_stream = true;
             }
         }
@@ -535,7 +563,9 @@ fn test_serve_full_api_battery() {
         );
 
         let mut stream = TcpStream::connect(&harness.addr).expect("Connect for NDJSON");
-        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
         stream.write_all(raw_request.as_bytes()).unwrap();
         stream.flush().unwrap();
 
@@ -551,7 +581,10 @@ fn test_serve_full_api_battery() {
             if line == "\r\n" || line == "\n" || line.is_empty() {
                 break;
             }
-            if line.to_lowercase().contains("content-type: application/x-ndjson") {
+            if line
+                .to_lowercase()
+                .contains("content-type: application/x-ndjson")
+            {
                 is_ndjson = true;
             }
         }

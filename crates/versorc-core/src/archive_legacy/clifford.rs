@@ -2,9 +2,7 @@
 // NOTICE: 1-Bit Clifford Geometric Algebra DualRotor quantizer.
 // Refuted empirically: Post-training binarization collapses cosine fidelity (0.63-0.79)
 // and consumes 96% layer time due to sub-byte bitplane misalignment.
-// Preserved exclusively for provenance.
-
-#![allow(dead_code, deprecated)]
+// Preserved exclusively for provenance inside `archive_legacy`.
 // ============================================================================
 // VERSORC-CORE: CLIFFORD GEOMETRIC ALGEBRA & DISCRETE ROTOR COMPUTE
 // License: Apache-2.0
@@ -46,7 +44,7 @@ impl CliffordBinarizedMatrix {
         strategy: CliffordQuantStrategy,
     ) -> Self {
         assert_eq!(weights.len(), rows * cols, "Dimensions mismatch");
-        let words_per_row = (cols + 63) / 64;
+        let words_per_row = cols.div_ceil(64);
         let total_words = rows * words_per_row;
 
         let mut row_scales = vec![0.0f32; rows];
@@ -61,7 +59,7 @@ impl CliffordBinarizedMatrix {
         let mut orig_norm_sq = 0.0f64;
         let mut recon_norm_sq = 0.0f64;
 
-        for r in 0..rows {
+        for (r, row_scale_slot) in row_scales.iter_mut().enumerate() {
             let row_offset = r * cols;
             let row_slice = &weights[row_offset..row_offset + cols];
 
@@ -69,14 +67,13 @@ impl CliffordBinarizedMatrix {
             let sum_abs: f64 = row_slice.iter().map(|&w| (w as f64).abs()).sum();
             let alpha = (sum_abs / cols as f64) as f32;
             let safe_alpha = if alpha < 1e-8 { 1e-8 } else { alpha };
-            row_scales[r] = safe_alpha;
+            *row_scale_slot = safe_alpha;
 
             let word_start = r * words_per_row;
 
             match strategy {
                 CliffordQuantStrategy::Polar1Bit => {
-                    for c in 0..cols {
-                        let val = row_slice[c];
+                    for (c, &val) in row_slice.iter().enumerate() {
                         let is_pos = val >= 0.0;
                         if is_pos {
                             let w_idx = word_start + (c / 64);
@@ -92,8 +89,7 @@ impl CliffordBinarizedMatrix {
                 }
                 CliffordQuantStrategy::Ternary1_58Bit => {
                     let deadzone = 0.5 * safe_alpha;
-                    for c in 0..cols {
-                        let val = row_slice[c];
+                    for (c, &val) in row_slice.iter().enumerate() {
                         let w_idx = word_start + (c / 64);
                         let b_idx = c % 64;
 
@@ -115,8 +111,7 @@ impl CliffordBinarizedMatrix {
                 }
                 CliffordQuantStrategy::DualRotor2Bit => {
                     let half_alpha = 0.5 * safe_alpha;
-                    for c in 0..cols {
-                        let val = row_slice[c];
+                    for (c, &val) in row_slice.iter().enumerate() {
                         let w_idx = word_start + (c / 64);
                         let b_idx = c % 64;
 
@@ -168,7 +163,7 @@ impl CliffordBinarizedMatrix {
 #[inline]
 pub fn binarize_input_into(x: &[f32], bits: &mut [u64]) -> f32 {
     let n = x.len();
-    let words = (n + 63) / 64;
+    let words = n.div_ceil(64);
     for w in bits.iter_mut().take(words) {
         *w = 0;
     }
@@ -184,7 +179,11 @@ pub fn binarize_input_into(x: &[f32], bits: &mut [u64]) -> f32 {
     }
 
     let beta = (sum_abs / n.max(1) as f64) as f32;
-    if beta < 1e-8 { 1e-8 } else { beta }
+    if beta < 1e-8 {
+        1e-8
+    } else {
+        beta
+    }
 }
 
 /// Binarizes a real-valued input vector x in R^D into a bitvector and L1 mean scale beta.
@@ -195,7 +194,7 @@ pub fn binarize_input_into(x: &[f32], bits: &mut [u64]) -> f32 {
 #[inline]
 pub fn binarize_input(x: &[f32]) -> (Vec<u64>, f32) {
     let n = x.len();
-    let words = (n + 63) / 64;
+    let words = n.div_ceil(64);
     let mut bits = vec![0u64; words];
     let mut sum_abs = 0.0f64;
 
@@ -220,7 +219,8 @@ mod tests {
     #[ignore = "legacy research artifact"]
     fn test_clifford_binarization_and_identity() {
         let weights = vec![0.5, -0.3, 0.8, -0.1];
-        let mat = CliffordBinarizedMatrix::binarize(&weights, 2, 2, CliffordQuantStrategy::DualRotor2Bit);
+        let mat =
+            CliffordBinarizedMatrix::binarize(&weights, 2, 2, CliffordQuantStrategy::DualRotor2Bit);
         assert_eq!(mat.rows, 2);
         assert_eq!(mat.cols, 2);
 

@@ -98,15 +98,21 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     }}"#;
 
     let call_1a = extract_tool_call_validated(forensic_parse_smiles, Some(&hermes_tools))
-        .ok_or_else(|| "Gate 1A Failed: parse_smiles was not heuristically recovered to write_file".to_string())?;
+        .ok_or_else(|| {
+            "Gate 1A Failed: parse_smiles was not heuristically recovered to write_file".to_string()
+        })?;
 
     let name_1a = call_1a["function"]["name"].as_str().unwrap_or("");
-    let args_1a: serde_json::Value = serde_json::from_str(call_1a["function"]["arguments"].as_str().unwrap_or("{}"))
-        .map_err(|e| format!("Gate 1A arguments parse error: {}", e))?;
+    let args_1a: serde_json::Value =
+        serde_json::from_str(call_1a["function"]["arguments"].as_str().unwrap_or("{}"))
+            .map_err(|e| format!("Gate 1A arguments parse error: {}", e))?;
 
     let case_1a_ok = name_1a == "write_file"
         && args_1a["path"] == "parse_smiles.py"
-        && args_1a["content"].as_str().map(|s| s.contains("import rdkit")).unwrap_or(false);
+        && args_1a["content"]
+            .as_str()
+            .map(|s| s.contains("import rdkit"))
+            .unwrap_or(false);
 
     // Case 1B: Bare JSON arguments without "name" field
     let bare_write = r#"{"path": "target/test_gen.py", "content": "print('hello world')"}"#;
@@ -129,12 +135,21 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     // and only recovers to write_file when implicit mutations are explicitly enabled.
     let md_python = "Sí, puedo escribir el código en un archivo Python y guardarlo en el sistema. Aquí te muestro cómo podrías crear un archivo llamado count_cards_in_live_Poker.py con el siguiente contenido:\n```python\nimport os\nprint('poker')\n```";
     if extract_tool_call_validated(md_python, Some(&hermes_tools)).is_some() {
-        return Err("Gate 1E Failed: safe default allowed implicit markdown->write_file mutation".to_string());
+        return Err(
+            "Gate 1E Failed: safe default allowed implicit markdown->write_file mutation"
+                .to_string(),
+        );
     }
     let call_1e = extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
-        .ok_or_else(|| "Gate 1E Failed: opt-in markdown python code block not recovered as write_file".to_string())?;
+        .ok_or_else(|| {
+            "Gate 1E Failed: opt-in markdown python code block not recovered as write_file"
+                .to_string()
+        })?;
     let case_1e_ok = call_1e["function"]["name"] == "write_file"
-        && call_1e["function"]["arguments"].as_str().map(|s| s.contains("count_cards_in_live_Poker.py")).unwrap_or(false);
+        && call_1e["function"]["arguments"]
+            .as_str()
+            .map(|s| s.contains("count_cards_in_live_Poker.py"))
+            .unwrap_or(false);
 
     let gate1_passed = case_1a_ok && case_1b_ok && case_1c_ok && case_1d_ok && case_1e_ok;
 
@@ -144,8 +159,8 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     let broken_shell = "python -c \"import statistics; import random\"; import random; import statistics; print(statistics.mean([10, 20, 30]))";
     let sanitized_shell = sanitize_terminal_command(broken_shell);
 
-    let shell_sanitized_ok = sanitized_shell.starts_with("python3 -c \"")
-        && !sanitized_shell.contains("\";");
+    let shell_sanitized_ok =
+        sanitized_shell.starts_with("python3 -c \"") && !sanitized_shell.contains("\";");
 
     // Execute through NativeToolRegistry to verify empirical exit code 0
     let exec_payload = json!({ "command": sanitized_shell }).to_string();
@@ -159,9 +174,7 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
         }
     }
 
-    let gate2_passed = shell_sanitized_ok
-        && shell_exit_code == 0
-        && exec_res.contains("20");
+    let gate2_passed = shell_sanitized_ok && shell_exit_code == 0 && exec_res.contains("20");
 
     // ------------------------------------------------------------------------
     // GATE 3: Zero Empty Response Guarantee (SSE Streaming Wire Buffer Parity)
@@ -170,7 +183,10 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     // verify that the stream buffer flush logic emits delta.content rather than dropping it.
     let non_tool_json = r#"{"title": "Poker Card Counting Program"}"#;
     let extracted_tool = extract_tool_call_validated(non_tool_json, Some(&hermes_tools));
-    assert!(extracted_tool.is_none(), "Must not extract non-tool JSON as tool call");
+    assert!(
+        extracted_tool.is_none(),
+        "Must not extract non-tool JSON as tool call"
+    );
 
     // Simulate wire flush behavior from serve.rs
     let mut emitted_content: Option<String> = None;
@@ -189,7 +205,9 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
                     "finish_reason": serde_json::Value::Null
                 }]
             });
-            emitted_content = chunk["choices"][0]["delta"]["content"].as_str().map(|s| s.to_string());
+            emitted_content = chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(|s| s.to_string());
         }
     }
 
@@ -212,13 +230,16 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
     if let Some(&log_path) = log_path_opt {
         if let Ok(file) = File::open(log_path) {
             let reader = BufReader::new(file);
-            for line in reader.lines().flatten() {
+            for line in reader.lines().map_while(Result::ok) {
                 if line.trim().is_empty() {
                     continue;
                 }
                 total_requests += 1;
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let tools_count = val.get("tools_provided_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let tools_count = val
+                        .get("tools_provided_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     if tools_count > 0 {
                         tool_requests += 1;
                     }

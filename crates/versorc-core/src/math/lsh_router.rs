@@ -26,14 +26,16 @@ impl LshSignRouter {
         let mut random_signs = [1.0f32; LSH_PROJECTION_DIM];
         // Deterministic PRNG seed for Rademacher diagonal matrix
         let mut state: u64 = 0x517cc1b727220a95;
-        for i in 0..LSH_PROJECTION_DIM {
+        for slot in random_signs.iter_mut() {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            random_signs[i] = if (state >> 32) & 1 == 0 { 1.0 } else { -1.0 };
+            *slot = if (state >> 32) & 1 == 0 { 1.0 } else { -1.0 };
         }
 
         let mut cluster_hashes = Vec::with_capacity(num_clusters);
         for cid in 0..num_clusters {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(cid as u64 + 1);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(cid as u64 + 1);
             cluster_hashes.push(state);
         }
 
@@ -96,7 +98,11 @@ impl LshSignRouter {
         }
     }
 
-    /// AVX2-accelerated Fast Walsh-Hadamard Transform
+    /// AVX2-accelerated Fast Walsh-Hadamard Transform.
+    ///
+    /// # Safety
+    ///
+    /// Requires host `avx2` support.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn fast_hadamard_transform_avx2(data: &mut [f32; LSH_PROJECTION_DIM]) {
@@ -154,15 +160,19 @@ impl LshSignRouter {
         }
 
         let mut hash = 0u64;
-        for i in 0..64 {
-            if buffer[i] >= 0.0 {
+        for (i, &val) in buffer.iter().enumerate().take(64) {
+            if val >= 0.0 {
                 hash |= 1u64 << i;
             }
         }
         hash
     }
 
-    /// AVX2 8-lane sign mask extraction without scalar branches
+    /// AVX2 8-lane sign mask extraction without scalar branches.
+    ///
+    /// # Safety
+    ///
+    /// Requires host `avx2` support.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     pub unsafe fn extract_hash_avx2(buffer: &[f32; LSH_PROJECTION_DIM]) -> u64 {
@@ -183,9 +193,7 @@ impl LshSignRouter {
     pub fn hamming_distance(hash_a: u64, hash_b: u64) -> u32 {
         #[cfg(target_arch = "x86_64")]
         {
-            unsafe {
-                std::arch::x86_64::_popcnt64((hash_a ^ hash_b) as i64) as u32
-            }
+            unsafe { std::arch::x86_64::_popcnt64((hash_a ^ hash_b) as i64) as u32 }
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -195,8 +203,11 @@ impl LshSignRouter {
 
     /// Adaptively selects top active FFN clusters based on minimum Hamming distance.
     pub fn select_active_clusters(&self, query_hash: u64, active_percentage: f64) -> Vec<usize> {
-        let target_count = ((self.cluster_hashes.len() as f64) * active_percentage.clamp(0.05, 0.50)).ceil() as usize;
-        let mut scored: Vec<(usize, u32)> = self.cluster_hashes
+        let target_count = ((self.cluster_hashes.len() as f64)
+            * active_percentage.clamp(0.05, 0.50))
+        .ceil() as usize;
+        let mut scored: Vec<(usize, u32)> = self
+            .cluster_hashes
             .iter()
             .enumerate()
             .map(|(cid, &c_hash)| (cid, Self::hamming_distance(query_hash, c_hash)))
@@ -205,14 +216,25 @@ impl LshSignRouter {
         // Sort by ascending Hamming distance (highest projected cosine similarity)
         scored.sort_unstable_by_key(|&(_, dist)| dist);
 
-        scored.into_iter().take(target_count.max(1)).map(|(cid, _)| cid).collect()
+        scored
+            .into_iter()
+            .take(target_count.max(1))
+            .map(|(cid, _)| cid)
+            .collect()
     }
 
     /// Adaptively updates cluster thermal score under MONGOOSE inertia:
     /// S_c(t) = lambda * S_c(t-1) + (64 - POPCNT(h(x_l) ^ Hash_c))
     /// and returns the Top-K active clusters.
-    pub fn select_active_clusters_thermal(&mut self, query_hash: u64, lambda: f32, active_percentage: f64) -> Vec<usize> {
-        let target_count = ((self.cluster_hashes.len() as f64) * active_percentage.clamp(0.05, 0.50)).ceil() as usize;
+    pub fn select_active_clusters_thermal(
+        &mut self,
+        query_hash: u64,
+        lambda: f32,
+        active_percentage: f64,
+    ) -> Vec<usize> {
+        let target_count = ((self.cluster_hashes.len() as f64)
+            * active_percentage.clamp(0.05, 0.50))
+        .ceil() as usize;
 
         if self.thermal_scores.len() != self.cluster_hashes.len() {
             self.thermal_scores.resize(self.cluster_hashes.len(), 0.0);
@@ -229,11 +251,19 @@ impl LshSignRouter {
 
         // Descending sort by thermal score (highest heat / temporal cosine similarity)
         scored.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scored.into_iter().take(target_count.max(1)).map(|(cid, _)| cid).collect()
+        scored
+            .into_iter()
+            .take(target_count.max(1))
+            .map(|(cid, _)| cid)
+            .collect()
     }
 }
 
 /// Hardware L3 prefetching for the next layer (l+1) clusters, exploiting MONGOOSE temporal inertia.
+///
+/// # Safety
+///
+/// If non-null, `next_layer_bcsr_base` must cover `cluster_id * bytes_per_cluster` for every entry in `active_clusters`.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn prefetch_layer_clusters_l3(
     active_clusters: &[usize],
@@ -257,6 +287,10 @@ pub unsafe fn prefetch_layer_clusters_l3(
 }
 
 /// Hardware L2 prefetching for immediate layer execution.
+///
+/// # Safety
+///
+/// If non-null, `layer_bcsr_base` must cover `cluster_id * bytes_per_cluster` for every entry in `active_clusters`.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn prefetch_layer_clusters_l2(
     active_clusters: &[usize],
@@ -340,20 +374,24 @@ mod tests {
                     assert!(
                         (buf_scalar[i] - buf_avx2[i]).abs() < 1e-4,
                         "FWHT mismatch at {}: scalar={}, avx2={}",
-                        i, buf_scalar[i], buf_avx2[i]
+                        i,
+                        buf_scalar[i],
+                        buf_avx2[i]
                     );
                 }
 
                 let hash_avx2 = LshSignRouter::extract_hash_avx2(&buf_avx2);
                 let mut hash_scalar = 0u64;
-                for i in 0..64 {
-                    if buf_scalar[i] >= 0.0 {
+                for (i, &val) in buf_scalar.iter().enumerate().take(64) {
+                    if val >= 0.0 {
                         hash_scalar |= 1u64 << i;
                     }
                 }
-                assert_eq!(hash_avx2, hash_scalar, "Hash extraction mismatch between AVX2 movemask and scalar");
+                assert_eq!(
+                    hash_avx2, hash_scalar,
+                    "Hash extraction mismatch between AVX2 movemask and scalar"
+                );
             }
         }
     }
 }
-

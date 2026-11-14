@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 use versorc_tiering::{
-    cooling::{
-        ElasticTierConsolidationEngine, HardwareStrataBandwidths, MemoryTier,
-    },
+    cooling::{ElasticTierConsolidationEngine, HardwareStrataBandwidths, MemoryTier},
     id::{BlockDescriptor, BlockId, BlockKind, WeightDigest},
     store::{InMemoryBackingReader, PhysicalTierStore},
     vram_ash::{DualGpuVulkanContext, VramHotExpertArena},
@@ -107,7 +105,7 @@ fn test_dual_vulkan_real_hardware_vram_hot_arena_read_write() {
         if let Some(ref dgpu) = dual_ctx.dgpu {
             // Test 1: Allocate a 16 MiB VramHotExpertArena with 2 MiB slots (8 slots)
             let slot_size = 2 * 1024 * 1024;
-            let arena_res = VramHotExpertArena::new(Arc::clone(&dgpu), 16 * 1024 * 1024, slot_size);
+            let arena_res = VramHotExpertArena::new(Arc::clone(dgpu), 16 * 1024 * 1024, slot_size);
             if let Ok(arena) = arena_res {
                 let arc_arena = Arc::new(arena);
                 let store = PhysicalTierStore::with_vram_and_backing(

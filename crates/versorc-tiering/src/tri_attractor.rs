@@ -14,7 +14,8 @@ use ash::vk;
 use std::sync::Arc;
 
 pub static TRI_ATTRACTOR_GEMV_SPV: &[u8] = include_bytes!("../shaders/tri_attractor_gemv.spv");
-pub static TRI_ATTRACTOR_GEMV_OPT_SPV: &[u8] = include_bytes!("../shaders/tri_attractor_gemv_opt.spv");
+pub static TRI_ATTRACTOR_GEMV_OPT_SPV: &[u8] =
+    include_bytes!("../shaders/tri_attractor_gemv_opt.spv");
 
 pub const GPU_SCRATCH_WEIGHTS_CAP: usize = 16 * 1024 * 1024; // 16 MiB (2048 x 2048 F32)
 pub const GPU_SCRATCH_VEC_CAP: usize = 65_536; // 64 KiB (16,384 F32)
@@ -66,7 +67,10 @@ impl VulkanTriAttractorPipeline {
     }
 
     /// Creates a compute pipeline with custom SPIR-V bytecode.
-    pub fn create_with_spv(device: Arc<GpuDeviceContext>, spv_bytes: &[u8]) -> Result<Self, String> {
+    pub fn create_with_spv(
+        device: Arc<GpuDeviceContext>,
+        spv_bytes: &[u8],
+    ) -> Result<Self, String> {
         let wave_size: u32 = if device.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
             32 // NVIDIA RTX 4050 warp size
         } else {
@@ -141,7 +145,7 @@ impl VulkanTriAttractorPipeline {
             .map_entries(std::slice::from_ref(&spec_entry))
             .data(&spec_data);
 
-        let entry_name = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry_name = c"main";
         let stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
@@ -194,20 +198,20 @@ impl VulkanTriAttractorPipeline {
         let descriptor_set = descriptor_sets[0];
 
         // 5. Allocate persistent ReBAR/UMA Host-Mapped Storage Buffers for real hardware compute dispatch
-        let (weights_buf, weights_mem, weights_ptr_opt) = device
-            .allocate_device_local_buffer(GPU_SCRATCH_WEIGHTS_CAP as u64, true)?;
+        let (weights_buf, weights_mem, weights_ptr_opt) =
+            device.allocate_device_local_buffer(GPU_SCRATCH_WEIGHTS_CAP as u64, true)?;
         let weights_ptr = weights_ptr_opt.ok_or_else(|| {
             "Failed to map host-visible weights buffer on Vulkan device".to_string()
         })?;
 
-        let (x_buf, x_mem, x_ptr_opt) = device
-            .allocate_device_local_buffer(GPU_SCRATCH_VEC_CAP as u64, true)?;
+        let (x_buf, x_mem, x_ptr_opt) =
+            device.allocate_device_local_buffer(GPU_SCRATCH_VEC_CAP as u64, true)?;
         let x_ptr = x_ptr_opt.ok_or_else(|| {
             "Failed to map host-visible input vector buffer on Vulkan device".to_string()
         })?;
 
-        let (y_buf, y_mem, y_ptr_opt) = device
-            .allocate_device_local_buffer(GPU_SCRATCH_VEC_CAP as u64, true)?;
+        let (y_buf, y_mem, y_ptr_opt) =
+            device.allocate_device_local_buffer(GPU_SCRATCH_VEC_CAP as u64, true)?;
         let y_ptr = y_ptr_opt.ok_or_else(|| {
             "Failed to map host-visible output vector buffer on Vulkan device".to_string()
         })?;
@@ -310,11 +314,7 @@ impl VulkanTriAttractorPipeline {
         }
 
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                weights.as_ptr() as *const u8,
-                self.weights_ptr,
-                w_bytes,
-            );
+            std::ptr::copy_nonoverlapping(weights.as_ptr() as *const u8, self.weights_ptr, w_bytes);
             std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, self.x_ptr, x_bytes);
             std::ptr::copy_nonoverlapping(y_accum.as_ptr() as *const u8, self.y_ptr, y_bytes);
         }
@@ -341,17 +341,14 @@ impl VulkanTriAttractorPipeline {
         )?;
 
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.y_ptr as *const f32,
-                y_accum.as_mut_ptr(),
-                n_rows,
-            );
+            std::ptr::copy_nonoverlapping(self.y_ptr as *const f32, y_accum.as_mut_ptr(), n_rows);
         }
 
         Ok(())
     }
 
     /// Dispatches GEMV computation directly against pinned VRAM weights buffer without CPU readback (Guardrail I-2).
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_vram_slot_gemv(
         &self,
         weights_buf: vk::Buffer,
@@ -404,17 +401,14 @@ impl VulkanTriAttractorPipeline {
         )?;
 
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.y_ptr as *const f32,
-                y_accum.as_mut_ptr(),
-                n_rows,
-            );
+            std::ptr::copy_nonoverlapping(self.y_ptr as *const f32, y_accum.as_mut_ptr(), n_rows);
         }
 
         Ok(())
     }
 
     /// Dispatches GEMV with explicit quant_type (e.g. 0=F32, 5=VrcAsym64) directly in VRAM.
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch_vram_slot_gemv_quant(
         &self,
         weights_buf: vk::Buffer,
@@ -474,17 +468,14 @@ impl VulkanTriAttractorPipeline {
         )?;
 
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.y_ptr as *const f32,
-                y_accum.as_mut_ptr(),
-                n_rows,
-            );
+            std::ptr::copy_nonoverlapping(self.y_ptr as *const f32, y_accum.as_mut_ptr(), n_rows);
         }
 
         Ok(())
     }
 
     /// Dispatches GEMV computation on physical GPU silicon at offset 0.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_gemv(
         &self,
         weights_buf: vk::Buffer,
@@ -508,6 +499,7 @@ impl VulkanTriAttractorPipeline {
     }
 
     /// Dispatches GEMV computation on physical GPU silicon with explicit weights buffer offset.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_gemv_at(
         &self,
         weights_buf: vk::Buffer,
@@ -587,7 +579,9 @@ impl VulkanTriAttractorPipeline {
             );
 
             // Dispatch 1 workgroup per output row
-            self.device.device.cmd_dispatch(self.command_buffer, pc.n_rows, 1, 1);
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, pc.n_rows, 1, 1);
 
             self.device
                 .device
@@ -621,8 +615,12 @@ impl Drop for VulkanTriAttractorPipeline {
         unsafe {
             let _ = self.device.device.device_wait_idle();
             self.device.device.destroy_fence(self.fence, None);
-            self.device.device.free_command_buffers(self.command_pool, &[self.command_buffer]);
-            self.device.device.destroy_command_pool(self.command_pool, None);
+            self.device
+                .device
+                .free_command_buffers(self.command_pool, &[self.command_buffer]);
+            self.device
+                .device
+                .destroy_command_pool(self.command_pool, None);
             self.device.device.unmap_memory(self.weights_mem);
             self.device.device.destroy_buffer(self.weights_buf, None);
             self.device.device.free_memory(self.weights_mem, None);
@@ -683,13 +681,14 @@ pub fn cpu_avx2_gemv_accumulate(
         }
     }
 
-    for r in 0..n_rows {
+    for (r, y_slot) in y_accum.iter_mut().enumerate().take(n_rows) {
         let row_base = r * d_model;
-        let mut dot = 0.0f32;
-        for c in 0..d_model {
-            dot += weights[row_base + c] * x[c];
-        }
-        y_accum[r] += dot * routing_weight;
+        let dot: f32 = weights[row_base..row_base + d_model]
+            .iter()
+            .zip(x)
+            .map(|(&w, &xi)| w * xi)
+            .sum();
+        *y_slot += dot * routing_weight;
     }
 }
 
@@ -737,12 +736,7 @@ impl TriAttractorLayerVault {
 
     /// Borrows disjoint mutable slices for all 4 isolated hardware lanes simultaneously.
     #[inline(always)]
-    pub fn get_all_lanes_mut(&mut self) -> (
-        &mut [f32],
-        &mut [f32],
-        &mut [f32],
-        &mut [f32],
-    ) {
+    pub fn get_all_lanes_mut(&mut self) -> (&mut [f32], &mut [f32], &mut [f32], &mut [f32]) {
         let d = self.d_model;
         (
             &mut self.dgpu_lane[..d],
@@ -814,8 +808,8 @@ pub fn scale_slice_simd(y: &mut [f32], factor: f32) {
                     _mm256_storeu_ps(ptr, _mm256_mul_ps(v, vf));
                 }
             }
-            for k in (chunks * 8)..y.len() {
-                y[k] *= factor;
+            for val in &mut y[(chunks * 8)..] {
+                *val *= factor;
             }
             return;
         }
@@ -907,9 +901,10 @@ impl HeterogeneousMoECoordinator {
                 .get_attractor(layer_idx, expert_idx)
                 .unwrap_or(ProcessingAttractor::HostCpu);
 
-            let weights = weights_by_expert.get(i).copied().ok_or_else(|| {
-                format!("Missing weights slice for active expert {}", expert_idx)
-            })?;
+            let weights = weights_by_expert
+                .get(i)
+                .copied()
+                .ok_or_else(|| format!("Missing weights slice for active expert {}", expert_idx))?;
 
             match attractor {
                 ProcessingAttractor::DiscreteGpu => dgpu_tasks.push((weight, weights)),
@@ -1003,8 +998,11 @@ impl HeterogeneousMoECoordinator {
         self.vault.reduce_lanes_simd();
 
         // Residual addition: out += y_reduced
-        for j in 0..d_model {
-            out[j] += self.vault.y_reduced[j];
+        for (o, &r) in out[..d_model]
+            .iter_mut()
+            .zip(&self.vault.y_reduced[..d_model])
+        {
+            *o += r;
         }
 
         Ok(())

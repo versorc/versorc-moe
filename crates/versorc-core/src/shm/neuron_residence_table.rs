@@ -9,7 +9,7 @@ use std::os::unix::io::AsRawFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-pub const SHM_MAGIC_NRST: [u8; 4] = [b'N', b'R', b'S', b'T']; // 0x4E525354
+pub const SHM_MAGIC_NRST: [u8; 4] = *b"NRST"; // 0x4E525354
 pub const SHM_PATH_DEFAULT: &str = "/dev/shm/versorc_residence_v1";
 pub const RESIDENCE_STATES_SIZE: usize = 10_485_760; // Exactly 10 MiB
 pub const EXPECTED_TABLE_SIZE: usize = 10_486_144;
@@ -28,10 +28,10 @@ pub struct DoorbellChannel {
     pub seq: AtomicU64,     // 8 bytes (Offset 0..8)
     pub layer: AtomicU32,   // 4 bytes (Offset 8..12)
     pub command: AtomicU32, // 4 bytes (Offset 12..16)
-    pub state: AtomicU32,   // 4 bytes (Offset 16..20): IDLE, REQUEST_READY, PROCESSING, COMPLETED, FAILED
-    pub status: AtomicU32,  // 4 bytes (Offset 20..24): status / error code
-    pub ack: AtomicU64,     // 8 bytes (Offset 24..32)
-    pub _pad: [u8; 32],     // 32 bytes (Offset 32..64) -> Total: 64 bytes
+    pub state: AtomicU32, // 4 bytes (Offset 16..20): IDLE, REQUEST_READY, PROCESSING, COMPLETED, FAILED
+    pub status: AtomicU32, // 4 bytes (Offset 20..24): status / error code
+    pub ack: AtomicU64,   // 8 bytes (Offset 24..32)
+    pub _pad: [u8; 32],   // 32 bytes (Offset 32..64) -> Total: 64 bytes
 }
 
 const _: () = assert!(
@@ -61,7 +61,8 @@ impl DoorbellChannel {
     pub fn signal_request(&self, layer: u32, cmd: u32) -> u64 {
         self.layer.store(layer, Ordering::Relaxed);
         self.command.store(cmd, Ordering::Relaxed);
-        self.state.store(DOORBELL_STATE_REQUEST_READY, Ordering::Release);
+        self.state
+            .store(DOORBELL_STATE_REQUEST_READY, Ordering::Release);
         self.seq.fetch_add(1, Ordering::Release) + 1
     }
 
@@ -73,7 +74,8 @@ impl DoorbellChannel {
         {
             std::hint::spin_loop();
         }
-        self.state.store(DOORBELL_STATE_PROCESSING, Ordering::Release);
+        self.state
+            .store(DOORBELL_STATE_PROCESSING, Ordering::Release);
         (
             self.layer.load(Ordering::Relaxed),
             self.command.load(Ordering::Relaxed),
@@ -93,6 +95,7 @@ impl DoorbellChannel {
 
     /// Waits non-destructively for request completion with 3-phase thermally safe backoff,
     /// returning Ok(()) on success or Err(()) on failure.
+    #[allow(clippy::result_unit_err)]
     #[inline(always)]
     pub fn wait_for_completion(&self, expected_ack: u64) -> Result<(), ()> {
         let mut spins = 0u32;
@@ -226,9 +229,13 @@ unsafe impl Sync for ShmResidenceManager {}
 
 impl ShmResidenceManager {
     /// Creates or opens the shared memory segment with strict POSIX 0600 permissions
-    pub fn create_or_open(path: &str, total_layers: u32, clusters_per_layer: u32) -> Result<Self, String> {
+    pub fn create_or_open(
+        path: &str,
+        total_layers: u32,
+        clusters_per_layer: u32,
+    ) -> Result<Self, String> {
         let exists = std::path::Path::new(path).exists();
-        
+
         // Strict 0600 permissions: read and write only by owner
         let file = OpenOptions::new()
             .read(true)
@@ -370,7 +377,10 @@ mod tests {
             let (layer, cmd) = consumer_ch.wait_for_request(1);
             assert_eq!(layer, 17);
             assert_eq!(cmd, 42);
-            assert_eq!(consumer_ch.state.load(Ordering::Acquire), DOORBELL_STATE_PROCESSING);
+            assert_eq!(
+                consumer_ch.state.load(Ordering::Acquire),
+                DOORBELL_STATE_PROCESSING
+            );
 
             // Emulate worker completing work
             consumer_ch.signal_completed(1, true);
@@ -379,12 +389,18 @@ mod tests {
         // Producer sends request
         let seq = channel.signal_request(17, 42);
         assert_eq!(seq, 1);
-        assert_eq!(channel.state.load(Ordering::Acquire), DOORBELL_STATE_REQUEST_READY);
+        assert_eq!(
+            channel.state.load(Ordering::Acquire),
+            DOORBELL_STATE_REQUEST_READY
+        );
 
         // Producer waits for completion
         let res = channel.wait_for_completion(1);
         assert!(res.is_ok());
-        assert_eq!(channel.state.load(Ordering::Acquire), DOORBELL_STATE_COMPLETED);
+        assert_eq!(
+            channel.state.load(Ordering::Acquire),
+            DOORBELL_STATE_COMPLETED
+        );
 
         handle.join().unwrap();
     }
@@ -396,12 +412,19 @@ mod tests {
         assert_eq!(std::mem::align_of::<DoorbellChannel>(), 64);
 
         // 2. Table struct invariants
-        assert_eq!(std::mem::size_of::<SharedResidenceTable>(), EXPECTED_TABLE_SIZE);
+        assert_eq!(
+            std::mem::size_of::<SharedResidenceTable>(),
+            EXPECTED_TABLE_SIZE
+        );
         assert_eq!(core::mem::offset_of!(SharedResidenceTable, doorbell), 64);
-        assert_eq!(core::mem::offset_of!(SharedResidenceTable, states), EXPECTED_STATES_OFFSET);
+        assert_eq!(
+            core::mem::offset_of!(SharedResidenceTable, states),
+            EXPECTED_STATES_OFFSET
+        );
 
         // 3. Cache line isolation distance
-        let doorbell_end = core::mem::offset_of!(SharedResidenceTable, doorbell) + std::mem::size_of::<DoorbellChannel>();
+        let doorbell_end = core::mem::offset_of!(SharedResidenceTable, doorbell)
+            + std::mem::size_of::<DoorbellChannel>();
         let states_start = core::mem::offset_of!(SharedResidenceTable, states);
         let isolation_padding = states_start - doorbell_end;
         assert!(
@@ -409,7 +432,9 @@ mod tests {
             "Isolation distance between doorbell and states must be >= 64 bytes (was {})",
             isolation_padding
         );
-        assert_eq!(isolation_padding, 256, "Isolation padding is exactly 256 bytes (4 cache lines)");
+        assert_eq!(
+            isolation_padding, 256,
+            "Isolation padding is exactly 256 bytes (4 cache lines)"
+        );
     }
 }
-

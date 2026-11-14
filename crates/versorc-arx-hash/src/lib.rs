@@ -10,8 +10,8 @@
 // and streaming non-temporal prefetching (_MM_HINT_NTA).
 // ============================================================================
 
-use std::ops::{Deref, DerefMut, Index, IndexMut};
 use serde::{Deserialize, Serialize};
+use std::ops::{Deref, DerefMut, Index, IndexMut};
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
@@ -186,7 +186,11 @@ impl FrequencyModulatedPuf {
     /// A delta of 1 Hz produces an orthogonal addressing space in the hypercube.
     #[inline(always)]
     pub const fn from_hertz(freq_hz: u64, sample_rate_hz: u64, layer_id: u64) -> Self {
-        let safe_sr = if sample_rate_hz == 0 { 1_000_000 } else { sample_rate_hz };
+        let safe_sr = if sample_rate_hz == 0 {
+            1_000_000
+        } else {
+            sample_rate_hz
+        };
         // 64-bit golden ratio (0x9E3779B97F4A7C15) as base carrier
         // combined with frequency ratio omega / Fs.
         let ratio = freq_hz.wrapping_mul(0x9E37_79B9_7F4A_7C15) / safe_sr;
@@ -219,10 +223,10 @@ impl FrequencyModulatedPuf {
 
         for b in 0..256 {
             let mut pop = 0u32;
-            for w in 0..n_words {
+            for &word in &binary_state[..n_words] {
                 phase = phase.wrapping_add(self.delta_phase);
                 let blade_word = phase ^ phase.rotate_left(17);
-                pop += (blade_word ^ binary_state[w]).count_ones();
+                pop += (blade_word ^ word).count_ones();
             }
 
             if pop < half_bits {
@@ -249,10 +253,8 @@ impl FrequencyModulatedPuf {
             let rotor_angle = (phase >> 58) as u32;
             let rotated_blade = (word ^ phase).rotate_left(rotor_angle);
             let lane = idx & 3;
-            vocablo[lane] = vocablo[lane]
-                .wrapping_add(rotated_blade)
-                .rotate_left(17)
-                ^ rotated_blade;
+            vocablo[lane] =
+                vocablo[lane].wrapping_add(rotated_blade).rotate_left(17) ^ rotated_blade;
         }
 
         vocablo
@@ -298,7 +300,7 @@ impl FrequencyModulatedPuf {
     /// Packs signs (sign > threshold) into u64 words and executes ARX synthesis.
     #[inline]
     pub fn synthesize_from_f32(&self, values: &[f32], threshold: f32) -> [u64; 4] {
-        let n_words = (values.len() + 63) / 64;
+        let n_words = values.len().div_ceil(64);
         let mut packed = vec![0u64; n_words];
         self.synthesize_from_f32_into(values, threshold, &mut packed)
     }
@@ -313,7 +315,7 @@ impl FrequencyModulatedPuf {
         threshold: f32,
         packed: &mut [u64],
     ) -> [u64; 4] {
-        let n_words = (values.len() + 63) / 64;
+        let n_words = values.len().div_ceil(64);
         for w in packed.iter_mut().take(n_words) {
             *w = 0;
         }
@@ -346,7 +348,7 @@ impl FrequencyModulatedPuf {
         let n_full_64 = values.len() / 64;
         let v_thresh = _mm256_set1_ps(threshold);
 
-        for w in 0..n_full_64 {
+        for (w, dst_word) in packed.iter_mut().enumerate().take(n_full_64) {
             let base_ptr = values.as_ptr().add(w * 64);
             let mut word = 0u64;
 
@@ -356,7 +358,7 @@ impl FrequencyModulatedPuf {
                 let mask = (_mm256_movemask_ps(cmp) as u8) as u64;
                 word |= mask << (k * 8);
             }
-            packed[w] = word;
+            *dst_word = word;
         }
 
         let remainder_start = n_full_64 * 64;
@@ -400,6 +402,9 @@ impl FrequencyModulatedPuf {
     }
 
     /// Single-cycle 256-bit bitwise evaluation with Harley-Seal SIMD popcount.
+    ///
+    /// # Safety
+    /// Requires AVX2 support on `x86_64`.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
@@ -410,8 +415,8 @@ impl FrequencyModulatedPuf {
 
         // Harley-Seal 4-bit nibble popcount lookup table broadcast to both 128-bit lanes
         let lut = _mm256_setr_epi8(
-            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
-            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2,
+            3, 3, 4,
         );
         let low_mask = _mm256_set1_epi8(0x0F);
 
@@ -510,8 +515,18 @@ mod tests {
             ([0, 0, 0, 0], [0, 0, 0, 0]),
             ([u64::MAX, u64::MAX, u64::MAX, u64::MAX], [0, 0, 0, 0]),
             (
-                [0x123456789ABCDEF0, 0x0FEDCBA987654321, 0xAAAAAAAAAAAAAAAA, 0x5555555555555555],
-                [0xDEADBEEFCAFEBABE, 0x8888888877777777, 0x3333333344444444, 0x1111111122222222],
+                [
+                    0x123456789ABCDEF0,
+                    0x0FEDCBA987654321,
+                    0xAAAAAAAAAAAAAAAA,
+                    0x5555555555555555,
+                ],
+                [
+                    0xDEADBEEFCAFEBABE,
+                    0x8888888877777777,
+                    0x3333333344444444,
+                    0x1111111122222222,
+                ],
             ),
             ([1, 0, 0, 0], [0, 0, 0, 1]),
         ];
@@ -536,7 +551,7 @@ mod tests {
         let values: Vec<f32> = (0..512).map(|i| (i as f32 - 256.0) / 10.0).collect();
 
         let vocablo1 = puf.synthesize_from_f32(&values, 0.0);
-        let mut packed = vec![0u64; (512 + 63) / 64];
+        let mut packed = vec![0u64; 512_usize.div_ceil(64)];
         let vocablo2 = puf.synthesize_from_f32_into(&values, 0.0, &mut packed);
 
         assert_eq!(vocablo1, vocablo2);

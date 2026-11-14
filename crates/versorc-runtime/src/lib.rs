@@ -9,6 +9,9 @@
 
 pub mod architecture;
 pub mod attention;
+/// `arch = "deepseek"` decode path (behind `moe`).
+#[cfg(feature = "moe")]
+pub mod deepseek;
 pub mod engine;
 pub mod expert_placement;
 pub mod expert_tier;
@@ -18,9 +21,6 @@ pub mod moe;
 /// Distributed and parallel MoE sharding execution (behind `moe`).
 #[cfg(feature = "moe")]
 pub mod moe_distributed;
-/// `arch = "deepseek"` decode path (behind `moe`).
-#[cfg(feature = "moe")]
-pub mod deepseek;
 /// `arch = "qwen3next"` decode path (behind `moe`).
 #[cfg(feature = "moe")]
 pub mod qwen3next;
@@ -28,26 +28,28 @@ pub mod qwen3next;
 pub use moe_distributed::{
     GgufShardKernel, MoeWorkerServer, ParallelDistributedMoEDispatcher, VrcInt4ShardKernel,
 };
+pub mod grammar;
 pub mod kv_cache;
 pub mod mamba;
-pub mod nco_router;
-pub mod tokenizer;
 pub mod sampler;
-pub mod grammar;
+pub mod tokenizer;
 pub mod transformer;
 
 pub use architecture::{
     ArchitectureBuilder, LayerRuntimeState, LayerSequenceOperator, ModelArchitecture,
 };
 pub use attention::{GqaAttentionLayer, GqaConfig, RoPeTable};
+pub use engine::{
+    unpack_int4_row, DeviceTarget, LayerTimingBreakdown, VrcRuntimeEngine, VrcRuntimeLayer,
+};
 pub use expert_tier::{ExpertMetadata, ExpertRegistry, ExpertTier};
-pub use engine::{unpack_int4_row, DeviceTarget, LayerTimingBreakdown, VrcRuntimeEngine, VrcRuntimeLayer};
+pub use grammar::{GrammarConstraint, GrammarEngine};
 pub use kv_cache::{KvCache, KvLayerCache};
 pub use mamba::{MambaConfig, MambaLayerState, MambaSsmLayer};
-pub use nco_router::PufNcoRouter;
+pub use sampler::{
+    sample_greedy, sample_token, sample_token_constrained, sample_top_p, FastRng, SamplingParams,
+};
 pub use tokenizer::VersorCTokenizer;
-pub use sampler::{sample_greedy, sample_top_p, sample_token, sample_token_constrained, FastRng, SamplingParams};
-pub use grammar::{GrammarConstraint, GrammarEngine};
 pub use transformer::{rms_norm, VersorCTransformer};
 
 /// # Stable surface for the planned `versorc-py` (PyO3) crate

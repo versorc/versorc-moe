@@ -10,13 +10,13 @@ use versorc_compiler::{VrcCompiler, VrcCompilerOptions};
 use versorc_core::vrc::VrcMmapModel;
 use versorc_runtime::VrcRuntimeEngine;
 
-pub mod chat;
-pub mod resolver;
-pub mod serve;
-pub mod model_meta;
 pub mod agent;
+pub mod chat;
 pub mod dop_tui;
 pub mod hardware_telemetry;
+pub mod model_meta;
+pub mod resolver;
+pub mod serve;
 
 pub fn print_banner() {
     println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
@@ -30,7 +30,9 @@ pub fn print_usage() {
     println!("Subcommands:");
     println!("  worker     Spawns distributed MoE worker daemon (Exo-style remote expert compute)");
     println!("             --model, -m <path.gguf>     Path to GGUF model");
-    println!("             --bind, -b <ip:port>        Listen socket address (default: 0.0.0.0:8089)\n");
+    println!(
+        "             --bind, -b <ip:port>        Listen socket address (default: 0.0.0.0:8089)\n"
+    );
     println!("  models     Lists all models discovered across local, XDG, and Ollama stores\n");
     println!("  discover   Scans physical CPU SIMD capabilities, Vulkan accelerators, and thermal state\n");
     println!("  compile    Crystallizes a GGUF model into a 64B-aligned .vrc container");
@@ -55,12 +57,16 @@ pub fn print_usage() {
     println!("             --tokens, -t <N>            Number of tokens to profile (default: 10)");
     println!("             --device, -d <target>       Execution target: 'cpu', 'igpu', 'dgpu', or 'auto' (default: cpu)\n");
     println!("  agent      Native 64-bit DOP Agentic Workspace (PRIMARY: in-process tools, zero HTTP/SQLite)");
-    println!("             --model, -m <tag>           Model tag or path (default: qwen2.5-coder-1.5b)");
+    println!(
+        "             --model, -m <tag>           Model tag or path (default: qwen2.5-coder-1.5b)"
+    );
     println!("             --shard-map <path|spec>     MoE shard map file or range spec (e.g. 0..16=local,16..32=host:8089)");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
     println!("             --port, -p <port>           Background compatibility bridge port (default: 11434)");
     println!("             --no-server                 Disable background compatibility server\n");
-    println!("  tui        Launches full-screen 64-byte aligned DOP Terminal UI (Ratatui paradigm)");
+    println!(
+        "  tui        Launches full-screen 64-byte aligned DOP Terminal UI (Ratatui paradigm)"
+    );
     println!("             --model, -m <tag-or-path>   Model tag or path (default: auto-detected)");
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
@@ -72,7 +78,9 @@ pub fn print_usage() {
     println!("             --model, -m <path.vrc>      Path to .vrc model container or tag");
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding\n");
-    println!("  serve      Spawns high-throughput pure Rust OpenAI & Ollama compatible HTTP server");
+    println!(
+        "  serve      Spawns high-throughput pure Rust OpenAI & Ollama compatible HTTP server"
+    );
     println!("             --model, -m <path.vrc>      Path to .vrc model container");
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
@@ -83,7 +91,9 @@ pub fn print_usage() {
     println!("             --model, -m <path.vrc>      Model tag (default: qwen2.5-coder-1.5b)");
     println!("             --port, -p <port>           Server port (default: 11434)\n");
     println!("  thermal    Queries live silicon thermal sensors and governor recommendations\n");
-    println!("  audit      Runs empirical Qwen3-Next / MoE verification and multi-strata audit battery");
+    println!(
+        "  audit      Runs empirical Qwen3-Next / MoE verification and multi-strata audit battery"
+    );
     println!("             --model, -m <tag-or-path>   Model tag or path (default: auto-detected Qwen3-Coder-Next)");
     println!("             --tokens, -t <N>            Number of tokens to generate during coherence audit (default: 6)\n");
     println!("  version    Prints CLI and C-ABI bridge version");
@@ -106,28 +116,45 @@ fn handle_discover() {
     print_banner();
     println!("\x1b[1m[Versorc AI Hardware & Silicon Discovery]\x1b[0m\n");
     let dispatcher = versorc_core::hal::simd::SimdKernelDispatcher::detect();
-    println!("  * CPU SIMD Engine:          {} ({:?})", dispatcher.isa_name(), dispatcher.architecture());
+    println!(
+        "  * CPU SIMD Engine:          {} ({:?})",
+        dispatcher.isa_name(),
+        dispatcher.architecture()
+    );
     let mut gov = versorc_sys::ThermalHardwareGovernor::new();
     let telem = gov.sample_telemetry();
-    println!("  * Silicon Temp:             {:.1} °C (Thermal Headroom: {:.1} °C)", telem.cpu_temp_c, telem.thermal_headroom_c);
-    let vk_available = versorc_core::hal::vulkan::VulkanMemoryHostImporter::is_vulkan_driver_available();
+    println!(
+        "  * Silicon Temp:             {:.1} °C (Thermal Headroom: {:.1} °C)",
+        telem.cpu_temp_c, telem.thermal_headroom_c
+    );
+    let vk_available =
+        versorc_core::hal::vulkan::VulkanMemoryHostImporter::is_vulkan_driver_available();
     println!("  * Vulkan Driver Available:  {}", vk_available);
     let devices = versorc_core::hal::vulkan::VulkanMemoryHostImporter::enumerate_devices();
     println!("  * Vulkan Accelerators:      {} detected", devices.len());
     for dev in &devices {
-        println!("    - [#{}] {} ({}) - {:?} | Subgroup: {} | HostMem: {}",
-            dev.device_index, dev.name, dev.vendor_name, dev.device_type, dev.native_subgroup_size, dev.supports_external_memory_host);
+        println!(
+            "    - [#{}] {} ({}) - {:?} | Subgroup: {} | HostMem: {}",
+            dev.device_index,
+            dev.name,
+            dev.vendor_name,
+            dev.device_type,
+            dev.native_subgroup_size,
+            dev.supports_external_memory_host
+        );
     }
     println!("\n  * Execution Readiness:      AVX2 integer kernels (VPMADDUBSW/VPMADDWD) | Vulkan loader operational\n");
 }
 
 fn handle_compile(args: &[String]) {
-    let input = args.iter()
+    let input = args
+        .iter()
         .position(|a| a == "--input" || a == "-i")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let output = args.iter()
+    let output = args
+        .iter()
         .position(|a| a == "--output" || a == "-o")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
@@ -142,23 +169,29 @@ fn handle_compile(args: &[String]) {
         .unwrap_or(1.0);
 
     if has_hot_ratio && !(0.0..=1.0).contains(&hot_ratio) {
-        eprintln!("\x1b[31m[ERROR] --hot-ratio {} must be within [0.0, 1.0]\x1b[0m", hot_ratio);
+        eprintln!(
+            "\x1b[31m[ERROR] --hot-ratio {} must be within [0.0, 1.0]\x1b[0m",
+            hot_ratio
+        );
         std::process::exit(1);
     }
 
-    let profile_name = args.iter()
+    let profile_name = args
+        .iter()
         .position(|a| a == "--profile")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let vram_budget_str = args.iter()
+    let vram_budget_str = args
+        .iter()
         .position(|a| a == "--vram-budget")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
     let vram_budget_bytes = vram_budget_str.and_then(parse_byte_size);
 
-    let max_layers: Option<usize> = args.iter()
+    let max_layers: Option<usize> = args
+        .iter()
         .position(|a| a == "--max-layers")
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok());
@@ -175,15 +208,26 @@ fn handle_compile(args: &[String]) {
     let output_path = output.unwrap_or(&default_output);
 
     let autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
-    let is_clifford3 = args.iter().any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
-        || args.iter().position(|a| a == "--codec").and_then(|idx| args.get(idx + 1)).map_or(false, |s| s == "clifford3" || s == "3bit");
+    let is_clifford3 = args
+        .iter()
+        .any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
+        || args
+            .iter()
+            .position(|a| a == "--codec")
+            .and_then(|idx| args.get(idx + 1))
+            .is_some_and(|s| s == "clifford3" || s == "3bit");
 
     if is_clifford3 && !autonomous {
         eprintln!("\x1b[31m[ERROR] --clifford3 / --3bit / --codec clifford3 requires --autonomous (--v6)\x1b[0m");
         std::process::exit(1);
     }
 
-    if autonomous && (has_hot_ratio || profile_name.is_some() || vram_budget_str.is_some() || max_layers.is_some()) {
+    if autonomous
+        && (has_hot_ratio
+            || profile_name.is_some()
+            || vram_budget_str.is_some()
+            || max_layers.is_some())
+    {
         eprintln!("\x1b[31m[ERROR] Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)\x1b[0m");
         std::process::exit(1);
     }
@@ -197,26 +241,34 @@ fn handle_compile(args: &[String]) {
             versorc_compiler::VrcCodecMode::Asym64
         };
         if let Err(e) = VrcCompiler::compile_autonomous_with_codec(input_path, output_path, codec) {
-            eprintln!("\x1b[31m[ERROR] Autonomous compilation failed: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31m[ERROR] Autonomous compilation failed: {}\x1b[0m",
+                e
+            );
             std::process::exit(1);
         }
         return;
     }
 
-    let mut opts = VrcCompilerOptions::default();
-    opts.hot_ratio = hot_ratio;
-    opts.max_layers = max_layers;
-    opts.vram_budget_bytes = vram_budget_bytes;
+    let mut opts = VrcCompilerOptions {
+        hot_ratio,
+        max_layers,
+        vram_budget_bytes,
+        ..Default::default()
+    };
 
     if let Some(prof) = profile_name {
-        if let Some(topo) = versorc_compiler::HardwareMemoryTopology::from_profile_name(prof, vram_budget_bytes) {
+        if let Some(topo) =
+            versorc_compiler::HardwareMemoryTopology::from_profile_name(prof, vram_budget_bytes)
+        {
             opts.hardware_topology = Some(topo);
         } else {
             eprintln!("\x1b[31m[ERROR] Unknown profile '{}'. Options: dgpu-laptop, unified-uma, datacenter-hbm\x1b[0m", prof);
             std::process::exit(1);
         }
-    } else if vram_budget_bytes.is_some() {
-        opts.hardware_topology = Some(versorc_compiler::HardwareMemoryTopology::dgpu_laptop_profile(vram_budget_bytes.unwrap()));
+    } else if let Some(budget) = vram_budget_bytes {
+        opts.hardware_topology =
+            Some(versorc_compiler::HardwareMemoryTopology::dgpu_laptop_profile(budget));
     }
 
     if let Err(e) = VrcCompiler::compile_from_gguf(input_path, output_path, &opts) {
@@ -226,7 +278,8 @@ fn handle_compile(args: &[String]) {
 }
 
 fn handle_inspect(args: &[String]) {
-    let model_path = args.iter()
+    let model_path = args
+        .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
@@ -244,7 +297,10 @@ fn handle_inspect(args: &[String]) {
         match versorc_core::gguf::GgufMmapTensorReader::open(&path) {
             Ok(reader) => {
                 let arch = versorc_runtime::ModelArchitecture::from_gguf(&reader);
-                println!("\x1b[32m[OK] Successfully mapped GGUF model:\x1b[0m {}", path);
+                println!(
+                    "\x1b[32m[OK] Successfully mapped GGUF model:\x1b[0m {}",
+                    path
+                );
                 println!("  Architecture:          {:?}", arch);
                 println!("  Version:               {}", reader.version);
                 println!("  Alignment:             {} B", reader.alignment);
@@ -273,29 +329,64 @@ fn handle_inspect(args: &[String]) {
     if let Ok(m6) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
         let h = &m6.header;
         let tok = &m6.tokenizer_header;
-        println!("\x1b[32m[OK] Successfully mapped Autonomous .vrc v6 container:\x1b[0m {}", path);
-        println!("  Magic:                 {:?}", std::str::from_utf8(&h.magic).unwrap_or("????"));
-        println!("  Version:               {} (Autonomous DOP Container)", h.version);
-        println!("  Total File Size:       {:.2} MB ({:.2} GB)", h.total_file_bytes as f64 / 1_048_576.0, h.total_file_bytes as f64 / 1_073_741_824.0);
-        println!("  Architecture:          Layers={}, d_model={}, n_heads={} (KV={}), head_dim={}",
-            h.n_layers, h.d_model, h.n_heads, h.n_kv_heads, h.head_dim);
-        println!("  FFN Dimensions:        Dense={}, MoE Expert Dim={}", h.ffn_hidden_dim, h.moe_expert_dim);
-        println!("  MoE Topology:          {} routed experts (top-{} active), {} shared experts",
-            h.n_experts, h.n_experts_active, h.n_shared_experts);
-        println!("  RoPE Base / Norm Eps:  freq_base={:.1}, rms_eps={:e}", h.rope_freq_base, h.rms_norm_eps);
-        println!("  Tokenizer:             {} tokens, {} BPE merges, {} bytes pool",
-            tok.vocab_size, tok.n_merges, tok.string_pool_bytes);
-        println!("  Section Offsets:       tok=0x{:X}, global=0x{:X}, layers=0x{:X}, moe=0x{:X}",
-            h.tokenizer_offset, h.global_tensors_offset, h.layer_table_offset, h.moe_strata_offset);
-        println!("  Container Autonomy:    100% Zero Companion GGUF Required (DMA 4096B Page-Aligned)");
+        println!(
+            "\x1b[32m[OK] Successfully mapped Autonomous .vrc v6 container:\x1b[0m {}",
+            path
+        );
+        println!(
+            "  Magic:                 {:?}",
+            std::str::from_utf8(&h.magic).unwrap_or("????")
+        );
+        println!(
+            "  Version:               {} (Autonomous DOP Container)",
+            h.version
+        );
+        println!(
+            "  Total File Size:       {:.2} MB ({:.2} GB)",
+            h.total_file_bytes as f64 / 1_048_576.0,
+            h.total_file_bytes as f64 / 1_073_741_824.0
+        );
+        println!(
+            "  Architecture:          Layers={}, d_model={}, n_heads={} (KV={}), head_dim={}",
+            h.n_layers, h.d_model, h.n_heads, h.n_kv_heads, h.head_dim
+        );
+        println!(
+            "  FFN Dimensions:        Dense={}, MoE Expert Dim={}",
+            h.ffn_hidden_dim, h.moe_expert_dim
+        );
+        println!(
+            "  MoE Topology:          {} routed experts (top-{} active), {} shared experts",
+            h.n_experts, h.n_experts_active, h.n_shared_experts
+        );
+        println!(
+            "  RoPE Base / Norm Eps:  freq_base={:.1}, rms_eps={:e}",
+            h.rope_freq_base, h.rms_norm_eps
+        );
+        println!(
+            "  Tokenizer:             {} tokens, {} BPE merges, {} bytes pool",
+            tok.vocab_size, tok.n_merges, tok.string_pool_bytes
+        );
+        println!(
+            "  Section Offsets:       tok=0x{:X}, global=0x{:X}, layers=0x{:X}, moe=0x{:X}",
+            h.tokenizer_offset, h.global_tensors_offset, h.layer_table_offset, h.moe_strata_offset
+        );
+        println!(
+            "  Container Autonomy:    100% Zero Companion GGUF Required (DMA 4096B Page-Aligned)"
+        );
         return;
     }
 
     match VrcMmapModel::open(&path) {
         Ok(m) => {
             let h = m.header();
-            println!("\x1b[32m[OK] Successfully mapped .vrc container:\x1b[0m {}", path);
-            println!("  Magic:                 {:?}", std::str::from_utf8(&h.magic).unwrap_or("????"));
+            println!(
+                "\x1b[32m[OK] Successfully mapped .vrc container:\x1b[0m {}",
+                path
+            );
+            println!(
+                "  Magic:                 {:?}",
+                std::str::from_utf8(&h.magic).unwrap_or("????")
+            );
             println!("  Version:               {}", h.version);
             println!("  d_model:               {}", h.d_model);
             println!("  intermediate_size:     {}", h.intermediate_size);
@@ -304,11 +395,21 @@ fn handle_inspect(args: &[String]) {
             println!("  IIR Lambda:            {:.2}", h.iir_lambda);
             println!("  Cluster Size:          {}", h.cluster_size);
             println!("  Quant Mode:            {}", h.quant_mode);
-            println!("  Layer Table Offset:    {} B (align 64: {})", h.layer_table_offset, h.layer_table_offset % 64 == 0);
-            println!("  Data Payload Offset:   {} B (align 64: {})", h.data_payload_offset, h.data_payload_offset % 64 == 0);
+            println!(
+                "  Layer Table Offset:    {} B (align 64: {})",
+                h.layer_table_offset,
+                h.layer_table_offset % 64 == 0
+            );
+            println!(
+                "  Data Payload Offset:   {} B (align 64: {})",
+                h.data_payload_offset,
+                h.data_payload_offset % 64 == 0
+            );
 
             if let Some(comp_path) = companion {
-                if let Ok(reader) = versorc_core::gguf::GgufMmapTensorReader::open(&comp_path.to_string_lossy()) {
+                if let Ok(reader) =
+                    versorc_core::gguf::GgufMmapTensorReader::open(&comp_path.to_string_lossy())
+                {
                     let arch = versorc_runtime::ModelArchitecture::from_gguf(&reader);
                     println!("  Architecture Family:   {:?}", arch);
                     if let Some(fai) = reader.get_u32_meta("qwen35.full_attention_interval") {
@@ -325,7 +426,11 @@ fn handle_inspect(args: &[String]) {
                 for l in 0..display_count {
                     if let Some(lh) = m.moe_layer_header(l) {
                         let exp0_str = if let Some(e0) = m.moe_expert_entry(l, 0) {
-                            format!("e0_payload={} B, align_4096={}", e0.cold_payload_bytes, e0.cold_payload_offset % 4096 == 0)
+                            format!(
+                                "e0_payload={} B, align_4096={}",
+                                e0.cold_payload_bytes,
+                                e0.cold_payload_offset % 4096 == 0
+                            )
                         } else {
                             "leading_dense=true".to_string()
                         };
@@ -354,18 +459,21 @@ fn handle_inspect(args: &[String]) {
 }
 
 fn handle_bench(args: &[String]) {
-    let model_path = args.iter()
+    let model_path = args
+        .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let tokens: usize = args.iter()
+    let tokens: usize = args
+        .iter()
         .position(|a| a == "--tokens" || a == "-t")
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(50);
 
-    let device_arg = args.iter()
+    let device_arg = args
+        .iter()
         .position(|a| a == "--device" || a == "-d")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str())
@@ -384,7 +492,9 @@ fn handle_bench(args: &[String]) {
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
-        if let Ok(mut model) = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true) {
+        if let Ok(mut model) =
+            versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true)
+        {
             println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
             let mut latencies = Vec::new();
             let _ = model.forward(1, 0);
@@ -442,15 +552,21 @@ fn handle_bench(args: &[String]) {
         Some(name) => println!(
             "  \x1b[32m[GPU] Active device:\x1b[0m {} ({})",
             name,
-            if engine.int4_gpu_active() { "INT4 hot stratum" } else { "FP16 hot stratum" }
+            if engine.int4_gpu_active() {
+                "INT4 hot stratum"
+            } else {
+                "FP16 hot stratum"
+            }
         ),
         None => println!("  \x1b[33m[CPU] Active device:\x1b[0m AVX2 fallback"),
     }
 
     let d_model = engine.d_model();
     let total_layers = engine.total_layers();
-    println!("\x1b[32m[OK] Engine loaded: L={}, d_model={}. Benchmarking {} tokens on {}...\x1b[0m",
-        total_layers, d_model, tokens, target);
+    println!(
+        "\x1b[32m[OK] Engine loaded: L={}, d_model={}. Benchmarking {} tokens on {}...\x1b[0m",
+        total_layers, d_model, tokens, target
+    );
 
     // Unit-norm activation vector S^{d-1} reflecting real post-RMSNorm state distribution
     let mut activation_input = vec![0.0f32; d_model];
@@ -465,6 +581,7 @@ fn handle_bench(args: &[String]) {
         if i % 32 == 0 {
             gov.touch_keep_alive();
         }
+        #[allow(clippy::needless_range_loop)]
         for l in 0..total_layers {
             let _ = engine.forward_layer(l, &activation_input, &mut layer_output);
         }
@@ -476,26 +593,39 @@ fn handle_bench(args: &[String]) {
     let final_telemetry = gov.sample_telemetry();
 
     println!("  * Execution Target:    {}", target);
-    println!("  * Total Time:          {:.3} ms", elapsed.as_secs_f64() * 1000.0);
+    println!(
+        "  * Total Time:          {:.3} ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
     println!("  * Latency per Layer:   {:.2} µs", us_per_layer);
-    println!("  * Throughput:          {:.1} tokens/sec (full model FFN)", tok_per_sec);
-    println!("  * Thermal Telemetry:   CPU {:.1} °C | Headroom: {:.1} °C | Cross-Risk: {}",
-        final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c, final_telemetry.cross_throttling_risk);
+    println!(
+        "  * Throughput:          {:.1} tokens/sec (full model FFN)",
+        tok_per_sec
+    );
+    println!(
+        "  * Thermal Telemetry:   CPU {:.1} °C | Headroom: {:.1} °C | Cross-Risk: {}",
+        final_telemetry.cpu_temp_c,
+        final_telemetry.thermal_headroom_c,
+        final_telemetry.cross_throttling_risk
+    );
 }
 
 fn handle_profile(args: &[String]) {
-    let model_path = args.iter()
+    let model_path = args
+        .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let tokens: usize = args.iter()
+    let tokens: usize = args
+        .iter()
         .position(|a| a == "--tokens" || a == "-t")
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(10);
 
-    let device_arg = args.iter()
+    let device_arg = args
+        .iter()
         .position(|a| a == "--device" || a == "-d")
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str())
@@ -514,7 +644,9 @@ fn handle_profile(args: &[String]) {
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
-        if let Ok(mut model) = versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true) {
+        if let Ok(mut model) =
+            versorc_runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true)
+        {
             println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
             let mut latencies = Vec::new();
             let _ = model.forward(1, 0);
@@ -554,14 +686,20 @@ fn handle_profile(args: &[String]) {
         }
         "igpu" => {
             if let Err(e) = engine.set_vulkan_preference(Some(false)) {
-                eprintln!("\x1b[31m[ERROR] Failed to bind iGPU Vulkan pipeline: {}\x1b[0m", e);
+                eprintln!(
+                    "\x1b[31m[ERROR] Failed to bind iGPU Vulkan pipeline: {}\x1b[0m",
+                    e
+                );
                 std::process::exit(1);
             }
             versorc_sys::ExecutionTarget::AmdIgpu
         }
         "dgpu" => {
             if let Err(e) = engine.set_vulkan_preference(Some(true)) {
-                eprintln!("\x1b[31m[ERROR] Failed to bind dGPU Vulkan pipeline: {}\x1b[0m", e);
+                eprintln!(
+                    "\x1b[31m[ERROR] Failed to bind dGPU Vulkan pipeline: {}\x1b[0m",
+                    e
+                );
                 std::process::exit(1);
             }
             versorc_sys::ExecutionTarget::NvidiaDgpu
@@ -580,13 +718,18 @@ fn handle_profile(args: &[String]) {
     };
 
     if let Some(ref vk) = engine.vulkan_executor {
-        println!("  \x1b[32m* Active Vulkan GPU:\x1b[0m {} (Wave{})", vk.device_name, vk.subgroup_size);
+        println!(
+            "  \x1b[32m* Active Vulkan GPU:\x1b[0m {} (Wave{})",
+            vk.device_name, vk.subgroup_size
+        );
     }
 
     let d_model = engine.d_model();
     let total_layers = engine.total_layers();
-    println!("\x1b[32m[OK] Engine loaded: L={}, d_model={}. Profiling on {} ({} tokens)...\x1b[0m\n",
-        total_layers, d_model, target, tokens);
+    println!(
+        "\x1b[32m[OK] Engine loaded: L={}, d_model={}. Profiling on {} ({} tokens)...\x1b[0m\n",
+        total_layers, d_model, target, tokens
+    );
 
     let mut activation_input = vec![0.0f32; d_model];
     let inv_sqrt = 1.0f32 / (d_model as f32).sqrt();
@@ -603,20 +746,26 @@ fn handle_profile(args: &[String]) {
     }
 
     for _ in 0..tokens {
-        for l in 0..total_layers {
+        for (l, acc) in layer_breakdowns.iter_mut().enumerate().take(total_layers) {
             if let Ok(b) = engine.forward_layer_profiled(l, &activation_input, &mut layer_output) {
-                layer_breakdowns[l].ridge_score_us += b.ridge_score_us;
-                layer_breakdowns[l].lookahead_prefetch_us += b.lookahead_prefetch_us;
-                layer_breakdowns[l].hot_projection_us += b.hot_projection_us;
-                layer_breakdowns[l].cold_projection_us += b.cold_projection_us;
-                layer_breakdowns[l].total_us += b.total_us;
+                acc.ridge_score_us += b.ridge_score_us;
+                acc.lookahead_prefetch_us += b.lookahead_prefetch_us;
+                acc.hot_projection_us += b.hot_projection_us;
+                acc.cold_projection_us += b.cold_projection_us;
+                acc.total_us += b.total_us;
             }
         }
     }
 
-    println!("+-------+--------------+---------------+--------------+---------------+--------------+");
-    println!("| Layer | W_ridge (µs) | Lookahead(µs) | Hot Proj(µs) | Cold Proj(µs) |  Total (µs)  |");
-    println!("+-------+--------------+---------------+--------------+---------------+--------------+");
+    println!(
+        "+-------+--------------+---------------+--------------+---------------+--------------+"
+    );
+    println!(
+        "| Layer | W_ridge (µs) | Lookahead(µs) | Hot Proj(µs) | Cold Proj(µs) |  Total (µs)  |"
+    );
+    println!(
+        "+-------+--------------+---------------+--------------+---------------+--------------+"
+    );
 
     let mut sum_r = 0.0;
     let mut sum_la = 0.0;
@@ -624,8 +773,7 @@ fn handle_profile(args: &[String]) {
     let mut sum_cold = 0.0;
     let mut sum_total = 0.0;
 
-    for l in 0..total_layers {
-        let b = &layer_breakdowns[l];
+    for (l, b) in layer_breakdowns.iter().enumerate().take(total_layers) {
         let r = b.ridge_score_us / tokens as f64;
         let la = b.lookahead_prefetch_us / tokens as f64;
         let hot = b.hot_projection_us / tokens as f64;
@@ -638,25 +786,41 @@ fn handle_profile(args: &[String]) {
         sum_cold += cold;
         sum_total += tot;
 
-        println!("| {:>5} | {:>12.2} | {:>13.2} | {:>12.2} | {:>13.2} | {:>12.2} |",
-            l, r, la, hot, cold, tot);
+        println!(
+            "| {:>5} | {:>12.2} | {:>13.2} | {:>12.2} | {:>13.2} | {:>12.2} |",
+            l, r, la, hot, cold, tot
+        );
     }
-    println!("+-------+--------------+---------------+--------------+---------------+--------------+");
+    println!(
+        "+-------+--------------+---------------+--------------+---------------+--------------+"
+    );
     let mean_r = sum_r / total_layers as f64;
     let mean_la = sum_la / total_layers as f64;
     let mean_hot = sum_hot / total_layers as f64;
     let mean_cold = sum_cold / total_layers as f64;
     let mean_total = sum_total / total_layers as f64;
-    println!("|  MEAN | {:>12.2} | {:>13.2} | {:>12.2} | {:>13.2} | {:>12.2} |",
-        mean_r, mean_la, mean_hot, mean_cold, mean_total);
-    println!("+-------+--------------+---------------+--------------+---------------+--------------+");
+    println!(
+        "|  MEAN | {:>12.2} | {:>13.2} | {:>12.2} | {:>13.2} | {:>12.2} |",
+        mean_r, mean_la, mean_hot, mean_cold, mean_total
+    );
+    println!(
+        "+-------+--------------+---------------+--------------+---------------+--------------+"
+    );
 
     let tok_per_sec = 1_000_000.0 / sum_total;
     let final_telemetry = gov.sample_telemetry();
-    println!("\n  * Effective Full FFN Pass Latency: {:.2} ms", sum_total / 1000.0);
-    println!("  * Sustained FFN Inference Speed:   {:.1} tokens/sec", tok_per_sec);
-    println!("  * Thermal Telemetry:               CPU {:.1} °C | Headroom: {:.1} °C | Target: {}\n",
-        final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c, target);
+    println!(
+        "\n  * Effective Full FFN Pass Latency: {:.2} ms",
+        sum_total / 1000.0
+    );
+    println!(
+        "  * Sustained FFN Inference Speed:   {:.1} tokens/sec",
+        tok_per_sec
+    );
+    println!(
+        "  * Thermal Telemetry:               CPU {:.1} °C | Headroom: {:.1} °C | Target: {}\n",
+        final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c, target
+    );
 }
 
 fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalHardwareGovernor) {
@@ -677,6 +841,7 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
         if i % 32 == 0 {
             gov.touch_keep_alive();
         }
+        #[allow(clippy::needless_range_loop)]
         for l in 0..total_layers {
             if let Some(layer) = m.moe_layer_header(l) {
                 let h_sums = versorc_core::gguf::block_sums(&activation_input);
@@ -691,8 +856,22 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                         if shexp.len() >= g_len + u_len + d_len {
                             let mut gate = vec![0.0f32; n_ff];
                             let mut up = vec![0.0f32; n_ff];
-                            versorc_core::gguf::matvec_asym64(&shexp[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                            versorc_core::gguf::matvec_asym64(&shexp[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[0..g_len],
+                                n_ff,
+                                d_model,
+                                &activation_input,
+                                &h_sums,
+                                &mut gate,
+                            );
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[g_len..g_len + u_len],
+                                n_ff,
+                                d_model,
+                                &activation_input,
+                                &h_sums,
+                                &mut up,
+                            );
                             let mut act = vec![0.0f32; n_ff];
                             for idx in 0..n_ff {
                                 let g = gate[idx];
@@ -700,7 +879,14 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                             }
                             let act_sums = versorc_core::gguf::block_sums(&act);
                             layer_output.fill(0.0);
-                            versorc_core::gguf::matvec_asym64(&shexp[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut layer_output);
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[g_len + u_len..g_len + u_len + d_len],
+                                d_model,
+                                n_ff,
+                                &act,
+                                &act_sums,
+                                &mut layer_output,
+                            );
                         }
                     }
                 } else {
@@ -709,9 +895,19 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                     let selected = if let Some(r_bytes) = m.moe_router_bytes(l) {
                         if !r_bytes.is_empty() {
                             let router: &[f32] = unsafe {
-                                std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, n_exp * d_model)
+                                std::slice::from_raw_parts(
+                                    r_bytes.as_ptr() as *const f32,
+                                    n_exp * d_model,
+                                )
                             };
-                            versorc_runtime::deepseek::route_topk_raw(router, n_exp, d_model, &activation_input, k).unwrap_or_default()
+                            versorc_runtime::deepseek::route_topk_raw(
+                                router,
+                                n_exp,
+                                d_model,
+                                &activation_input,
+                                k,
+                            )
+                            .unwrap_or_default()
                         } else {
                             Vec::new()
                         }
@@ -730,8 +926,22 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                             if shexp.len() >= g_len + u_len + d_len {
                                 let mut gate = vec![0.0f32; n_ff];
                                 let mut up = vec![0.0f32; n_ff];
-                                versorc_core::gguf::matvec_asym64(&shexp[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                                versorc_core::gguf::matvec_asym64(&shexp[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[0..g_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut gate,
+                                );
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[g_len..g_len + u_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut up,
+                                );
                                 let mut act = vec![0.0f32; n_ff];
                                 for idx in 0..n_ff {
                                     let g = gate[idx];
@@ -739,7 +949,14 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                                 }
                                 let act_sums = versorc_core::gguf::block_sums(&act);
                                 layer_output.fill(0.0);
-                                versorc_core::gguf::matvec_asym64(&shexp[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut layer_output);
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[g_len + u_len..g_len + u_len + d_len],
+                                    d_model,
+                                    n_ff,
+                                    &act,
+                                    &act_sums,
+                                    &mut layer_output,
+                                );
                             }
                         }
                     }
@@ -753,8 +970,22 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                                 let d_len = e_entry.down_bytes as usize;
                                 let mut gate = vec![0.0f32; n_ff];
                                 let mut up = vec![0.0f32; n_ff];
-                                versorc_core::gguf::matvec_asym64(&e_bytes[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                                versorc_core::gguf::matvec_asym64(&e_bytes[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[0..g_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut gate,
+                                );
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[g_len..g_len + u_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut up,
+                                );
                                 let mut act = vec![0.0f32; n_ff];
                                 for idx in 0..n_ff {
                                     let g = gate[idx];
@@ -762,7 +993,14 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
                                 }
                                 let act_sums = versorc_core::gguf::block_sums(&act);
                                 let mut exp_out = vec![0.0f32; d_model];
-                                versorc_core::gguf::matvec_asym64(&e_bytes[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut exp_out);
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[g_len + u_len..g_len + u_len + d_len],
+                                    d_model,
+                                    n_ff,
+                                    &act,
+                                    &act_sums,
+                                    &mut exp_out,
+                                );
                                 for idx in 0..d_model {
                                     layer_output[idx] += w * exp_out[idx];
                                 }
@@ -783,11 +1021,22 @@ fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalH
     let final_telemetry = gov.sample_telemetry();
 
     println!("  * Execution Target:    CPU AVX2 + Rayon (VrcAsym64 Fused)");
-    println!("  * Total Time:          {:.3} ms", elapsed.as_secs_f64() * 1000.0);
-    println!("  * Latency per Layer:   {:.2} µs (Real MoE FFN compute)", us_per_layer);
-    println!("  * Throughput:          {:.1} tokens/sec (full model MoE FFN)", tok_per_sec);
-    println!("  * Thermal Telemetry:   CPU {:.1} °C | Headroom: {:.1} °C",
-        final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c);
+    println!(
+        "  * Total Time:          {:.3} ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
+    println!(
+        "  * Latency per Layer:   {:.2} µs (Real MoE FFN compute)",
+        us_per_layer
+    );
+    println!(
+        "  * Throughput:          {:.1} tokens/sec (full model MoE FFN)",
+        tok_per_sec
+    );
+    println!(
+        "  * Thermal Telemetry:   CPU {:.1} °C | Headroom: {:.1} °C",
+        final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c
+    );
 }
 
 #[derive(Default, Clone)]
@@ -813,6 +1062,7 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
     let mut breakdowns = vec![MoeLayerProfile::default(); total_layers];
 
     for _ in 0..tokens {
+        #[allow(clippy::needless_range_loop)]
         for l in 0..total_layers {
             if let Some(layer) = m.moe_layer_header(l) {
                 let h_sums = versorc_core::gguf::block_sums(&activation_input);
@@ -830,8 +1080,22 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                         if shexp.len() >= g_len + u_len + d_len {
                             let mut gate = vec![0.0f32; n_ff];
                             let mut up = vec![0.0f32; n_ff];
-                            versorc_core::gguf::matvec_asym64(&shexp[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                            versorc_core::gguf::matvec_asym64(&shexp[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[0..g_len],
+                                n_ff,
+                                d_model,
+                                &activation_input,
+                                &h_sums,
+                                &mut gate,
+                            );
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[g_len..g_len + u_len],
+                                n_ff,
+                                d_model,
+                                &activation_input,
+                                &h_sums,
+                                &mut up,
+                            );
                             let mut act = vec![0.0f32; n_ff];
                             for idx in 0..n_ff {
                                 let g = gate[idx];
@@ -839,7 +1103,14 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                             }
                             let act_sums = versorc_core::gguf::block_sums(&act);
                             layer_output.fill(0.0);
-                            versorc_core::gguf::matvec_asym64(&shexp[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut layer_output);
+                            versorc_core::gguf::matvec_asym64(
+                                &shexp[g_len + u_len..g_len + u_len + d_len],
+                                d_model,
+                                n_ff,
+                                &act,
+                                &act_sums,
+                                &mut layer_output,
+                            );
                         }
                     }
                     let shexp_el = t_shexp_start.elapsed().as_secs_f64() * 1_000_000.0;
@@ -852,9 +1123,19 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                     let selected = if let Some(r_bytes) = m.moe_router_bytes(l) {
                         if !r_bytes.is_empty() {
                             let router: &[f32] = unsafe {
-                                std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, n_exp * d_model)
+                                std::slice::from_raw_parts(
+                                    r_bytes.as_ptr() as *const f32,
+                                    n_exp * d_model,
+                                )
                             };
-                            versorc_runtime::deepseek::route_topk_raw(router, n_exp, d_model, &activation_input, k).unwrap_or_default()
+                            versorc_runtime::deepseek::route_topk_raw(
+                                router,
+                                n_exp,
+                                d_model,
+                                &activation_input,
+                                k,
+                            )
+                            .unwrap_or_default()
                         } else {
                             Vec::new()
                         }
@@ -876,8 +1157,22 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                             if shexp.len() >= g_len + u_len + d_len {
                                 let mut gate = vec![0.0f32; n_ff];
                                 let mut up = vec![0.0f32; n_ff];
-                                versorc_core::gguf::matvec_asym64(&shexp[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                                versorc_core::gguf::matvec_asym64(&shexp[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[0..g_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut gate,
+                                );
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[g_len..g_len + u_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut up,
+                                );
                                 let mut act = vec![0.0f32; n_ff];
                                 for idx in 0..n_ff {
                                     let g = gate[idx];
@@ -885,7 +1180,14 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                                 }
                                 let act_sums = versorc_core::gguf::block_sums(&act);
                                 layer_output.fill(0.0);
-                                versorc_core::gguf::matvec_asym64(&shexp[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut layer_output);
+                                versorc_core::gguf::matvec_asym64(
+                                    &shexp[g_len + u_len..g_len + u_len + d_len],
+                                    d_model,
+                                    n_ff,
+                                    &act,
+                                    &act_sums,
+                                    &mut layer_output,
+                                );
                             }
                         }
                     }
@@ -902,8 +1204,22 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                                 let d_len = e_entry.down_bytes as usize;
                                 let mut gate = vec![0.0f32; n_ff];
                                 let mut up = vec![0.0f32; n_ff];
-                                versorc_core::gguf::matvec_asym64(&e_bytes[0..g_len], n_ff, d_model, &activation_input, &h_sums, &mut gate);
-                                versorc_core::gguf::matvec_asym64(&e_bytes[g_len..g_len + u_len], n_ff, d_model, &activation_input, &h_sums, &mut up);
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[0..g_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut gate,
+                                );
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[g_len..g_len + u_len],
+                                    n_ff,
+                                    d_model,
+                                    &activation_input,
+                                    &h_sums,
+                                    &mut up,
+                                );
                                 let mut act = vec![0.0f32; n_ff];
                                 for idx in 0..n_ff {
                                     let g = gate[idx];
@@ -911,7 +1227,14 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
                                 }
                                 let act_sums = versorc_core::gguf::block_sums(&act);
                                 let mut exp_out = vec![0.0f32; d_model];
-                                versorc_core::gguf::matvec_asym64(&e_bytes[g_len + u_len..g_len + u_len + d_len], d_model, n_ff, &act, &act_sums, &mut exp_out);
+                                versorc_core::gguf::matvec_asym64(
+                                    &e_bytes[g_len + u_len..g_len + u_len + d_len],
+                                    d_model,
+                                    n_ff,
+                                    &act,
+                                    &act_sums,
+                                    &mut exp_out,
+                                );
                                 for idx in 0..d_model {
                                     layer_output[idx] += w * exp_out[idx];
                                 }
@@ -938,8 +1261,7 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
     let mut sum_rt = 0.0;
     let mut sum_tot = 0.0;
 
-    for l in 0..total_layers {
-        let b = &breakdowns[l];
+    for (l, b) in breakdowns.iter().enumerate().take(total_layers) {
         let r = b.router_us / tokens as f64;
         let sh = b.shexp_us / tokens as f64;
         let rt = b.routed_us / tokens as f64;
@@ -950,22 +1272,32 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
         sum_rt += rt;
         sum_tot += tot;
 
-        println!("| {:>5} | {:>12.2} | {:>13.2} | {:>17.2} | {:>14.2} |",
-            l, r, sh, rt, tot);
+        println!(
+            "| {:>5} | {:>12.2} | {:>13.2} | {:>17.2} | {:>14.2} |",
+            l, r, sh, rt, tot
+        );
     }
     println!("+-------+--------------+---------------+-------------------+----------------+");
     let mean_r = sum_r / total_layers as f64;
     let mean_sh = sum_sh / total_layers as f64;
     let mean_rt = sum_rt / total_layers as f64;
     let mean_tot = sum_tot / total_layers as f64;
-    println!("|  MEAN | {:>12.2} | {:>13.2} | {:>17.2} | {:>14.2} |",
-        mean_r, mean_sh, mean_rt, mean_tot);
+    println!(
+        "|  MEAN | {:>12.2} | {:>13.2} | {:>17.2} | {:>14.2} |",
+        mean_r, mean_sh, mean_rt, mean_tot
+    );
     println!("+-------+--------------+---------------+-------------------+----------------+");
 
     let tok_per_sec = 1_000_000.0 / sum_tot;
     let final_telemetry = gov.sample_telemetry();
-    println!("\n  * Effective Full MoE FFN Pass Latency: {:.2} ms", sum_tot / 1000.0);
-    println!("  * Sustained MoE FFN Inference Speed:   {:.1} tokens/sec", tok_per_sec);
+    println!(
+        "\n  * Effective Full MoE FFN Pass Latency: {:.2} ms",
+        sum_tot / 1000.0
+    );
+    println!(
+        "  * Sustained MoE FFN Inference Speed:   {:.1} tokens/sec",
+        tok_per_sec
+    );
     println!("  * Thermal Telemetry:                   CPU {:.1} °C | Headroom: {:.1} °C | Target: CPU AVX2 + Rayon\n",
         final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c);
 }
@@ -989,7 +1321,10 @@ fn handle_models() {
         return;
     }
 
-    println!("{:<45} {:<15} {:>10}  {:<25}", "MODEL NAME", "FORMAT", "SIZE", "STORE LOCATION");
+    println!(
+        "{:<45} {:<15} {:>10}  {:<25}",
+        "MODEL NAME", "FORMAT", "SIZE", "STORE LOCATION"
+    );
     println!("{:-<45} {:-<15} {:-<10}  {:-<25}", "", "", "", "");
     for m in &models {
         let fmt_str = match m.format {
@@ -998,9 +1333,14 @@ fn handle_models() {
             resolver::ModelFormat::Unknown(ref u) => u.as_str(),
         };
         let size_str = format_bytes(m.size_bytes);
-        println!("{:<45} {:<24} {:>10}  {:<25}", m.name, fmt_str, size_str, m.store_source);
+        println!(
+            "{:<45} {:<24} {:>10}  {:<25}",
+            m.name, fmt_str, size_str, m.store_source
+        );
     }
-    println!("\nAlgorithmic Resolution: You can run, bench, or serve any model without absolute paths:");
+    println!(
+        "\nAlgorithmic Resolution: You can run, bench, or serve any model without absolute paths:"
+    );
     println!("  versorc-moe chat --model Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf");
     println!("  versorc-moe serve --model Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf");
     println!("  versorc-moe audit --model Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf\n");
@@ -1041,7 +1381,10 @@ fn handle_session(args: &[String]) {
         .status();
 
     if let Err(e) = status {
-        eprintln!("\x1b[31m[ERROR] Failed to execute session orchestrator: {}\x1b[0m", e);
+        eprintln!(
+            "\x1b[31m[ERROR] Failed to execute session orchestrator: {}\x1b[0m",
+            e
+        );
     }
 }
 
@@ -1065,14 +1408,20 @@ fn handle_worker(args: &[String]) {
         let bind_addr: std::net::SocketAddr = match bind_str.parse() {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("\x1b[31m[ERROR] Invalid bind address '{}': {}\x1b[0m", bind_str, e);
+                eprintln!(
+                    "\x1b[31m[ERROR] Invalid bind address '{}': {}\x1b[0m",
+                    bind_str, e
+                );
                 std::process::exit(1);
             }
         };
 
         let path = std::path::Path::new(model_path);
         if !path.exists() {
-            eprintln!("\x1b[31m[ERROR] Model file not found at '{}'\x1b[0m", model_path);
+            eprintln!(
+                "\x1b[31m[ERROR] Model file not found at '{}'\x1b[0m",
+                model_path
+            );
             std::process::exit(1);
         }
 
@@ -1101,7 +1450,8 @@ fn handle_worker(args: &[String]) {
             shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
         );
 
-        let server = versorc_runtime::moe_distributed::MoeWorkerServer::new(reader, shape, bind_addr);
+        let server =
+            versorc_runtime::moe_distributed::MoeWorkerServer::new(reader, shape, bind_addr);
         let shutdown = server.shutdown.clone();
         let handle = server.spawn_background();
 
@@ -1154,7 +1504,10 @@ fn handle_audit(args: &[String]) {
             }
         }
         Err(e) => {
-            eprintln!("\x1b[31m[ERROR] Failed to execute versorc-audit: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31m[ERROR] Failed to execute versorc-audit: {}\x1b[0m",
+                e
+            );
             std::process::exit(1);
         }
     }
@@ -1191,7 +1544,10 @@ pub fn run() {
         "session" => handle_session(&args[2..]),
         "thermal" => handle_thermal(),
         "version" => {
-            println!("versorc-moe v0.0.1 (bridge C-ABI v{})", versorc_bridge_ffi::versorc_bridge_version());
+            println!(
+                "versorc-moe v0.0.1 (bridge C-ABI v{})",
+                versorc_bridge_ffi::versorc_bridge_version()
+            );
         }
         "help" | "--help" | "-h" => print_usage(),
         other => {

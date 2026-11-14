@@ -91,7 +91,8 @@ pub fn load_audit_records<P: AsRef<Path>>(path: P) -> Result<Vec<InferenceAuditR
         return Err(format!("Audit log file not found: {}", path_ref.display()));
     }
 
-    let file = File::open(path_ref).map_err(|e| format!("Cannot open {}: {}", path_ref.display(), e))?;
+    let file =
+        File::open(path_ref).map_err(|e| format!("Cannot open {}: {}", path_ref.display(), e))?;
     let reader = BufReader::new(file);
     let mut records = Vec::new();
 
@@ -104,7 +105,11 @@ pub fn load_audit_records<P: AsRef<Path>>(path: P) -> Result<Vec<InferenceAuditR
         match serde_json::from_str::<InferenceAuditRecord>(trimmed) {
             Ok(rec) => records.push(rec),
             Err(e) => {
-                eprintln!("[WARN] Malformed audit record at line {}: {}", line_num + 1, e);
+                eprintln!(
+                    "[WARN] Malformed audit record at line {}: {}",
+                    line_num + 1,
+                    e
+                );
             }
         }
     }
@@ -271,7 +276,9 @@ pub fn run_diagnostics(records: &[InferenceAuditRecord]) -> Vec<DiagnosticFindin
                 "Decode throughput is sustained at {:.2} tok/s in VRAM Hot Arena (RTX 4050).",
                 summary.mean_decode_tok_s
             ),
-            recommendation: "Physical GPU throughput is optimal. Hardware latency is within expected bounds.".to_string(),
+            recommendation:
+                "Physical GPU throughput is optimal. Hardware latency is within expected bounds."
+                    .to_string(),
         });
     } else if summary.mean_decode_tok_s > 0.0 && summary.mean_decode_tok_s < 30.0 {
         findings.push(DiagnosticFinding {
@@ -343,7 +350,14 @@ pub fn render_audit_report(records: &[InferenceAuditRecord], tail: Option<usize>
 
         println!(
             "  {:<8} {:<10} {:>11} {:>6} {:>8} {:>8} {:<8} {:<8}",
-            stream_str, model_short, in_str, r.completion_tokens, prefill_str, decode_str, finish_str, tools_str
+            stream_str,
+            model_short,
+            in_str,
+            r.completion_tokens,
+            prefill_str,
+            decode_str,
+            finish_str,
+            tools_str
         );
         println!("    Output: \"{}\"", r.sample_output);
         println!("  {:-<74}", "");
@@ -352,16 +366,53 @@ pub fn render_audit_report(records: &[InferenceAuditRecord], tail: Option<usize>
     println!("\n══════════════════════════════════════════════════════════════════════════════");
     println!("  AGGREGATED STATISTICAL METRICS");
     println!("══════════════════════════════════════════════════════════════════════════════");
-    println!("  * Total Requests Audited:       {}", summary.total_requests);
-    println!("  * Streaming vs Non-Streaming:   {} / {}", summary.streaming_requests, summary.non_streaming_requests);
-    println!("  * Prematurely Truncated Turns:  {} ({:.1}%)", summary.truncated_requests, (summary.truncated_requests as f64 / summary.total_requests as f64) * 100.0);
-    println!("  * Prompt Tokens (Mean / Max):   {:.1} / {}", summary.mean_prompt_tokens, summary.max_prompt_tokens);
-    println!("  * Prefix KV-Cache Efficiency:   {:.1}% hit avg ({} tokens reused)", summary.mean_cache_hit_pct, summary.sum_cached_prompt_tokens);
-    println!("  * Output Tokens (Mean / Max):   {:.1} / {}", summary.mean_completion_tokens, summary.max_completion_tokens);
-    println!("  * Prefill Latency (Mean / Max): {:.2} ms / {:.2} ms", summary.mean_prefill_ms, summary.max_prefill_ms);
-    println!("  * Time To First Token (Mean):   {:.2} ms", summary.mean_ttft_ms);
-    println!("  * Decode Speed (Mean / Max):    {:.2} tok/s / {:.2} tok/s", summary.mean_decode_tok_s, summary.max_decode_tok_s);
-    println!("  * Tool Invocations Triggered:   {}/{} requests ({:.1}%)", summary.tool_emitted_requests, summary.tool_attempted_requests, if summary.tool_attempted_requests > 0 { (summary.tool_emitted_requests as f64 / summary.tool_attempted_requests as f64) * 100.0 } else { 0.0 });
+    println!(
+        "  * Total Requests Audited:       {}",
+        summary.total_requests
+    );
+    println!(
+        "  * Streaming vs Non-Streaming:   {} / {}",
+        summary.streaming_requests, summary.non_streaming_requests
+    );
+    println!(
+        "  * Prematurely Truncated Turns:  {} ({:.1}%)",
+        summary.truncated_requests,
+        (summary.truncated_requests as f64 / summary.total_requests as f64) * 100.0
+    );
+    println!(
+        "  * Prompt Tokens (Mean / Max):   {:.1} / {}",
+        summary.mean_prompt_tokens, summary.max_prompt_tokens
+    );
+    println!(
+        "  * Prefix KV-Cache Efficiency:   {:.1}% hit avg ({} tokens reused)",
+        summary.mean_cache_hit_pct, summary.sum_cached_prompt_tokens
+    );
+    println!(
+        "  * Output Tokens (Mean / Max):   {:.1} / {}",
+        summary.mean_completion_tokens, summary.max_completion_tokens
+    );
+    println!(
+        "  * Prefill Latency (Mean / Max): {:.2} ms / {:.2} ms",
+        summary.mean_prefill_ms, summary.max_prefill_ms
+    );
+    println!(
+        "  * Time To First Token (Mean):   {:.2} ms",
+        summary.mean_ttft_ms
+    );
+    println!(
+        "  * Decode Speed (Mean / Max):    {:.2} tok/s / {:.2} tok/s",
+        summary.mean_decode_tok_s, summary.max_decode_tok_s
+    );
+    println!(
+        "  * Tool Invocations Triggered:   {}/{} requests ({:.1}%)",
+        summary.tool_emitted_requests,
+        summary.tool_attempted_requests,
+        if summary.tool_attempted_requests > 0 {
+            (summary.tool_emitted_requests as f64 / summary.tool_attempted_requests as f64) * 100.0
+        } else {
+            0.0
+        }
+    );
     println!("══════════════════════════════════════════════════════════════════════════════\n");
 
     let findings = run_diagnostics(records);

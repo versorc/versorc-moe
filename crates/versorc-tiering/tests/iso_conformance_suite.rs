@@ -64,7 +64,10 @@ fn test_guard_04_discrete_gpu_vram_probe_no_mock() {
                 budget.device_name
             );
             assert!(budget.total_device_local_bytes >= 4 * 1024 * 1024 * 1024);
-            assert_eq!(budget.tier0_budget_bytes, (budget.heap_budget_bytes as f64 * 0.75) as u64);
+            assert_eq!(
+                budget.tier0_budget_bytes,
+                (budget.heap_budget_bytes as f64 * 0.75) as u64
+            );
         }
         Err(e) => {
             panic!("Vulkan discrete GPU probe failed: {}", e);
@@ -81,7 +84,12 @@ fn test_arena_01_thp_dram_arena_and_cache_buffers() {
     // 1. CacheLineBuffer alignment
     let cbuf = alloc_cache_aligned_f32(2048);
     let addr = cbuf.as_ptr() as usize;
-    assert_eq!(addr % 64, 0, "buffer not 64-byte cache-line aligned: 0x{:x}", addr);
+    assert_eq!(
+        addr % 64,
+        0,
+        "buffer not 64-byte cache-line aligned: 0x{:x}",
+        addr
+    );
 
     // 2. Anonymous THP Arena
     let arena = ThpDramArena::new(4 * 1024 * 1024).expect("allocate 4 MiB THP arena");
@@ -149,7 +157,9 @@ fn test_cool_01_monotonic_thermal_cooling_cascade() {
 
     // Step tick 2: half_life reached -> exp1 cools VramHot -> DramWarm
     let trans = gov.advance_tick(&[shared]);
-    assert!(trans.iter().any(|t| t.id == exp1 && t.from == MemoryTier::VramHot && t.to == MemoryTier::DramWarm));
+    assert!(trans
+        .iter()
+        .any(|t| t.id == exp1 && t.from == MemoryTier::VramHot && t.to == MemoryTier::DramWarm));
     assert_eq!(gov.get_entry(&exp1).unwrap().tier, MemoryTier::DramWarm);
     // Shared expert is pinned: never cools down
     assert_eq!(gov.get_entry(&shared).unwrap().tier, MemoryTier::VramHot);
@@ -157,7 +167,9 @@ fn test_cool_01_monotonic_thermal_cooling_cascade() {
     // Step tick 3 & 4: exp1 cools DramWarm -> ZramCool
     gov.advance_tick(&[shared]);
     let trans4 = gov.advance_tick(&[shared]);
-    assert!(trans4.iter().any(|t| t.id == exp1 && t.to == MemoryTier::ZramCool));
+    assert!(trans4
+        .iter()
+        .any(|t| t.id == exp1 && t.to == MemoryTier::ZramCool));
     assert_eq!(gov.get_entry(&exp1).unwrap().tier, MemoryTier::ZramCool);
 }
 
@@ -205,7 +217,12 @@ fn test_quota_01_lock_free_community_quota_contention() {
                 for i in 0..iterations {
                     let req = ((i % 5) + 1) * 1024 * 1024; // 1 to 5 MiB
                     if let Some(_lease) = q.try_acquire(req) {
-                        assert!(q.used() <= q.limit(), "quota ceiling breached: {} > {}", q.used(), q.limit());
+                        assert!(
+                            q.used() <= q.limit(),
+                            "quota ceiling breached: {} > {}",
+                            q.used(),
+                            q.limit()
+                        );
                         // Lease dropped here
                     }
                 }
@@ -244,11 +261,19 @@ impl TierBackend for MockTierBackend {
         Ok(())
     }
     fn prefetch_async(&self, _ids: &[BlockId]) {}
-    fn submit_batch(&self, _x: &[f32], items: &[(BlockId, f32)]) -> Result<DispatchTicket, TierError> {
+    fn submit_batch(
+        &self,
+        _x: &[f32],
+        items: &[(BlockId, f32)],
+    ) -> Result<DispatchTicket, TierError> {
         self.submit_count.fetch_add(items.len(), Ordering::Relaxed);
         Ok(DispatchTicket(1))
     }
-    fn wait_and_accumulate(&self, _ticket: DispatchTicket, out: &mut [f32]) -> Result<(), TierError> {
+    fn wait_and_accumulate(
+        &self,
+        _ticket: DispatchTicket,
+        out: &mut [f32],
+    ) -> Result<(), TierError> {
         // Each mock backend contributes 1.0 to all coordinates
         for v in out.iter_mut() {
             *v += 1.0;
@@ -285,8 +310,16 @@ fn test_tick_01_universal_tick_multi_tier_aggregation() {
 
     let x = [1.0f32; 8];
     let routed = vec![
-        (BlockId::new(0, 1, BlockKind::RoutedExpert), 0.5, BackendId(0)),
-        (BlockId::new(0, 2, BlockKind::RoutedExpert), 0.5, BackendId(1)),
+        (
+            BlockId::new(0, 1, BlockKind::RoutedExpert),
+            0.5,
+            BackendId(0),
+        ),
+        (
+            BlockId::new(0, 2, BlockKind::RoutedExpert),
+            0.5,
+            BackendId(1),
+        ),
     ];
     let mut out = [0.0f32; 8];
 
@@ -324,7 +357,7 @@ fn test_step_1_cache_topology_and_dynamic_tick_horizon() {
     assert_eq!(topo.line_size_bytes, 64);
 
     let l2_tile = topo.optimal_l2_tile_rows(2048, 1);
-    assert!(l2_tile >= 32 && l2_tile <= 512);
+    assert!((32..=512).contains(&l2_tile));
 
     // Dynamic tick horizon bounds
     let latencies = [50_000, 200_000, 600_000, 1_400_000, 15_000_000]; // ns
@@ -375,7 +408,12 @@ fn test_step_2_slot_scratchpad_pool_parallel_execution() {
     assert!(res.is_ok(), "parallel execution failed");
     // Expected sum: 0.25*1 + 0.50*2 + 0.75*3 + 1.00*4 + 0.10*5 + 0.20*6 = 0.25 + 1.0 + 2.25 + 4.0 + 0.5 + 1.2 = 9.20
     let expected = 0.25 * 1.0 + 0.50 * 2.0 + 0.75 * 3.0 + 1.00 * 4.0 + 0.10 * 5.0 + 0.20 * 6.0;
-    assert!((out[0] - expected).abs() < 1e-4, "got {} expected {}", out[0], expected);
+    assert!(
+        (out[0] - expected).abs() < 1e-4,
+        "got {} expected {}",
+        out[0],
+        expected
+    );
     assert!((out[2047] - expected).abs() < 1e-4);
 }
 
@@ -400,12 +438,16 @@ fn test_step_3_physical_tier_store_lz4_and_moka() {
     };
 
     // 1. Ingest into Tier 2 (LZ4 compressed RAM)
-    store.ingest_block(desc, &raw_payload, MemoryTier::ZramCool).expect("ingest");
+    store
+        .ingest_block(desc, &raw_payload, MemoryTier::ZramCool)
+        .expect("ingest");
     assert_eq!(store.zram_compressed_blocks(), 1);
 
     // 2. Read expert with on-the-fly LZ4 decompression
     let mut read_buf = vec![0u8; 16 * 1024];
-    let n_read = store.read_expert(block_id, &mut read_buf).expect("read expert");
+    let n_read = store
+        .read_expert(block_id, &mut read_buf)
+        .expect("read expert");
     assert_eq!(n_read, 16 * 1024);
     assert_eq!(read_buf, raw_payload);
 
@@ -441,7 +483,10 @@ fn test_step_4_dual_vulkan_gpu_probe_no_mock() {
             i.shared_uma_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             i.tier_uma_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
-        assert!(i.device_name.to_lowercase().contains("amd") || i.device_name.to_lowercase().contains("radeon"));
+        assert!(
+            i.device_name.to_lowercase().contains("amd")
+                || i.device_name.to_lowercase().contains("radeon")
+        );
     } else {
         println!("Note: Integrated GPU not exposed via Vulkan loader on this session");
     }
@@ -488,7 +533,10 @@ fn test_telemetry_01_physical_kernel_memory_probe() {
         host.available_dram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         host.zram_disksize_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
-    assert!(host.total_dram_bytes >= 8 * 1024 * 1024 * 1024, "Total DRAM must be >= 8 GiB on this host");
+    assert!(
+        host.total_dram_bytes >= 8 * 1024 * 1024 * 1024,
+        "Total DRAM must be >= 8 GiB on this host"
+    );
     assert!(host.available_dram_bytes > 0, "Available DRAM must be > 0");
 
     let budgets = DeviceTierBudgets::from_physical_telemetry(0.75, 1_220_000_000);

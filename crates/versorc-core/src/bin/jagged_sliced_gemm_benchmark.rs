@@ -21,11 +21,23 @@ fn main() {
     println!("-------------------------------------------------------------------------------");
     println!("BCSR MATHEMATICAL ENGINE CONFIGURATION");
     println!("-------------------------------------------------------------------------------");
-    println!("    - Layers Assigned to CPU:         {} layers", CPU_LAYERS);
+    println!(
+        "    - Layers Assigned to CPU:         {} layers",
+        CPU_LAYERS
+    );
     println!("    - Hidden Dimension (d_model):     {} elements", D_MODEL);
-    println!("    - Active FFN Neurons per Layer:   {} neurons (~22% sparse activation)", ACTIVE_NEURONS_PER_LAYER);
-    println!("    - BCSR Block Dimension:           {} columns (AVX2-aligned)", BCSR_BLOCK_COLS);
-    println!("    - Contiguous Blocks per Row:      {} blocks of 256 elements", BLOCKS_PER_ROW);
+    println!(
+        "    - Active FFN Neurons per Layer:   {} neurons (~22% sparse activation)",
+        ACTIVE_NEURONS_PER_LAYER
+    );
+    println!(
+        "    - BCSR Block Dimension:           {} columns (AVX2-aligned)",
+        BCSR_BLOCK_COLS
+    );
+    println!(
+        "    - Contiguous Blocks per Row:      {} blocks of 256 elements",
+        BLOCKS_PER_ROW
+    );
 
     let dense_ffn_layer_bytes = 3 * D_MODEL * 13824 / 2; // 3 matrices in 4-bit
     let dense_total_bytes = CPU_LAYERS * dense_ffn_layer_bytes;
@@ -34,9 +46,18 @@ fn main() {
     let sparse_total_bytes = CPU_LAYERS * sparse_bytes_per_layer;
     let sparse_total_mb = (sparse_total_bytes as f64) / (1024.0 * 1024.0);
 
-    println!("    - Traditional Dense Traffic:      {:.2} MB / token", dense_total_bytes as f64 / 1e6);
-    println!("    - Elastic Jagged BCSR Traffic:    {:.2} MB / token", sparse_total_mb);
-    println!("    - DDR5 Bus Traffic Reduction:     {:.1}%\n", (1.0 - (sparse_total_bytes as f64 / dense_total_bytes as f64)) * 100.0);
+    println!(
+        "    - Traditional Dense Traffic:      {:.2} MB / token",
+        dense_total_bytes as f64 / 1e6
+    );
+    println!(
+        "    - Elastic Jagged BCSR Traffic:    {:.2} MB / token",
+        sparse_total_mb
+    );
+    println!(
+        "    - DDR5 Bus Traffic Reduction:     {:.1}%\n",
+        (1.0 - (sparse_total_bytes as f64 / dense_total_bytes as f64)) * 100.0
+    );
 
     let mut activation_vector = [0.0f32; BCSR_BLOCK_COLS];
     let mut weight_block = [0.0f32; BCSR_BLOCK_COLS];
@@ -77,10 +98,22 @@ fn main() {
     let gflops = (dots_per_sec * 512.0) / 1e9; // 256 mults + 256 adds = 512 FLOPs per block
 
     println!("    - Evaluated Tokens:               {}", TOKENS_BENCH);
-    println!("    - Total Execution Time:           {:.2} ms", total_time_ms);
-    println!("    - CPU Latency per Token:          {:.2} ms/token", ms_per_token);
-    println!("    - AVX2 Kernel Throughput:         {:.2} GFLOPS on Zen 4 CPU", gflops);
-    println!("    - Dot Products / Second:          {:.1} million", dots_per_sec / 1e6);
+    println!(
+        "    - Total Execution Time:           {:.2} ms",
+        total_time_ms
+    );
+    println!(
+        "    - CPU Latency per Token:          {:.2} ms/token",
+        ms_per_token
+    );
+    println!(
+        "    - AVX2 Kernel Throughput:         {:.2} GFLOPS on Zen 4 CPU",
+        gflops
+    );
+    println!(
+        "    - Dot Products / Second:          {:.1} million",
+        dots_per_sec / 1e6
+    );
     println!("    [PASS] Token processing latency meets target operational budget.\n");
 
     println!("-------------------------------------------------------------------------------");

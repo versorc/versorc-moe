@@ -36,8 +36,13 @@ pub trait TierBackend: Send + Sync {
     fn load_verified(&mut self, desc: &BlockDescriptor, raw: &[u8]) -> Result<(), TierError>;
     fn evict(&mut self, id: BlockId) -> Result<(), TierError>;
     fn prefetch_async(&self, ids: &[BlockId]);
-    fn submit_batch(&self, x: &[f32], items: &[(BlockId, f32)]) -> Result<DispatchTicket, TierError>;
-    fn wait_and_accumulate(&self, ticket: DispatchTicket, out: &mut [f32]) -> Result<(), TierError>;
+    fn submit_batch(
+        &self,
+        x: &[f32],
+        items: &[(BlockId, f32)],
+    ) -> Result<DispatchTicket, TierError>;
+    fn wait_and_accumulate(&self, ticket: DispatchTicket, out: &mut [f32])
+        -> Result<(), TierError>;
 
     /// Waits for completion bounded by an ISO 26262 watchdog deadline.
     fn wait_and_accumulate_deadline(
@@ -158,9 +163,10 @@ impl UniversalTickCoordinator {
                     weight, block_id
                 )));
             }
-            let backend = self.backends.get(&bid).ok_or_else(|| {
-                TierError::DeviceFault(format!("unregistered backend {:?}", bid))
-            })?;
+            let backend = self
+                .backends
+                .get(&bid)
+                .ok_or_else(|| TierError::DeviceFault(format!("unregistered backend {:?}", bid)))?;
             let t = backend.tier();
             if t > pacing_tier {
                 pacing_tier = t;

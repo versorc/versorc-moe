@@ -39,7 +39,9 @@ fn lcg_vector(dim: usize, seed: u64) -> Vec<f32> {
     let mut s = seed;
     (0..dim)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5) * 2.0
         })
         .collect()
@@ -52,7 +54,10 @@ fn test_distributed_moe_cluster_parity() {
         return;
     };
 
-    println!("[Cluster Audit] Loading model for distributed audit: {}", model_path);
+    println!(
+        "[Cluster Audit] Loading model for distributed audit: {}",
+        model_path
+    );
     let reader = Arc::new(GgufMmapTensorReader::open(model_path).expect("open model"));
     let shape = MoeShape::from_reader(&reader).expect("MoE shape");
 
@@ -68,11 +73,7 @@ fn test_distributed_moe_cluster_parity() {
 
     // 2. Spawn Remote Worker Node (Worker 1 hosts upper half of experts)
     let half_point = shape.n_experts / 2;
-    let worker_server = MoeWorkerServer::new(
-        reader.clone(),
-        shape,
-        worker_addr,
-    );
+    let worker_server = MoeWorkerServer::new(reader.clone(), shape, worker_addr);
     let shutdown = worker_server.shutdown.clone();
     let worker_handle = worker_server.spawn_background();
 
@@ -82,7 +83,10 @@ fn test_distributed_moe_cluster_parity() {
     // 3. Define Shard Map:
     // Experts 0..half_point => Local CPU
     // Experts half_point..n_experts => Remote TCP Worker
-    let spec = format!("0..{} = local, {}..{} = {}", half_point, half_point, shape.n_experts, worker_addr);
+    let spec = format!(
+        "0..{} = local, {}..{} = {}",
+        half_point, half_point, shape.n_experts, worker_addr
+    );
     println!("[Cluster Audit] Sharding specification: '{}'", spec);
 
     let shard_map = ExpertShardMap::parse_spec(&spec, shape.n_layers, shape.n_experts)
@@ -92,7 +96,9 @@ fn test_distributed_moe_cluster_parity() {
     assert_eq!(shard_map.host_of(target_layer, 0), &ExpertHost::LocalCpu);
     assert_eq!(
         shard_map.host_of(target_layer, half_point),
-        &ExpertHost::RemoteTcp { endpoint: worker_addr }
+        &ExpertHost::RemoteTcp {
+            endpoint: worker_addr
+        }
     );
 
     // 4. Synthesize input activation vector
@@ -102,10 +108,7 @@ fn test_distributed_moe_cluster_parity() {
     // e.g. Expert 2 (local) and Expert (half_point + 1) (remote worker)
     let local_expert = 2.min(half_point - 1);
     let remote_expert = (half_point + 1).min(shape.n_experts - 1);
-    let selected = vec![
-        (local_expert, 0.42857f32),
-        (remote_expert, 0.57143f32),
-    ];
+    let selected = vec![(local_expert, 0.42857f32), (remote_expert, 0.57143f32)];
     println!(
         "[Cluster Audit] Selected test experts: #{} (Local, weight 0.42857) + #{} (Remote TCP Worker {}, weight 0.57143)",
         local_expert, remote_expert, worker_addr
@@ -132,11 +135,7 @@ fn test_distributed_moe_cluster_parity() {
     }
 
     // 7. Compute via Parallel Distributed Dispatcher
-    let mut dispatcher = ParallelDistributedMoEDispatcher::new(
-        reader.clone(),
-        shape,
-        shard_map,
-    );
+    let mut dispatcher = ParallelDistributedMoEDispatcher::new(reader.clone(), shape, shard_map);
 
     let mut cluster_out = vec![0.0f32; shape.d_model];
     let t0 = Instant::now();
@@ -154,8 +153,14 @@ fn test_distributed_moe_cluster_parity() {
         }
     }
 
-    println!("[Cluster Audit] Maximum absolute difference: {:.9e}", max_abs_diff);
-    println!("[Cluster Audit] Cluster dispatch roundtrip time: {:.2} ms", elapsed.as_secs_f64() * 1000.0);
+    println!(
+        "[Cluster Audit] Maximum absolute difference: {:.9e}",
+        max_abs_diff
+    );
+    println!(
+        "[Cluster Audit] Cluster dispatch roundtrip time: {:.2} ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
 
     // Wire round-trip over TCP float32 representation must be bit-identical
     assert!(
@@ -167,7 +172,10 @@ fn test_distributed_moe_cluster_parity() {
     // Output must be non-zero and finite
     let norm: f32 = cluster_out.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!(norm > 1e-3, "Cluster output norm too small: {}", norm);
-    assert!(cluster_out.iter().all(|v| v.is_finite()), "Non-finite output detected");
+    assert!(
+        cluster_out.iter().all(|v| v.is_finite()),
+        "Non-finite output detected"
+    );
 
     // 9. Clean shutdown of worker thread
     shutdown.store(true, Ordering::Relaxed);
@@ -194,18 +202,17 @@ fn test_deepseek_model_distributed_forward_token() {
     let worker_addr: SocketAddr = probe.local_addr().expect("local addr");
     drop(probe);
 
-    let worker_server = MoeWorkerServer::new(
-        reader.clone(),
-        shape,
-        worker_addr,
-    );
+    let worker_server = MoeWorkerServer::new(reader.clone(), shape, worker_addr);
     let shutdown = worker_server.shutdown.clone();
     let worker_handle = worker_server.spawn_background();
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     // Shard upper half to remote worker
     let half_point = shape.n_experts / 2;
-    let spec = format!("0..{} = local, {}..{} = {}", half_point, half_point, shape.n_experts, worker_addr);
+    let spec = format!(
+        "0..{} = local, {}..{} = {}",
+        half_point, half_point, shape.n_experts, worker_addr
+    );
     let shard_map = ExpertShardMap::parse_spec(&spec, shape.n_layers, shape.n_experts)
         .expect("parse shard map");
 
@@ -230,7 +237,10 @@ fn test_deepseek_model_distributed_forward_token() {
     );
 
     assert_eq!(model.logits.len(), model.cfg.vocab);
-    assert!(model.logits.iter().all(|v| v.is_finite()), "Logits must be finite");
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "Logits must be finite"
+    );
     let l_norm: f32 = model.logits.iter().map(|v| v * v).sum::<f32>().sqrt();
     assert!(l_norm > 1.0, "Logits norm too small: {}", l_norm);
 

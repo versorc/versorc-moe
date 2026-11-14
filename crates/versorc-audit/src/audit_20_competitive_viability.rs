@@ -258,7 +258,10 @@ impl ActivePowerSampler {
             .ok()?;
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
-            txt.trim().lines().next().and_then(|l| l.parse::<f64>().ok())
+            txt.trim()
+                .lines()
+                .next()
+                .and_then(|l| l.parse::<f64>().ok())
         } else {
             None
         }
@@ -481,7 +484,9 @@ fn run_vulkan_cross_vendor_portability_probe() -> Result<VulkanPortabilityResult
     let mut coordinator = HeterogeneousMoECoordinator::init(0.75, d_model, 4, 16)?;
     coordinator.tag_table = dop_table;
 
-    let x: Vec<f32> = (0..d_model).map(|i| ((i as f32) * 0.013).sin() * 0.5).collect();
+    let x: Vec<f32> = (0..d_model)
+        .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        .collect();
     let w0: Vec<f32> = (0..d_model * d_model)
         .map(|i| ((i as f32) * 0.0071).cos() * 0.001)
         .collect();
@@ -526,7 +531,8 @@ fn run_vulkan_cross_vendor_portability_probe() -> Result<VulkanPortabilityResult
         max_cpu_err = max_cpu_err.max((coordinator.vault.cpu_lane[r] - ref_cpu[r]).abs());
     }
 
-    let parity_ok = max_dgpu_err < 1e-4 && max_igpu_err < 1e-4 && max_cpu_err < 1e-4 && !cuda_linked;
+    let parity_ok =
+        max_dgpu_err < 1e-4 && max_igpu_err < 1e-4 && max_cpu_err < 1e-4 && !cuda_linked;
 
     Ok(VulkanPortabilityResult {
         api_standard: "Vulkan 1.3 + Khronos SPIR-V (100% Vendor-Agnostic, Zero CUDA)".to_string(),
@@ -631,9 +637,13 @@ pub fn run_viability_benchmark(
         return Err(format!("Model path does not exist: {}", model_path));
     }
 
-    println!("\n\x1b[38;2;0;225;255m[AUDIT 20] INITIATING 9-STAGE COMPETITIVE VIABILITY BATTERY\x1b[0m");
+    println!(
+        "\n\x1b[38;2;0;225;255m[AUDIT 20] INITIATING 9-STAGE COMPETITIVE VIABILITY BATTERY\x1b[0m"
+    );
     println!("  Model Target: {}", model_path);
-    println!("  Compute API:  Vulkan 1.3 + Khronos SPIR-V (Vendor-Agnostic: NVIDIA / AMD / Intel / ARM)");
+    println!(
+        "  Compute API:  Vulkan 1.3 + Khronos SPIR-V (Vendor-Agnostic: NVIDIA / AMD / Intel / ARM)"
+    );
 
     // Acquire mutual exclusion guard for GPU hardware
     let _gpu_guard = crate::GpuTestGuard::acquire();
@@ -641,7 +651,9 @@ pub fn run_viability_benchmark(
     // ------------------------------------------------------------------------
     // Stage 1: Cross-Vendor Vulkan 1.3 Portability & Multi-Device SPIR-V Probe
     // ------------------------------------------------------------------------
-    println!("  [1/9] Auditing Cross-Vendor Vulkan 1.3 Portability & Multi-GPU SPIR-V Execution...");
+    println!(
+        "  [1/9] Auditing Cross-Vendor Vulkan 1.3 Portability & Multi-GPU SPIR-V Execution..."
+    );
     let vulkan_portability = run_vulkan_cross_vendor_portability_probe()?;
     println!(
         "        API Standard:      {} (libvulkan={}, cudart={})",
@@ -835,19 +847,17 @@ pub fn run_viability_benchmark(
 
     let sampling_params = SamplingParams::new(0.0, 0.0, 1.1);
     let mut curr_token = encoded_tokens.last().copied().unwrap_or(1);
-    let mut pos = 0;
 
     let (_minflt_decode_start, majflt_decode_start) = read_proc_page_faults();
     let t_decode_start = Instant::now();
     for step in 0..num_gen {
         let t_step = Instant::now();
         let next_tok = model
-            .step_generate(curr_token, pos, &sampling_params, 0.5)
+            .step_generate(curr_token, step, &sampling_params, 0.5)
             .map_err(|e| format!("Step generate failed at step {}: {}", step, e))?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
         itl_latencies.push(step_ms);
         curr_token = next_tok;
-        pos += 1;
     }
     let total_decode_ms = t_decode_start.elapsed().as_secs_f64() * 1000.0;
     let (_minflt_decode_end, majflt_decode_end) = read_proc_page_faults();

@@ -14,10 +14,9 @@ use std::time::Instant;
 use versorc_core::gguf::f32_to_f16_bits;
 use versorc_core::gguf::vrc_asym64::quantize_asym64_refined;
 use versorc_core::vrc::{
-    VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousModel,
-    VrcAutonomousWriter, VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload,
-    VrcMoeLayerPayload, VrcTokenizerHeader, VRC_EXPERT_FORMAT_ASYM64,
-    VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_FP16,
+    VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousModel, VrcAutonomousWriter,
+    VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload,
+    VrcTokenizerHeader, VRC_EXPERT_FORMAT_ASYM64, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_FP16,
 };
 use versorc_runtime::deepseek::DeepSeekModel;
 use versorc_runtime::qwen3next::Qwen3NextModel;
@@ -214,8 +213,15 @@ fn test_vrc_autonomous_container_validation_and_cold_start() {
     let t_mmap = Instant::now();
     let vrc = VrcAutonomousModel::open(&path).expect("Must open .vrc v6 autonomous container");
     let mmap_us = t_mmap.elapsed().as_micros();
-    println!("  [AUDIT] VrcAutonomousModel::open pure mmap latency: {} µs", mmap_us);
-    assert!(mmap_us < 5000, "Pure .vrc v6 mmap opening must be < 5000 µs (got {} µs)", mmap_us);
+    println!(
+        "  [AUDIT] VrcAutonomousModel::open pure mmap latency: {} µs",
+        mmap_us
+    );
+    assert!(
+        mmap_us < 5000,
+        "Pure .vrc v6 mmap opening must be < 5000 µs (got {} µs)",
+        mmap_us
+    );
 
     assert_eq!(&vrc.header.magic, b"VRC6");
     assert_eq!(vrc.header.version, 6);
@@ -242,21 +248,41 @@ fn test_vrc_autonomous_container_validation_and_cold_start() {
     let model = DeepSeekModel::open_autonomous(path.to_str().unwrap(), 128, false)
         .expect("Must open DeepSeekModel autonomously");
     let cold_start_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  [AUDIT] DeepSeekModel::open_autonomous cold-start latency: {:.3} ms", cold_start_ms);
-    assert!(cold_start_ms < 6000.0, "Cold start latency must be < 6000.0 ms (got {:.3} ms)", cold_start_ms);
+    println!(
+        "  [AUDIT] DeepSeekModel::open_autonomous cold-start latency: {:.3} ms",
+        cold_start_ms
+    );
+    assert!(
+        cold_start_ms < 6000.0,
+        "Cold start latency must be < 6000.0 ms (got {:.3} ms)",
+        cold_start_ms
+    );
 
     // 3b. Warm Model Instantiation (< 600.0 ms gate)
     let t_warm = Instant::now();
     let warm_model = DeepSeekModel::open_autonomous(path.to_str().unwrap(), 128, false)
         .expect("Must open warm DeepSeekModel autonomously");
     let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-    println!("  [AUDIT] DeepSeekModel::open_autonomous warm instantiation latency: {:.3} ms", warm_ms);
-    assert!(warm_ms < 600.0, "Warm model instantiation must be < 600.0 ms (got {:.3} ms)", warm_ms);
+    println!(
+        "  [AUDIT] DeepSeekModel::open_autonomous warm instantiation latency: {:.3} ms",
+        warm_ms
+    );
+    assert!(
+        warm_ms < 600.0,
+        "Warm model instantiation must be < 600.0 ms (got {:.3} ms)",
+        warm_ms
+    );
     drop(warm_model);
 
     // 4. Zero GGUF Reader Check
-    assert!(model.reader.tensors.is_empty(), "GGUF tensor map must be completely empty");
-    assert!(model.vrc_autonomous.is_some(), "Autonomous VRC model must be active");
+    assert!(
+        model.reader.tensors.is_empty(),
+        "GGUF tensor map must be completely empty"
+    );
+    assert!(
+        model.vrc_autonomous.is_some(),
+        "Autonomous VRC model must be active"
+    );
 
     let _ = std::fs::remove_file(path);
 }
@@ -275,16 +301,28 @@ fn test_vrc_autonomous_deepseek_forward_execution() {
     model.forward(1, 0).expect("Forward step 0 must succeed");
 
     assert_eq!(model.logits.len(), 256);
-    assert!(model.logits.iter().all(|v| v.is_finite()), "All logits must be finite");
-    let max_logit = model.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "All logits must be finite"
+    );
+    let max_logit = model
+        .logits
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
     let min_logit = model.logits.iter().cloned().fold(f32::INFINITY, f32::min);
-    println!("  [AUDIT] Step 0 DeepSeek Logits: min = {:.4}, max = {:.4}", min_logit, max_logit);
+    println!(
+        "  [AUDIT] Step 0 DeepSeek Logits: min = {:.4}, max = {:.4}",
+        min_logit, max_logit
+    );
     assert!(max_logit != min_logit, "Logits must not be uniform");
 
     // Multi-step deterministic forward rollout (8 steps)
     let mut current_token = 1u32;
     for pos in 0..8 {
-        model.forward(current_token, pos).expect("Sequential forward step must succeed");
+        model
+            .forward(current_token, pos)
+            .expect("Sequential forward step must succeed");
         assert!(model.logits.iter().all(|v| v.is_finite()));
 
         // Argmax sampling
@@ -313,30 +351,51 @@ fn test_vrc_autonomous_qwen3next_forward_execution() {
     let vrc = VrcAutonomousModel::open(&path).expect("Must open .vrc v6 autonomous container");
     let mmap_us = t_mmap.elapsed().as_micros();
     println!("  [AUDIT] Qwen3Next pure mmap latency: {} µs", mmap_us);
-    assert!(mmap_us < 5000, "Pure .vrc v6 mmap opening must be < 5000 µs (got {} µs)", mmap_us);
+    assert!(
+        mmap_us < 5000,
+        "Pure .vrc v6 mmap opening must be < 5000 µs (got {} µs)",
+        mmap_us
+    );
     drop(vrc);
 
     let t_start = Instant::now();
     let mut model = Qwen3NextModel::open_autonomous(path.to_str().unwrap(), 128)
         .expect("Must open Qwen3NextModel autonomously");
     let cold_start_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-    println!("  [AUDIT] Qwen3NextModel::open_autonomous cold-start latency: {:.3} ms", cold_start_ms);
+    println!(
+        "  [AUDIT] Qwen3NextModel::open_autonomous cold-start latency: {:.3} ms",
+        cold_start_ms
+    );
     // Cold-start gate accounts for physical Vulkan GPU pipeline probe
-    assert!(cold_start_ms < 6000.0, "Qwen3Next cold start latency must be < 6000.0 ms (got {:.3} ms)", cold_start_ms);
+    assert!(
+        cold_start_ms < 6000.0,
+        "Qwen3Next cold start latency must be < 6000.0 ms (got {:.3} ms)",
+        cold_start_ms
+    );
 
     // Warm instantiation gate (< 250.0 ms)
     let t_warm = Instant::now();
     let warm_model = Qwen3NextModel::open_autonomous(path.to_str().unwrap(), 128)
         .expect("Must open warm Qwen3NextModel autonomously");
     let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-    println!("  [AUDIT] Qwen3NextModel::open_autonomous warm instantiation latency: {:.3} ms", warm_ms);
-    assert!(warm_ms < 250.0, "Warm Qwen3Next instantiation must be < 250.0 ms (got {:.3} ms)", warm_ms);
+    println!(
+        "  [AUDIT] Qwen3NextModel::open_autonomous warm instantiation latency: {:.3} ms",
+        warm_ms
+    );
+    assert!(
+        warm_ms < 250.0,
+        "Warm Qwen3Next instantiation must be < 250.0 ms (got {:.3} ms)",
+        warm_ms
+    );
     drop(warm_model);
 
     // Forward pass
     model.forward(1, 0).expect("Forward step 0 must succeed");
     assert_eq!(model.logits.len(), 256);
-    assert!(model.logits.iter().all(|v| v.is_finite()), "All logits must be finite");
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "All logits must be finite"
+    );
 
     let _ = std::fs::remove_file(path);
 }
@@ -353,7 +412,11 @@ fn test_olmoe_real_dialogue_generation() {
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
-    println!("Model arch: {}, is_neox: {}", model.cfg.arch, model.cfg.arch == "olmoe");
+    println!(
+        "Model arch: {}, is_neox: {}",
+        model.cfg.arch,
+        model.cfg.arch == "olmoe"
+    );
 
     let prompt = "<|user|>\nHello! How are you?\n<|assistant|>\n";
     let mut tokens = model.tokenizer.encode(prompt);
@@ -365,16 +428,15 @@ fn test_olmoe_real_dialogue_generation() {
     println!("Prompt tokens ({}): {:?}", tokens.len(), tokens);
 
     let prefill_tokens = &tokens[..tokens.len() - 1];
-    let mut pos = model.prefill_at(prefill_tokens, 0).unwrap();
+    let start_pos = model.prefill_at(prefill_tokens, 0).unwrap();
     let mut curr_tok = *tokens.last().unwrap();
 
     let params = versorc_runtime::sampler::SamplingParams::new(0.0, 0.0, 1.1);
 
     let mut gen_str = String::new();
     println!("Generating response:");
-    for _ in 0..30 {
+    for pos in start_pos..(start_pos + 30) {
         let next_tok = model.step_generate(curr_tok, pos, &params, 0.5).unwrap();
-        pos += 1;
         let piece = model.tokenizer.decode(&[next_tok]);
         if piece.contains("<|endoftext|>") || piece.contains("<|user|>") {
             break;
@@ -384,7 +446,10 @@ fn test_olmoe_real_dialogue_generation() {
         curr_tok = next_tok;
     }
     println!("\nFinal Generated Text: '{}'", gen_str);
-    assert!(!gen_str.trim().is_empty(), "Generated text must not be empty");
+    assert!(
+        !gen_str.trim().is_empty(),
+        "Generated text must not be empty"
+    );
 }
 
 #[test]
@@ -401,7 +466,10 @@ fn test_olmoe_tokenizer() {
     let model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 128, false).unwrap();
     let tok = &model.tokenizer;
 
-    println!("Special tokens (first 20): {:?}", &tok.special_tokens[..20.min(tok.special_tokens.len())]);
+    println!(
+        "Special tokens (first 20): {:?}",
+        &tok.special_tokens[..20.min(tok.special_tokens.len())]
+    );
     let text = "<|user|>\nhola\n<|assistant|>\n";
     let encoded = tok.encode(text);
     println!("Encoded '{}' => {:?}", text, encoded);
@@ -424,7 +492,10 @@ fn test_olmoe_gguf_direct_forward() {
     let res = DeepSeekModel::open(p, 128, false);
     match res {
         Ok(mut m) => {
-            println!("DeepSeekModel::open GGUF succeeded: arch={}, L={}, d={}, E={}", m.cfg.arch, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_experts);
+            println!(
+                "DeepSeekModel::open GGUF succeeded: arch={}, L={}, d={}, E={}",
+                m.cfg.arch, m.cfg.n_layers, m.cfg.d_model, m.cfg.n_experts
+            );
             println!("is_neox? {}", m.cfg.arch == "olmoe");
             m.forward(50279, 0).unwrap();
             let mut top5: Vec<(usize, f32)> = m.logits.iter().cloned().enumerate().collect();
@@ -454,7 +525,11 @@ fn dump_olmoe_gguf_metadata() {
     let r = versorc_core::gguf::GgufMmapTensorReader::open(path).unwrap();
     println!("=== OLMoE GGUF METADATA KEYS ===");
     for (k, v) in &r.metadata {
-        if !k.contains("tokens") && !k.contains("merges") && !k.contains("scores") && !k.contains("token_type") {
+        if !k.contains("tokens")
+            && !k.contains("merges")
+            && !k.contains("scores")
+            && !k.contains("token_type")
+        {
             println!("META: {} => {:?}", k, v);
         }
     }
@@ -463,7 +538,9 @@ fn dump_olmoe_gguf_metadata() {
         println!("TENSOR {}: {} {:?} type={}", i, k, t.dims, t.tensor_type);
     }
 
-    if let Some(versorc_core::gguf::GgufMetadataValue::Array(tokens)) = r.metadata.get("tokenizer.ggml.tokens") {
+    if let Some(versorc_core::gguf::GgufMetadataValue::Array(tokens)) =
+        r.metadata.get("tokenizer.ggml.tokens")
+    {
         for (i, tok) in tokens.iter().enumerate() {
             if let versorc_core::gguf::GgufMetadataValue::String(s) = tok {
                 if s.contains("user") || s.contains("assistant") || s.contains("system") {
@@ -491,13 +568,21 @@ fn test_real_olmoe_vrc_autonomous_forward() {
         .expect("Must open real OLMoE .vrc container autonomously");
     let cold_start_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     // Note: When GPU VRAM arena is enabled, uploading ~1.8GB of weights via Vulkan PCIe takes a few seconds.
-    println!("  [AUDIT REAL OLMoE] DeepSeekModel::open_autonomous cold-start latency: {:.3} ms", cold_start_ms);
+    println!(
+        "  [AUDIT REAL OLMoE] DeepSeekModel::open_autonomous cold-start latency: {:.3} ms",
+        cold_start_ms
+    );
 
     // Forward pass on BOS token 50279
     let t_fwd = Instant::now();
-    model.forward(50279, 0).expect("Forward step 0 must succeed on real OLMoE");
+    model
+        .forward(50279, 0)
+        .expect("Forward step 0 must succeed on real OLMoE");
     let fwd_ms = t_fwd.elapsed().as_secs_f64() * 1000.0;
-    println!("  [AUDIT REAL OLMoE] Forward step 0 latency: {:.2} ms", fwd_ms);
+    println!(
+        "  [AUDIT REAL OLMoE] Forward step 0 latency: {:.2} ms",
+        fwd_ms
+    );
 
     let mut top5: Vec<(usize, f32)> = model.logits.iter().cloned().enumerate().collect();
     top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -508,10 +593,20 @@ fn test_real_olmoe_vrc_autonomous_forward() {
     }
 
     assert_eq!(model.logits.len(), 50304);
-    assert!(model.logits.iter().all(|v| v.is_finite()), "All logits must be finite");
-    let max_logit = model.logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        model.logits.iter().all(|v| v.is_finite()),
+        "All logits must be finite"
+    );
+    let max_logit = model
+        .logits
+        .iter()
+        .cloned()
+        .fold(f32::NEG_INFINITY, f32::max);
     let min_logit = model.logits.iter().cloned().fold(f32::INFINITY, f32::min);
-    println!("  [AUDIT REAL OLMoE] Step 0 Logits: min = {:.4}, max = {:.4}", min_logit, max_logit);
+    println!(
+        "  [AUDIT REAL OLMoE] Step 0 Logits: min = {:.4}, max = {:.4}",
+        min_logit, max_logit
+    );
     assert!(max_logit != min_logit, "Logits must not be uniform");
 }
 
@@ -548,7 +643,11 @@ fn test_real_olmoe_generation_chem_prompt() {
 
     let mut curr_tok = *all_tokens.last().unwrap();
     let mut generated = String::new();
-    println!("Starting generation from curr_tok={}: '{}'", curr_tok, model.tokenizer.decode(&[curr_tok]));
+    println!(
+        "Starting generation from curr_tok={}: '{}'",
+        curr_tok,
+        model.tokenizer.decode(&[curr_tok])
+    );
     let params = versorc_runtime::sampler::SamplingParams::new(0.2, 0.9, 1.1);
     let mut recent_tokens = all_tokens.clone();
     let mut rng_state = 0x853c49e6748fea9b_u64;
@@ -556,7 +655,9 @@ fn test_real_olmoe_generation_chem_prompt() {
     for step in 0..150 {
         model.forward(curr_tok, pos).unwrap();
         pos += 1;
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
         let next_tok = versorc_runtime::sampler::sample_token(
@@ -591,7 +692,7 @@ fn test_real_olmoe_generation_spanish_prompts() {
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
-    
+
     let test_prompts = [
         "Escribe una funcion en Rust para sumar dos numeros enteros.",
         "Explica como funciona la memoria cache en un procesador moderno.",
@@ -622,7 +723,9 @@ fn test_real_olmoe_generation_spanish_prompts() {
         for _step in 0..60 {
             model.forward(curr_tok, pos).unwrap();
             pos += 1;
-            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
             let next_tok = versorc_runtime::sampler::sample_token(
@@ -639,7 +742,11 @@ fn test_real_olmoe_generation_spanish_prompts() {
             }
             curr_tok = next_tok;
         }
-        println!("Prompt: '{}'\nResponse: '{}'\n", user_prompt, generated.trim());
+        println!(
+            "Prompt: '{}'\nResponse: '{}'\n",
+            user_prompt,
+            generated.trim()
+        );
     }
 }
 
@@ -656,7 +763,10 @@ fn test_real_olmoe_flea_prompt() {
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
     let user_prompt = "que es peligroso para las pulgas";
-    println!("\n=== Testing Flea Prompt with System Conditioning: '{}' ===", user_prompt);
+    println!(
+        "\n=== Testing Flea Prompt with System Conditioning: '{}' ===",
+        user_prompt
+    );
     let prompt = format!("<|system|>\nYou are a helpful assistant. Please answer clearly in Spanish.<|user|>\n{}\n<|assistant|>\n", user_prompt);
     let tokens = model.tokenizer.encode(&prompt);
     let mut all_tokens = tokens.clone();
@@ -680,7 +790,9 @@ fn test_real_olmoe_flea_prompt() {
     for _step in 0..120 {
         model.forward(curr_tok, pos).unwrap();
         pos += 1;
-        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
         let next_tok = versorc_runtime::sampler::sample_token(

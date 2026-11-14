@@ -83,7 +83,11 @@ unsafe fn avx2_dot_product_256_intrinsic(a_ptr: *const f32, b_ptr: *const f32) -
 /// SAXPY Outer-Product micro-kernel: y[0..256] += alpha * x[0..256]
 /// Elementary operation for sparse accumulation in CPU FFN layers
 #[inline]
-pub fn avx2_saxpy_block_256(alpha: f32, x: &[f32; BCSR_BLOCK_COLS], y: &mut [f32; BCSR_BLOCK_COLS]) {
+pub fn avx2_saxpy_block_256(
+    alpha: f32,
+    x: &[f32; BCSR_BLOCK_COLS],
+    y: &mut [f32; BCSR_BLOCK_COLS],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

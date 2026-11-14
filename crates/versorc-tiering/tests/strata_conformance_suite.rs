@@ -62,15 +62,24 @@ fn test_strata_01_nvme_cold_full_roundtrip_and_blake3_gate() {
         .demote_block(desc.id, MemoryTier::NvmeCold)
         .expect("demote to nvme");
     assert_eq!(store.get_tier(&desc.id), Some(MemoryTier::NvmeCold));
-    assert_eq!(store.zram_bytes_used(), 0, "compressed bytes must be freed from RAM");
+    assert_eq!(
+        store.zram_bytes_used(),
+        0,
+        "compressed bytes must be freed from RAM"
+    );
     assert_eq!(store.zram_compressed_blocks(), 0);
     assert_eq!(store.nvme_cold_blocks(), 1);
 
     // 4. Page-in from NVMe SSD on demand
     let mut out_buf = vec![0u8; 32 * 1024];
-    let bytes_read = store.read_expert(desc.id, &mut out_buf).expect("read from nvme");
+    let bytes_read = store
+        .read_expert(desc.id, &mut out_buf)
+        .expect("read from nvme");
     assert_eq!(bytes_read, raw.len());
-    assert_eq!(out_buf, raw, "restored expert must match bit-for-bit with 0.00e0 error");
+    assert_eq!(
+        out_buf, raw,
+        "restored expert must match bit-for-bit with 0.00e0 error"
+    );
 
     // 5. Verify promotion back to Tier 1 DRAM Warm
     assert_eq!(store.get_tier(&desc.id), Some(MemoryTier::DramWarm));
@@ -85,7 +94,7 @@ fn test_strata_01_nvme_cold_full_roundtrip_and_blake3_gate() {
 #[test]
 fn test_strata_02_strict_dual_watermark_conservation_under_expansion() {
     let dram_cap = 64 * 1024; // 64 KiB ceiling (holds exactly 2 uncompressed 32 KiB blocks)
-    let zram_cap = 2 * 1024;  // 2 KiB ceiling (holds ~5 LZ4 compressed blocks)
+    let zram_cap = 2 * 1024; // 2 KiB ceiling (holds ~5 LZ4 compressed blocks)
     let backing = Arc::new(InMemoryBackingReader::new(1024 * 1024));
 
     let store = PhysicalTierStore::with_zram_and_backing(dram_cap, zram_cap, Some(backing.clone()))
@@ -142,7 +151,9 @@ fn test_strata_02_strict_dual_watermark_conservation_under_expansion() {
     // Re-access all 16 blocks sequentially and verify bit-for-bit conservation of mass
     let mut read_buf = vec![0u8; block_size];
     for (desc, raw) in &descriptors {
-        let n = store.read_expert(desc.id, &mut read_buf).expect("read expert");
+        let n = store
+            .read_expert(desc.id, &mut read_buf)
+            .expect("read expert");
         assert_eq!(n, raw.len());
         assert_eq!(&read_buf[..n], raw.as_slice());
     }
@@ -154,11 +165,11 @@ fn test_strata_02_strict_dual_watermark_conservation_under_expansion() {
 #[test]
 fn test_strata_03_dynamic_tick_contraction_and_expansion_elasticity() {
     let latencies = [
-        25_000,    // VRAM: 25 µs
-        80_000,    // DRAM: 80 µs
-        250_000,   // zram: 250 µs
-        1_000_000, // NVMe: 1,000 µs
-        10_000_000,// P2P: 10 ms
+        25_000,     // VRAM: 25 µs
+        80_000,     // DRAM: 80 µs
+        250_000,    // zram: 250 µs
+        1_000_000,  // NVMe: 1,000 µs
+        10_000_000, // P2P: 10 ms
     ];
 
     let horizon = DynamicTickHorizon::from_model_and_budgets(
@@ -171,22 +182,42 @@ fn test_strata_03_dynamic_tick_contraction_and_expansion_elasticity() {
     assert_eq!(horizon.model_ceiling, MemoryTier::NvmeCold);
 
     // 1. Regime A: Contraction (Sticky routing hits resident VRAM/DRAM)
-    let active_contracted = [MemoryTier::VramHot, MemoryTier::DramWarm, MemoryTier::VramHot];
+    let active_contracted = [
+        MemoryTier::VramHot,
+        MemoryTier::DramWarm,
+        MemoryTier::VramHot,
+    ];
     let (tier_c, dur_c) = horizon.stage_tick_target(&active_contracted);
     assert_eq!(tier_c, MemoryTier::DramWarm);
-    assert_eq!(dur_c.as_micros(), 80, "Tick must contract to DRAM latency (80 µs)");
+    assert_eq!(
+        dur_c.as_micros(),
+        80,
+        "Tick must contract to DRAM latency (80 µs)"
+    );
 
     // 2. Regime B: Expansion (High entropy routes to sleeping expert on SSD)
-    let active_expanded = [MemoryTier::VramHot, MemoryTier::NvmeCold, MemoryTier::DramWarm];
+    let active_expanded = [
+        MemoryTier::VramHot,
+        MemoryTier::NvmeCold,
+        MemoryTier::DramWarm,
+    ];
     let (tier_e, dur_e) = horizon.stage_tick_target(&active_expanded);
     assert_eq!(tier_e, MemoryTier::NvmeCold);
-    assert_eq!(dur_e.as_micros(), 1000, "Tick must expand to NVMe SSD latency (1,000 µs)");
+    assert_eq!(
+        dur_e.as_micros(),
+        1000,
+        "Tick must expand to NVMe SSD latency (1,000 µs)"
+    );
 
     // 3. Regime C: Immediate Contraction return
     let active_hot_only = [MemoryTier::VramHot, MemoryTier::VramHot];
     let (tier_h, dur_h) = horizon.stage_tick_target(&active_hot_only);
     assert_eq!(tier_h, MemoryTier::VramHot);
-    assert_eq!(dur_h.as_micros(), 25, "Tick must instantly snap back to VRAM (25 µs)");
+    assert_eq!(
+        dur_h.as_micros(),
+        25,
+        "Tick must instantly snap back to VRAM (25 µs)"
+    );
 }
 
 // ============================================================================
@@ -195,12 +226,9 @@ fn test_strata_03_dynamic_tick_contraction_and_expansion_elasticity() {
 #[test]
 fn test_strata_04_nvme_backing_corruption_rejected_by_blake3() {
     let backing = Arc::new(InMemoryBackingReader::new(1024 * 1024));
-    let store = PhysicalTierStore::with_zram_and_backing(
-        256 * 1024,
-        256 * 1024,
-        Some(backing.clone()),
-    )
-    .expect("init store");
+    let store =
+        PhysicalTierStore::with_zram_and_backing(256 * 1024, 256 * 1024, Some(backing.clone()))
+            .expect("init store");
 
     let (desc, raw, offset) = sample_block(42, 16 * 1024, 8192);
     backing.write_range(offset, &raw);

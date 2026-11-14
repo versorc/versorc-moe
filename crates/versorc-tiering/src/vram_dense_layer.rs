@@ -7,12 +7,12 @@
 // Executes entirely inside RTX 4050 GDDR6 VRAM without intermediate CPU roundtrips.
 // ============================================================================
 
+use crate::tri_attractor::{TriAttractorPushConstants, VulkanTriAttractorPipeline};
+use crate::vram_ash::GpuDeviceContext;
+use crate::vram_kv_cache::VramKvCacheAttentionPipeline;
+use crate::vulkan_dense::VulkanDensePrimitivesPipeline;
 use ash::vk;
 use std::sync::Arc;
-use crate::vram_ash::GpuDeviceContext;
-use crate::vulkan_dense::VulkanDensePrimitivesPipeline;
-use crate::vram_kv_cache::VramKvCacheAttentionPipeline;
-use crate::tri_attractor::{TriAttractorPushConstants, VulkanTriAttractorPipeline};
 
 pub static VEC_ADD_SPV: &[u8] = include_bytes!("../shaders/vec_add.spv");
 
@@ -81,6 +81,7 @@ unsafe impl Send for VramDenseTransformerLayer {}
 unsafe impl Sync for VramDenseTransformerLayer {}
 
 impl VramDenseTransformerLayer {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         device: Arc<GpuDeviceContext>,
         dense_primitives: Arc<VulkanDensePrimitivesPipeline>,
@@ -91,32 +92,53 @@ impl VramDenseTransformerLayer {
         nkv: usize,
         head_dim: usize,
     ) -> Result<Self, String> {
-        let entry_name = std::ffi::CStr::from_bytes_with_nul(b"main\0").unwrap();
+        let entry_name = c"main";
 
         // 1. Setup VecAdd Pipeline
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(4)];
-        let pool_info = vk::DescriptorPoolCreateInfo::default().max_sets(4).pool_sizes(&pool_sizes);
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(4)
+            .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe {
-            device.device.create_descriptor_pool(&pool_info, None)
+            device
+                .device
+                .create_descriptor_pool(&pool_info, None)
                 .map_err(|e| format!("DenseLayer create_descriptor_pool: {}", e))?
         };
 
         let add_bindings = [
-            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
-            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let add_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&add_bindings);
         let vec_add_desc_layout = unsafe {
-            device.device.create_descriptor_set_layout(&add_layout_info, None)
+            device
+                .device
+                .create_descriptor_set_layout(&add_layout_info, None)
                 .map_err(|e| format!("vec_add_desc_layout: {}", e))?
         };
 
-        let add_pc_range = vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(std::mem::size_of::<VecAddPushConstants>() as u32);
-        let add_pipe_info = vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&vec_add_desc_layout)).push_constant_ranges(std::slice::from_ref(&add_pc_range));
+        let add_pc_range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(std::mem::size_of::<VecAddPushConstants>() as u32);
+        let add_pipe_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&vec_add_desc_layout))
+            .push_constant_ranges(std::slice::from_ref(&add_pc_range));
         let vec_add_pipe_layout = unsafe {
-            device.device.create_pipeline_layout(&add_pipe_info, None)
+            device
+                .device
+                .create_pipeline_layout(&add_pipe_info, None)
                 .map_err(|e| format!("vec_add_pipe_layout: {}", e))?
         };
 
@@ -124,44 +146,64 @@ impl VramDenseTransformerLayer {
             .map_err(|e| format!("VEC_ADD_SPV parse: {}", e))?;
         let add_sm_info = vk::ShaderModuleCreateInfo::default().code(&add_spv);
         let add_sm = unsafe {
-            device.device.create_shader_module(&add_sm_info, None)
+            device
+                .device
+                .create_shader_module(&add_sm_info, None)
                 .map_err(|e| format!("create_shader_module vec_add: {}", e))?
         };
-        let add_stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(add_sm).name(entry_name);
-        let pipe_create_info = vk::ComputePipelineCreateInfo::default().stage(add_stage).layout(vec_add_pipe_layout);
+        let add_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(add_sm)
+            .name(entry_name);
+        let pipe_create_info = vk::ComputePipelineCreateInfo::default()
+            .stage(add_stage)
+            .layout(vec_add_pipe_layout);
         let vec_add_pipeline = unsafe {
-            let pipes = device.device.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_create_info], None)
+            let pipes = device
+                .device
+                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_create_info], None)
                 .map_err(|(_, e)| format!("create vec_add_pipeline: {}", e))?;
             device.device.destroy_shader_module(add_sm, None);
             pipes[0]
         };
 
-        let set_alloc = vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptor_pool).set_layouts(std::slice::from_ref(&vec_add_desc_layout));
+        let set_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(std::slice::from_ref(&vec_add_desc_layout));
         let vec_add_desc_set = unsafe {
-            device.device.allocate_descriptor_sets(&set_alloc)
+            device
+                .device
+                .allocate_descriptor_sets(&set_alloc)
                 .map_err(|e| format!("allocate vec_add_desc_set: {}", e))?[0]
         };
 
         // 2. Scratch Activation Buffers
-        let (x_buf, x_mem, x_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (x_buf, x_mem, x_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let x_ptr = x_ptr_opt.ok_or_else(|| "Failed to map x_buf".to_string())?;
 
-        let (normed_buf, normed_mem, normed_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (normed_buf, normed_mem, normed_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let normed_ptr = normed_ptr_opt.ok_or_else(|| "Failed to map normed_buf".to_string())?;
 
-        let (q_buf, q_mem, q_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (q_buf, q_mem, q_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let q_ptr = q_ptr_opt.ok_or_else(|| "Failed to map q_buf".to_string())?;
 
-        let (k_buf, k_mem, k_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (k_buf, k_mem, k_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let k_ptr = k_ptr_opt.ok_or_else(|| "Failed to map k_buf".to_string())?;
 
-        let (v_buf, v_mem, v_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (v_buf, v_mem, v_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let v_ptr = v_ptr_opt.ok_or_else(|| "Failed to map v_buf".to_string())?;
 
-        let (ctx_buf, ctx_mem, ctx_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (ctx_buf, ctx_mem, ctx_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let ctx_ptr = ctx_ptr_opt.ok_or_else(|| "Failed to map ctx_buf".to_string())?;
 
-        let (proj_buf, proj_mem, proj_ptr_opt) = device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
+        let (proj_buf, proj_mem, proj_ptr_opt) =
+            device.allocate_device_local_buffer(DENSE_LAYER_VEC_CAP as u64, true)?;
         let proj_ptr = proj_ptr_opt.ok_or_else(|| "Failed to map proj_buf".to_string())?;
 
         // 3. Command Pool & Fence
@@ -169,7 +211,9 @@ impl VramDenseTransformerLayer {
             .queue_family_index(device.compute_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let command_pool = unsafe {
-            device.device.create_command_pool(&pool_info, None)
+            device
+                .device
+                .create_command_pool(&pool_info, None)
                 .map_err(|e| format!("DenseLayer create_command_pool: {}", e))?
         };
 
@@ -178,12 +222,16 @@ impl VramDenseTransformerLayer {
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
         let command_buffer = unsafe {
-            device.device.allocate_command_buffers(&cmd_alloc)
+            device
+                .device
+                .allocate_command_buffers(&cmd_alloc)
                 .map_err(|e| format!("allocate_command_buffers: {}", e))?[0]
         };
 
         let fence = unsafe {
-            device.device.create_fence(&vk::FenceCreateInfo::default(), None)
+            device
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| format!("create_fence: {}", e))?
         };
 
@@ -229,46 +277,105 @@ impl VramDenseTransformerLayer {
     }
 
     /// Dispatches residual vector accumulation `y += x` on device-local buffers.
-    pub fn dispatch_residual_add(&self, addend_buf: vk::Buffer, target_acc_buf: vk::Buffer, len: usize) -> Result<(), String> {
+    pub fn dispatch_residual_add(
+        &self,
+        addend_buf: vk::Buffer,
+        target_acc_buf: vk::Buffer,
+        len: usize,
+    ) -> Result<(), String> {
         let bytes = (len * std::mem::size_of::<f32>()) as u64;
-        let b0 = vk::DescriptorBufferInfo::default().buffer(addend_buf).offset(0).range(bytes);
-        let b1 = vk::DescriptorBufferInfo::default().buffer(target_acc_buf).offset(0).range(bytes);
+        let b0 = vk::DescriptorBufferInfo::default()
+            .buffer(addend_buf)
+            .offset(0)
+            .range(bytes);
+        let b1 = vk::DescriptorBufferInfo::default()
+            .buffer(target_acc_buf)
+            .offset(0)
+            .range(bytes);
 
         let writes = [
-            vk::WriteDescriptorSet::default().dst_set(self.vec_add_desc_set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&b0)),
-            vk::WriteDescriptorSet::default().dst_set(self.vec_add_desc_set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(std::slice::from_ref(&b1)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.vec_add_desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&b0)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.vec_add_desc_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&b1)),
         ];
 
         let pc = VecAddPushConstants {
             num_elements: len as u32,
-            _pad0: 0, _pad1: 0, _pad2: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
-        let wg_x = ((len as u32) + 63) / 64;
+        let wg_x = (len as u32).div_ceil(64);
 
         unsafe {
             self.device.device.update_descriptor_sets(&writes, &[]);
-            self.device.device.reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+            self.device
+                .device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("reset_command_buffer: {}", e))?;
 
-            let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device.device.begin_command_buffer(self.command_buffer, &begin)
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.device
+                .device
+                .begin_command_buffer(self.command_buffer, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
 
-            self.device.device.cmd_bind_pipeline(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.vec_add_pipeline);
-            self.device.device.cmd_bind_descriptor_sets(self.command_buffer, vk::PipelineBindPoint::COMPUTE, self.vec_add_pipe_layout, 0, &[self.vec_add_desc_set], &[]);
-            self.device.device.cmd_push_constants(self.command_buffer, self.vec_add_pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&pc));
-            self.device.device.cmd_dispatch(self.command_buffer, wg_x, 1, 1);
-            self.device.device.end_command_buffer(self.command_buffer).map_err(|e| format!("end_command_buffer: {}", e))?;
+            self.device.device.cmd_bind_pipeline(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.vec_add_pipeline,
+            );
+            self.device.device.cmd_bind_descriptor_sets(
+                self.command_buffer,
+                vk::PipelineBindPoint::COMPUTE,
+                self.vec_add_pipe_layout,
+                0,
+                &[self.vec_add_desc_set],
+                &[],
+            );
+            self.device.device.cmd_push_constants(
+                self.command_buffer,
+                self.vec_add_pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytemuck::bytes_of(&pc),
+            );
+            self.device
+                .device
+                .cmd_dispatch(self.command_buffer, wg_x, 1, 1);
+            self.device
+                .device
+                .end_command_buffer(self.command_buffer)
+                .map_err(|e| format!("end_command_buffer: {}", e))?;
 
-            self.device.device.reset_fences(&[self.fence]).map_err(|e| format!("reset_fences: {}", e))?;
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device.device.queue_submit(self.device.compute_queue, &[submit], self.fence).map_err(|e| format!("queue_submit: {}", e))?;
-            self.device.device.wait_for_fences(&[self.fence], true, 2_000_000_000).map_err(|e| format!("wait_for_fences: {}", e))?;
+            self.device
+                .device
+                .reset_fences(&[self.fence])
+                .map_err(|e| format!("reset_fences: {}", e))?;
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&self.command_buffer));
+            self.device
+                .device
+                .queue_submit(self.device.compute_queue, &[submit], self.fence)
+                .map_err(|e| format!("queue_submit: {}", e))?;
+            self.device
+                .device
+                .wait_for_fences(&[self.fence], true, 2_000_000_000)
+                .map_err(|e| format!("wait_for_fences: {}", e))?;
             Ok(())
         }
     }
 
     /// Complete forward evaluation of the dense transformer attention block 100% in VRAM.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_dense_attention(
         &self,
         layer_idx: usize,
@@ -304,7 +411,13 @@ impl VramDenseTransformerLayer {
         }
 
         // 2. RMSNorm in VRAM: x_buf -> normed_buf
-        self.dense_primitives.dispatch_rmsnorm_buf(self.x_buf, norm_buf, self.normed_buf, d, 1e-5)?;
+        self.dense_primitives.dispatch_rmsnorm_buf(
+            self.x_buf,
+            norm_buf,
+            self.normed_buf,
+            d,
+            1e-5,
+        )?;
 
         // 3. GEMV Q, K, V in VRAM
         let pc_q = TriAttractorPushConstants {
@@ -313,9 +426,20 @@ impl VramDenseTransformerLayer {
             quant_type,
             routing_weight: 1.0,
             out_offset: 0,
-            weights_offset_u32: 0, accumulate: 0, _pad2: 0,
+            weights_offset_u32: 0,
+            accumulate: 0,
+            _pad2: 0,
         };
-        self.tri_attractor.execute_gemv_at(w_q_buf, w_q_offset, w_q_size, self.normed_buf, x_bytes, self.q_buf, q_bytes, pc_q)?;
+        self.tri_attractor.execute_gemv_at(
+            w_q_buf,
+            w_q_offset,
+            w_q_size,
+            self.normed_buf,
+            x_bytes,
+            self.q_buf,
+            q_bytes,
+            pc_q,
+        )?;
 
         let pc_k = TriAttractorPushConstants {
             d_model: d as u32,
@@ -323,9 +447,20 @@ impl VramDenseTransformerLayer {
             quant_type,
             routing_weight: 1.0,
             out_offset: 0,
-            weights_offset_u32: 0, accumulate: 0, _pad2: 0,
+            weights_offset_u32: 0,
+            accumulate: 0,
+            _pad2: 0,
         };
-        self.tri_attractor.execute_gemv_at(w_k_buf, w_k_offset, w_k_size, self.normed_buf, x_bytes, self.k_buf, kv_bytes, pc_k)?;
+        self.tri_attractor.execute_gemv_at(
+            w_k_buf,
+            w_k_offset,
+            w_k_size,
+            self.normed_buf,
+            x_bytes,
+            self.k_buf,
+            kv_bytes,
+            pc_k,
+        )?;
 
         let pc_v = TriAttractorPushConstants {
             d_model: d as u32,
@@ -333,19 +468,46 @@ impl VramDenseTransformerLayer {
             quant_type,
             routing_weight: 1.0,
             out_offset: 0,
-            weights_offset_u32: 0, accumulate: 0, _pad2: 0,
+            weights_offset_u32: 0,
+            accumulate: 0,
+            _pad2: 0,
         };
-        self.tri_attractor.execute_gemv_at(w_v_buf, w_v_offset, w_v_size, self.normed_buf, x_bytes, self.v_buf, kv_bytes, pc_v)?;
+        self.tri_attractor.execute_gemv_at(
+            w_v_buf,
+            w_v_offset,
+            w_v_size,
+            self.normed_buf,
+            x_bytes,
+            self.v_buf,
+            kv_bytes,
+            pc_v,
+        )?;
 
         // 4. RoPE in VRAM (Q and K)
-        self.dense_primitives.dispatch_rope_buf(self.q_buf, pos, self.nh, self.head_dim, rope_theta, is_neox)?;
-        self.dense_primitives.dispatch_rope_buf(self.k_buf, pos, self.nkv, self.head_dim, rope_theta, is_neox)?;
+        self.dense_primitives.dispatch_rope_buf(
+            self.q_buf,
+            pos,
+            self.nh,
+            self.head_dim,
+            rope_theta,
+            is_neox,
+        )?;
+        self.dense_primitives.dispatch_rope_buf(
+            self.k_buf,
+            pos,
+            self.nkv,
+            self.head_dim,
+            rope_theta,
+            is_neox,
+        )?;
 
         // 5. Store K and V into VRAM KV-Cache
-        self.kv_pipeline.dispatch_store_kv_buf(layer_idx, pos, self.k_buf, self.v_buf)?;
+        self.kv_pipeline
+            .dispatch_store_kv_buf(layer_idx, pos, self.k_buf, self.v_buf)?;
 
         // 6. FlashAttention (Online Softmax) SDPA in VRAM: q_buf -> ctx_buf
-        self.kv_pipeline.dispatch_sdpa_buf(layer_idx, pos, self.q_buf, self.ctx_buf)?;
+        self.kv_pipeline
+            .dispatch_sdpa_buf(layer_idx, pos, self.q_buf, self.ctx_buf)?;
 
         // 7. GEMV Wo: ctx_buf -> proj_buf
         let pc_o = TriAttractorPushConstants {
@@ -354,9 +516,20 @@ impl VramDenseTransformerLayer {
             quant_type,
             routing_weight: 1.0,
             out_offset: 0,
-            weights_offset_u32: 0, accumulate: 0, _pad2: 0,
+            weights_offset_u32: 0,
+            accumulate: 0,
+            _pad2: 0,
         };
-        self.tri_attractor.execute_gemv_at(w_o_buf, w_o_offset, w_o_size, self.ctx_buf, q_bytes, self.proj_buf, x_bytes, pc_o)?;
+        self.tri_attractor.execute_gemv_at(
+            w_o_buf,
+            w_o_offset,
+            w_o_size,
+            self.ctx_buf,
+            q_bytes,
+            self.proj_buf,
+            x_bytes,
+            pc_o,
+        )?;
 
         // 8. Residual Add in VRAM: x_buf += proj_buf
         self.dispatch_residual_add(self.proj_buf, self.x_buf, d)?;
@@ -375,13 +548,25 @@ impl Drop for VramDenseTransformerLayer {
         unsafe {
             let _ = self.device.device.device_wait_idle();
             self.device.device.destroy_fence(self.fence, None);
-            self.device.device.free_command_buffers(self.command_pool, &[self.command_buffer]);
-            self.device.device.destroy_command_pool(self.command_pool, None);
+            self.device
+                .device
+                .free_command_buffers(self.command_pool, &[self.command_buffer]);
+            self.device
+                .device
+                .destroy_command_pool(self.command_pool, None);
 
-            self.device.device.destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device.device.destroy_pipeline(self.vec_add_pipeline, None);
-            self.device.device.destroy_pipeline_layout(self.vec_add_pipe_layout, None);
-            self.device.device.destroy_descriptor_set_layout(self.vec_add_desc_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device
+                .device
+                .destroy_pipeline(self.vec_add_pipeline, None);
+            self.device
+                .device
+                .destroy_pipeline_layout(self.vec_add_pipe_layout, None);
+            self.device
+                .device
+                .destroy_descriptor_set_layout(self.vec_add_desc_layout, None);
 
             self.device.device.unmap_memory(self.x_mem);
             self.device.device.destroy_buffer(self.x_buf, None);

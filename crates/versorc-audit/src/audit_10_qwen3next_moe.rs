@@ -88,7 +88,10 @@ pub fn resolve_qwen3next_path(explicit: Option<&str>) -> Result<PathBuf, String>
         }
     }
 
-    Err("Could not locate Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf in any model store".into())
+    Err(
+        "Could not locate Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf in any model store"
+            .into(),
+    )
 }
 
 pub fn run_qwen3next_moe_audit(
@@ -219,19 +222,73 @@ pub fn run_qwen3next_moe_audit(
 
 pub fn print_qwen3next_audit_report(r: &Qwen3NextAuditReport) {
     println!("\x1b[1m[AUDIT 10] QWEN3-NEXT 46 GB MOE MULTI-STRATA & COHERENCE BATTERY\x1b[0m");
-    println!("  * Target Model:                    {}", Path::new(&r.model_path).file_name().and_then(|s| s.to_str()).unwrap_or(&r.model_path));
+    println!(
+        "  * Target Model:                    {}",
+        Path::new(&r.model_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&r.model_path)
+    );
     println!("  * Hybrid MoE Topology:             L={} (36 Gated DeltaNet SSM + 12 GQA) | {} total experts | {} active/tok", r.total_layers, r.total_experts, r.active_experts_per_token);
-    println!("  * Zero-RAM Registration:           {:.3} s | RSS Delta: {:.2} MB | Cold Blocks: {}", r.registration_secs, r.rss_delta_mb, r.nvme_cold_blocks);
-    println!("  * Single-Token 48-Layer Forward:   {:.3} s | Logits Finite: {}", r.single_token_forward_secs, if r.logits_finite { "\x1b[32mYES\x1b[0m" } else { "\x1b[31mNO\x1b[0m" });
-    println!("  * Generated Sample ({} tokens):     {:?}", r.generated_tokens, r.generated_text);
-    println!("  * Coherence Verification:          {}", if r.coherent_output { "\x1b[32mPASS (Valid English/Python Completion)\x1b[0m" } else { "\x1b[31mFAIL (Corrupted/Incoherent Output)\x1b[0m" });
+    println!(
+        "  * Zero-RAM Registration:           {:.3} s | RSS Delta: {:.2} MB | Cold Blocks: {}",
+        r.registration_secs, r.rss_delta_mb, r.nvme_cold_blocks
+    );
+    println!(
+        "  * Single-Token 48-Layer Forward:   {:.3} s | Logits Finite: {}",
+        r.single_token_forward_secs,
+        if r.logits_finite {
+            "\x1b[32mYES\x1b[0m"
+        } else {
+            "\x1b[31mNO\x1b[0m"
+        }
+    );
+    println!(
+        "  * Generated Sample ({} tokens):     {:?}",
+        r.generated_tokens, r.generated_text
+    );
+    println!(
+        "  * Coherence Verification:          {}",
+        if r.coherent_output {
+            "\x1b[32mPASS (Valid English/Python Completion)\x1b[0m"
+        } else {
+            "\x1b[31mFAIL (Corrupted/Incoherent Output)\x1b[0m"
+        }
+    );
     println!("  * Multi-Strata Dynamic Proportions (80% Balanced Geometry):");
-    println!("    - Tier 0 VRAM Hot:               {:.1} MB budgeted | Hits: {} | Active Blocks: {}", r.budgeted_vram_mb, r.hits_vram_hot, r.vram_hot_blocks);
-    println!("    - Tier 1 DRAM Warm Hits:         {} (Arena Used: {:.2} / {:.1} MB budgeted)", r.hits_dram_warm, r.dram_used_mb, r.budgeted_dram_mb);
-    println!("    - Tier 2 ZRAM LZ4 Cool Hits:     {} (Demotions: {} | Used: {:.2} / {:.1} MB budgeted)", r.hits_zram_cool, r.demotions_to_zram, r.zram_used_mb, r.budgeted_zram_mb);
-    println!("    - Tier 3 NVMe Cold Reads:        {} (Demotions: {})", r.hits_nvme_cold, r.demotions_to_nvme);
+    println!(
+        "    - Tier 0 VRAM Hot:               {:.1} MB budgeted | Hits: {} | Active Blocks: {}",
+        r.budgeted_vram_mb, r.hits_vram_hot, r.vram_hot_blocks
+    );
+    println!(
+        "    - Tier 1 DRAM Warm Hits:         {} (Arena Used: {:.2} / {:.1} MB budgeted)",
+        r.hits_dram_warm, r.dram_used_mb, r.budgeted_dram_mb
+    );
+    println!(
+        "    - Tier 2 ZRAM LZ4 Cool Hits:     {} (Demotions: {} | Used: {:.2} / {:.1} MB budgeted)",
+        r.hits_zram_cool, r.demotions_to_zram, r.zram_used_mb, r.budgeted_zram_mb
+    );
+    println!(
+        "    - Tier 3 NVMe Cold Reads:        {} (Demotions: {})",
+        r.hits_nvme_cold, r.demotions_to_nvme
+    );
     println!("  * Locality & Hardware Safety:");
     println!("    - Expert Locality:               {} unique experts | Top-10%: {:.1}% | Top-20%: {:.1}% | Top-30%: {:.1}%", r.unique_experts_activated, r.top10_pct_cov * 100.0, r.top20_pct_cov * 100.0, r.top30_pct_cov * 100.0);
-    println!("    - VRAM CPU Readbacks:            {} (Guardrail I-2: {})", r.vram_cpu_readbacks, if r.vram_cpu_readbacks == 0 { "\x1b[32mPASS (0 PCIe Uncached Read Traps)\x1b[0m" } else { "\x1b[31mVIOLATION\x1b[0m" });
-    println!("  * Overall MoE Audit Status:        {}\n", if r.all_passed { "\x1b[32mPASS (All Empirical Gates Certified)\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" });
+    println!(
+        "    - VRAM CPU Readbacks:            {} (Guardrail I-2: {})",
+        r.vram_cpu_readbacks,
+        if r.vram_cpu_readbacks == 0 {
+            "\x1b[32mPASS (0 PCIe Uncached Read Traps)\x1b[0m"
+        } else {
+            "\x1b[31mVIOLATION\x1b[0m"
+        }
+    );
+    println!(
+        "  * Overall MoE Audit Status:        {}\n",
+        if r.all_passed {
+            "\x1b[32mPASS (All Empirical Gates Certified)\x1b[0m"
+        } else {
+            "\x1b[31mFAIL\x1b[0m"
+        }
+    );
 }

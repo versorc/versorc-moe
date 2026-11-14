@@ -11,7 +11,7 @@
 //   * Q4_K reference kernel  versorc_core::gguf::matvec::gguf_matvec_in_place
 //   * E8 lattice codec ..... versorc_core::math::e8_lattice_decoder::E8LatticeCodebook
 //   * IP-RHT rotation ...... versorc_core::math::ip_rht::IpRht
-//   * DualRotor / Clifford . versorc_core::clifford::CliffordBinarizedMatrix
+//   * DualRotor / Clifford . versorc_core::archive_legacy::clifford::CliffordBinarizedMatrix
 //   * W_ridge .............. versorc_compiler::AnalyticRidgeSolver
 //   * ARX-NCO / PUF ........ versorc_arx_hash::FrequencyModulatedPuf
 //   * attention + RMSNorm .. versorc_runtime::{GqaAttentionLayer, rms_norm, KvCache, RoPeTable}
@@ -289,16 +289,12 @@ pub fn pin_to_core(core: usize) -> Option<usize> {
             return Some(core);
         }
         // Fall back to core 0 explicitly rather than silently running unpinned.
-        let rc0 = libc::sched_setaffinity(
-            0,
-            std::mem::size_of::<libc::cpu_set_t>(),
-            {
-                let mut s2: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut s2);
-                libc::CPU_SET(0, &mut s2);
-                &s2
-            },
-        );
+        let rc0 = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), {
+            let mut s2: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_ZERO(&mut s2);
+            libc::CPU_SET(0, &mut s2);
+            &s2
+        });
         if rc0 == 0 {
             Some(0)
         } else {

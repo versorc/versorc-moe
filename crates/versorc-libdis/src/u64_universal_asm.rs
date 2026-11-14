@@ -70,7 +70,9 @@ impl Universal64Backend {
 
     pub fn name(&self) -> &'static str {
         match self {
-            Universal64Backend::X86_64InlineAsmAvx2Fma => "x86_64 Inline ASM (AVX2+FMA+CRC32Q 64-bit)",
+            Universal64Backend::X86_64InlineAsmAvx2Fma => {
+                "x86_64 Inline ASM (AVX2+FMA+CRC32Q 64-bit)"
+            }
             Universal64Backend::Aarch64InlineAsmNeon => "aarch64 Inline ASM (NEON 64-bit)",
             Universal64Backend::UniversalSwar64 => "Universal 64-Bit SWAR (Portable 64B-Aligned)",
         }
@@ -109,6 +111,9 @@ pub fn checksum_u64_swar(bytes: &[u8]) -> u32 {
 
 /// Hardware `crc32q` 64-bit inline assembly checksum on `x86_64` (SSE4.2).
 /// Processes 64 bits (8 bytes) per single CPU clock cycle using the `crc32q` instruction.
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting the `sse4.2` target feature.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
 pub unsafe fn checksum_u64_asm_x86_64(bytes: &[u8]) -> u32 {
@@ -173,7 +178,10 @@ pub fn dot_q4_16_nibbles_swar64(packed_8bytes: u64, x_lo: &[f32], x_hi: &[f32]) 
     let s_hi2 = (hi_bytes[4] as f32) * x_hi[4] + (hi_bytes[5] as f32) * x_hi[5];
     let s_hi3 = (hi_bytes[6] as f32) * x_hi[6] + (hi_bytes[7] as f32) * x_hi[7];
 
-    ((s_lo0 + s_lo1) + (s_lo2 + s_lo3), (s_hi0 + s_hi1) + (s_hi2 + s_hi3))
+    (
+        (s_lo0 + s_lo1) + (s_lo2 + s_lo3),
+        (s_hi0 + s_hi1) + (s_hi2 + s_hi3),
+    )
 }
 
 // ============================================================================
@@ -205,6 +213,9 @@ pub fn dot_f32_universal64(w: &[f32], x: &[f32]) -> f32 {
 
 /// Inline `core::arch::asm!` FP32 dot product using two 256-bit `ymm` accumulators (16 floats per loop)
 /// with `vmovups` and `vfmadd231ps` instructions.
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_f32_asm_x86_64(w: &[f32], x: &[f32]) -> f32 {
@@ -268,6 +279,9 @@ pub fn dot_f32_dispatched(w: &[f32], x: &[f32]) -> f32 {
 }
 
 /// Inline `core::arch::asm!` weighted vector accumulation (`y[i] += weight * down[i]`).
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn saxpy_accumulate_asm_x86_64(weight: f32, x: &[f32], y: &mut [f32]) {
@@ -333,11 +347,11 @@ pub fn silu_f32(x: f32) -> f32 {
     if x >= 8.0 {
         return x;
     }
-    let x_clamped = (-x).max(-87.0).min(87.0);
-    let y = x_clamped * 1.4426950408889634; // -x * log2(e)
+    let x_clamped = (-x).clamp(-87.0, 87.0);
+    let y = x_clamped * std::f32::consts::LOG2_E;
     let n = (y + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let f = y - n as f32;
-    let p = 1.0 + f * (0.69314718 + f * 0.24022651);
+    let p = 1.0 + f * (std::f32::consts::LN_2 + f * 0.240_226_5);
     let two_n = f32::from_bits(((n + 127) as u32) << 23);
     let denom = 1.0 + p * two_n;
 
@@ -359,6 +373,7 @@ pub fn silu_f32(x: f32) -> f32 {
 
 /// Evaluates a complete SwiGLU Expert (`gate`, `up`, `down` matrices in row-major FP32)
 /// using the Universal 64-Bit / Inline Assembly dispatched micro-kernels.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_swiglu_expert_f32_dispatched(
     d_model: usize,
     d_ff: usize,
@@ -384,9 +399,9 @@ pub fn evaluate_swiglu_expert_f32_dispatched(
         up_buf[r] = u_val;
         act_buf[r] = silu_f32(g_val) * u_val;
     }
-    for r in 0..d_model {
+    for (r, down_slot) in down_buf.iter_mut().enumerate().take(d_model) {
         let row_off = r * d_ff;
-        down_buf[r] = dot_f32_dispatched(&w_down[row_off..row_off + d_ff], &act_buf[..d_ff]);
+        *down_slot = dot_f32_dispatched(&w_down[row_off..row_off + d_ff], &act_buf[..d_ff]);
     }
     saxpy_accumulate_dispatched(routing_weight, &down_buf[..d_model], &mut y_acc[..d_model]);
     Ok(())
@@ -436,7 +451,7 @@ pub fn fp16_to_fp32(h: u16) -> f32 {
         let f_mant = mant << 13;
         f32::from_bits((sign << 31) | (f_exp << 23) | f_mant)
     } else {
-        let f_exp = (exp + 127 - 15) as u32;
+        let f_exp = exp + 127 - 15;
         let f_mant = mant << 13;
         f32::from_bits((sign << 31) | (f_exp << 23) | f_mant)
     }
@@ -481,6 +496,9 @@ pub fn dot_int4_signed_row_universal64(packed: &[u8], scale: f32, x: &[f32]) -> 
 }
 
 /// AVX2 + FMA hardware kernel for signed INT4 dot product with 1-cycle `vpshufb` sign-extension LUT.
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_int4_signed_row_asm_x86_64(packed: &[u8], scale: f32, x: &[f32]) -> f32 {
@@ -585,6 +603,9 @@ pub fn saxpy_int4_signed_universal64(alpha: f32, packed: &[u8], y: &mut [f32], l
 }
 
 /// AVX2 + FMA hardware kernel for signed INT4 SAXPY accumulation (`y[i] += alpha * q[i]`).
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn saxpy_int4_signed_asm_x86_64(alpha: f32, packed: &[u8], y: &mut [f32], len: usize) {
@@ -713,6 +734,9 @@ pub fn dot_block_q4_k_universal64(raw_144bytes: &[u8], x: &[f32]) -> f32 {
 }
 
 /// AVX2 + FMA hardware kernel for a single GGUF BlockQ4K super-block against `x[0..256]`.
+///
+/// # Safety
+/// Caller must run on an `x86_64` CPU supporting `avx2` and `fma`, with `raw_144bytes.len() >= 144` and `x.len() >= 256`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_block_q4_k_asm_x86_64(raw_144bytes: &[u8], x: &[f32]) -> f32 {

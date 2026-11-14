@@ -128,23 +128,31 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         GgufMmapTensorReader::open(gguf_p.to_str().unwrap_or(""))
             .map_err(|e| format!("Failed to open GGUF reader: {:?}", e))?,
     );
-    let engine = VrcRuntimeEngine::open(&vrc_p)
-        .map_err(|e| format!("Failed to open engine: {:?}", e))?;
+    let engine =
+        VrcRuntimeEngine::open(&vrc_p).map_err(|e| format!("Failed to open engine: {:?}", e))?;
 
     let d_model = engine.d_model();
     let total_layers = engine.total_layers();
     let intermediate_size = engine.intermediate_size();
-    let arch = reader.get_architecture().unwrap_or_else(|| "qwen2".to_string());
-    let n_heads = reader.get_u32_meta(&format!("{}.attention.head_count", arch)).unwrap_or(12) as usize;
-    let n_kv_heads = reader.get_u32_meta(&format!("{}.attention.head_count_kv", arch)).unwrap_or(2) as usize;
+    let arch = reader
+        .get_architecture()
+        .unwrap_or_else(|| "qwen2".to_string());
+    let n_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count", arch))
+        .unwrap_or(12) as usize;
+    let n_kv_heads = reader
+        .get_u32_meta(&format!("{}.attention.head_count_kv", arch))
+        .unwrap_or(2) as usize;
     let head_dim = d_model / n_heads.max(1);
-    let rope_theta = reader.get_f32_meta(&format!("{}.rope.freq_base", arch)).unwrap_or(1_000_000.0);
+    let rope_theta = reader
+        .get_f32_meta(&format!("{}.rope.freq_base", arch))
+        .unwrap_or(1_000_000.0);
 
     let stage_1_arch_valid = total_layers > 0
         && d_model > 0
         && n_heads > 0
         && n_kv_heads > 0
-        && (n_heads % n_kv_heads == 0)
+        && n_heads.is_multiple_of(n_kv_heads)
         && rope_theta > 0.0;
 
     let stage_1_details = format!(
@@ -155,17 +163,27 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // ------------------------------------------------------------------------
     // STAGE 2: Quantization & Numerical Integrity
     // ------------------------------------------------------------------------
-    let tokenizer = VersorCTokenizer::from_gguf_reader(&reader)
-        .ok_or_else(|| "GGUF companion model missing tokenizer metadata ('tokenizer.ggml.tokens' or merges)".to_string())?;
+    let tokenizer = VersorCTokenizer::from_gguf_reader(&reader).ok_or_else(|| {
+        "GGUF companion model missing tokenizer metadata ('tokenizer.ggml.tokens' or merges)"
+            .to_string()
+    })?;
     let vocab_size = tokenizer.vocab_size();
 
     let mut token_embd = vec![0.0f32; vocab_size * d_model];
     let mut quant_errors = Vec::new();
-    if let (Some(info), Some(raw)) = (reader.tensors.get("token_embd.weight"), reader.get_tensor_data("token_embd.weight")) {
+    if let (Some(info), Some(raw)) = (
+        reader.tensors.get("token_embd.weight"),
+        reader.get_tensor_data("token_embd.weight"),
+    ) {
         let bpr = raw.len() / vocab_size;
         for r in 0..vocab_size {
             let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-            if let Err(e) = versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, &raw[r * bpr..(r + 1) * bpr], d_model, row) {
+            if let Err(e) = versorc_core::gguf::dequantize_tensor_chunk_into(
+                info.tensor_type,
+                &raw[r * bpr..(r + 1) * bpr],
+                d_model,
+                row,
+            ) {
                 quant_errors.push(format!("dequantize token_embd row {}: {}", r, e));
                 break;
             }
@@ -182,7 +200,12 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 let bpr = raw.len() / vocab_size;
                 for r in 0..vocab_size {
                     let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                    let _ = versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, &raw[r * bpr..(r + 1) * bpr], d_model, row);
+                    let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+                        info.tensor_type,
+                        &raw[r * bpr..(r + 1) * bpr],
+                        d_model,
+                        row,
+                    );
                 }
             }
         }
@@ -191,21 +214,47 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     }
 
     let mut final_norm = vec![1.0f32; d_model];
-    let norm_name = if reader.tensors.contains_key("output_norm.weight") { "output_norm.weight" } else { "norm.weight" };
-    if let (Some(info), Some(raw)) = (reader.tensors.get(norm_name), reader.get_tensor_data(norm_name)) {
-        let _ = versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, raw, d_model, &mut final_norm);
+    let norm_name = if reader.tensors.contains_key("output_norm.weight") {
+        "output_norm.weight"
+    } else {
+        "norm.weight"
+    };
+    if let (Some(info), Some(raw)) = (
+        reader.tensors.get(norm_name),
+        reader.get_tensor_data(norm_name),
+    ) {
+        let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+            info.tensor_type,
+            raw,
+            d_model,
+            &mut final_norm,
+        );
     }
 
     let mut attn_norm = vec![vec![1.0f32; d_model]; total_layers];
     let mut ffn_norm = vec![vec![1.0f32; d_model]; total_layers];
     for l in 0..total_layers {
         let a_name = format!("blk.{}.attn_norm.weight", l);
-        if let (Some(info), Some(raw)) = (reader.tensors.get(&a_name), reader.get_tensor_data(&a_name)) {
-            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, raw, d_model, &mut attn_norm[l]);
+        if let (Some(info), Some(raw)) =
+            (reader.tensors.get(&a_name), reader.get_tensor_data(&a_name))
+        {
+            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+                info.tensor_type,
+                raw,
+                d_model,
+                &mut attn_norm[l],
+            );
         }
         let f_name = format!("blk.{}.ffn_norm.weight", l);
-        if let (Some(info), Some(raw)) = (reader.tensors.get(&f_name), reader.get_tensor_data(&f_name)) {
-            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(info.tensor_type, raw, d_model, &mut ffn_norm[l]);
+        if let (Some(info), Some(raw)) =
+            (reader.tensors.get(&f_name), reader.get_tensor_data(&f_name))
+        {
+            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+                info.tensor_type,
+                raw,
+                d_model,
+                &mut ffn_norm[l],
+            );
         }
     }
 
@@ -220,7 +269,11 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     }
     let stage_2_quant_valid = quant_errors.is_empty() && !has_nan_inf;
     let stage_2_details = if stage_2_quant_valid {
-        format!("Validated {} embeddings & {} norms (zero NaNs, finite bounds)", vocab_size, total_layers * 2 + 1)
+        format!(
+            "Validated {} embeddings & {} norms (zero NaNs, finite bounds)",
+            vocab_size,
+            total_layers * 2 + 1
+        )
     } else {
         format!("Numerical or dequantization error: {:?}", quant_errors)
     };
@@ -228,19 +281,23 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // ------------------------------------------------------------------------
     // STAGE 3: Hardware & Vulkan Compute Engine
     // ------------------------------------------------------------------------
-    let (stage_3_vulkan_active, stage_3_gpu_name, stage_3_details) = if let Some(ref vk) = engine.vulkan_executor {
-        (
-            true,
-            vk.device_name.clone(),
-            format!("Vulkan 1.3 Active on {} (Wave{}, SPIR-V Hot Stratum)", vk.device_name, vk.subgroup_size),
-        )
-    } else {
-        (
-            false,
-            "CPU Native (AVX2)".to_string(),
-            "Vulkan hardware fallback active: Pure Host AVX2 Kernel SIMD execution".to_string(),
-        )
-    };
+    let (stage_3_vulkan_active, stage_3_gpu_name, stage_3_details) =
+        if let Some(ref vk) = engine.vulkan_executor {
+            (
+                true,
+                vk.device_name.clone(),
+                format!(
+                    "Vulkan 1.3 Active on {} (Wave{}, SPIR-V Hot Stratum)",
+                    vk.device_name, vk.subgroup_size
+                ),
+            )
+        } else {
+            (
+                false,
+                "CPU Native (AVX2)".to_string(),
+                "Vulkan hardware fallback active: Pure Host AVX2 Kernel SIMD execution".to_string(),
+            )
+        };
 
     let mut transformer = VersorCTransformer::new(
         engine,
@@ -250,21 +307,34 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         attn_norm,
         ffn_norm,
         final_norm,
-    ).with_gqa(n_heads, n_kv_heads, head_dim, rope_theta, 4096, reader.clone());
+    )
+    .with_gqa(
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rope_theta,
+        4096,
+        reader.clone(),
+    );
 
     // ------------------------------------------------------------------------
     // STAGE 4: KV-Cache Lifecycle & Context Isolation
     // ------------------------------------------------------------------------
     transformer.reset_cache();
-    let warmup_tokens = tokenizer.encode("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n");
+    let warmup_tokens =
+        tokenizer.encode("<|im_start|>user\nping<|im_end|>\n<|im_start|>assistant\n");
     let kv_pre_status = if warmup_tokens.len() > 1 {
-        transformer.prefill(&warmup_tokens[..warmup_tokens.len() - 1]).is_ok()
+        transformer
+            .prefill(&warmup_tokens[..warmup_tokens.len() - 1])
+            .is_ok()
     } else {
         true
     };
     transformer.reset_cache();
     let kv_post_status = if warmup_tokens.len() > 1 {
-        transformer.prefill(&warmup_tokens[..warmup_tokens.len() - 1]).is_ok()
+        transformer
+            .prefill(&warmup_tokens[..warmup_tokens.len() - 1])
+            .is_ok()
     } else {
         true
     };
@@ -278,7 +348,9 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // ------------------------------------------------------------------------
     // STAGE 5: Prefill Latency & Profiling (Simulating OpenClaw Prompt)
     // ------------------------------------------------------------------------
-    let mut test_prompt = String::from("<|im_start|>system\nYou are a high-performance coding assistant.\nAvailable tools:\n");
+    let mut test_prompt = String::from(
+        "<|im_start|>system\nYou are a high-performance coding assistant.\nAvailable tools:\n",
+    );
     for i in 0..8 {
         test_prompt.push_str(&format!("- fn_{}(arg: str): Routine #{}\n", i, i));
     }
@@ -300,8 +372,14 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     };
     let stage_5_details = format!(
         "Prefilled {} prompt tokens in {:.2} ms ({:.2} ms/tok | {:.1} tok/sec)",
-        prompt_token_count, prefill_elapsed, ms_per_prefill_tok,
-        if ms_per_prefill_tok > 0.0 { 1000.0 / ms_per_prefill_tok } else { 0.0 }
+        prompt_token_count,
+        prefill_elapsed,
+        ms_per_prefill_tok,
+        if ms_per_prefill_tok > 0.0 {
+            1000.0 / ms_per_prefill_tok
+        } else {
+            0.0
+        }
     );
 
     // ------------------------------------------------------------------------
@@ -311,7 +389,9 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let params = SamplingParams::new(0.2, 0.9, 1.1);
 
     let t_gen_start = Instant::now();
-    let next_tok = transformer.step_generate(curr_token, &params, 0.42).unwrap_or(0);
+    let next_tok = transformer
+        .step_generate(curr_token, &params, 0.42)
+        .unwrap_or(0);
     let gen_elapsed = t_gen_start.elapsed().as_secs_f64() * 1000.0;
     let decoded_sample = tokenizer.decode(&[next_tok]);
     let stage_6_details = format!(
@@ -355,7 +435,8 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // ------------------------------------------------------------------------
     // STAGE 8: Client Harness & Database Sanitization Check
     // ------------------------------------------------------------------------
-    let db_path = dirs_next_home().map(|h| h.join(".openclaw/agents/main/agent/openclaw-agent.sqlite"));
+    let db_path =
+        dirs_next_home().map(|h| h.join(".openclaw/agents/main/agent/openclaw-agent.sqlite"));
     let (stage_8_db_fk_clean, stage_8_details) = if let Some(ref path) = db_path {
         if path.exists() {
             let output = Command::new("sqlite3")
@@ -366,15 +447,25 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if stdout.is_empty() {
-                        (true, "OpenClaw SQLite store verified: 0 foreign key violations (Clean)".to_string())
+                        (
+                            true,
+                            "OpenClaw SQLite store verified: 0 foreign key violations (Clean)"
+                                .to_string(),
+                        )
                     } else {
                         (false, format!("Foreign key check failed: {}", stdout))
                     }
                 }
-                Err(_) => (true, "sqlite3 binary not found for local inspection (Skipped)".to_string()),
+                Err(_) => (
+                    true,
+                    "sqlite3 binary not found for local inspection (Skipped)".to_string(),
+                ),
             }
         } else {
-            (true, "No existing OpenClaw database on disk (Clean init)".to_string())
+            (
+                true,
+                "No existing OpenClaw database on disk (Clean init)".to_string(),
+            )
         }
     } else {
         (true, "User home directory inaccessible".to_string())
@@ -417,7 +508,10 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             ),
         )
     } else {
-        (false, "Unpaired container: companion GGUF missing on disk".to_string())
+        (
+            false,
+            "Unpaired container: companion GGUF missing on disk".to_string(),
+        )
     };
 
     let all_passed = stage_1_arch_valid

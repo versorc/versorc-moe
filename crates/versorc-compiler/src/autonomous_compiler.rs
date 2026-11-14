@@ -24,10 +24,9 @@ use versorc_core::vrc::{
     VRC_CLIFFORD3_DEFAULT_SEED, VRC_EXPERT_FORMAT_ASYM64, VRC_EXPERT_FORMAT_CLIFFORD3,
     VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT, VRC_FLAG_AUTONOMOUS_ARCH_SHIFT,
     VRC_FLAG_AUTONOMOUS_CLIFFORD3, VRC_FLAG_AUTONOMOUS_MOE, VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT,
-    VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB, VRC_FLAG_AUTONOMOUS_QK_NORM,
-    VRC_FLAG_AUTONOMOUS_ROPE_NEOX, VRC_FLAG_AUTONOMOUS_SHARED_EXP, VRC_MAGIC_V6,
-    VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_CLIFFORD3, VRC_TENSOR_FORMAT_FP16,
-    VRC_VERSION_6,
+    VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB, VRC_FLAG_AUTONOMOUS_QK_NORM, VRC_FLAG_AUTONOMOUS_ROPE_NEOX,
+    VRC_FLAG_AUTONOMOUS_SHARED_EXP, VRC_MAGIC_V6, VRC_TENSOR_FORMAT_ASYM64,
+    VRC_TENSOR_FORMAT_CLIFFORD3, VRC_TENSOR_FORMAT_FP16, VRC_VERSION_6,
 };
 use versorc_math::quantization::Clifford3BitCacheLine64;
 use versorc_math::versor::DyadicWalshVersor;
@@ -71,10 +70,7 @@ fn quantize_clifford3_matrix(
             row_buf[cols..].fill(0.0);
         }
         versor.apply_in_place(&mut row_buf);
-        for chunk in row_buf.chunks_exact(128) {
-            let block: &[f32; 128] = chunk
-                .try_into()
-                .map_err(|_| "Clifford3 chunk width mismatch".to_string())?;
+        for block in row_buf.as_chunks::<128>().0 {
             lines.push(Clifford3BitCacheLine64::pack_128(block));
         }
     }
@@ -117,12 +113,14 @@ impl VrcAutonomousCompiler {
             .map_err(|e| format!("Failed to open GGUF file {}: {:?}", input_path_str, e))?;
 
         // 1. Detect Architecture and Dimensions
-        let arch_string = gguf.get_architecture().unwrap_or_else(|| "deepseek".to_string());
+        let arch_string = gguf
+            .get_architecture()
+            .unwrap_or_else(|| "deepseek".to_string());
         let arch = arch_string.as_str();
         let (inferred_layers, inferred_d_model, inferred_d_ff) = gguf.infer_model_architecture();
 
         let mut total_layers = inferred_layers;
-        for (name, _) in &gguf.tensors {
+        for name in gguf.tensors.keys() {
             if let Some(pos) = name.find("blk.") {
                 let rest = &name[pos + 4..];
                 if let Some(dot) = rest.find('.') {
@@ -197,7 +195,8 @@ impl VrcAutonomousCompiler {
 
         let has_qk_norm = gguf.tensors.contains_key("blk.0.attn_q_norm.weight");
 
-        println!("  * Architecture: L={}, d_model={}, n_heads={} (KV={}), head_dim={}",
+        println!(
+            "  * Architecture: L={}, d_model={}, n_heads={} (KV={}), head_dim={}",
             total_layers, d_model, n_heads, n_kv_heads, head_dim
         );
         println!("  * Dynamic Scales: emb={:.2}, res={:.2}, attn={}, logit={:.2}, routing_scale={:.2}, norm_topk={}",
@@ -206,7 +205,8 @@ impl VrcAutonomousCompiler {
             logit_scale, routing_scale, norm_topk_prob
         );
         if n_experts > 0 {
-            println!("  * MoE Strata:   {} routed experts (top-{} active), shared={}",
+            println!(
+                "  * MoE Strata:   {} routed experts (top-{} active), shared={}",
                 n_experts, n_experts_active, n_shared_experts
             );
         }
@@ -218,7 +218,9 @@ impl VrcAutonomousCompiler {
             .ok_or_else(|| "Missing tokenizer.ggml.tokens in GGUF metadata".to_string())?;
         let vocab_size = tokens.len() as u32;
 
-        let merges_raw = gguf.get_string_array("tokenizer.ggml.merges").unwrap_or_default();
+        let merges_raw = gguf
+            .get_string_array("tokenizer.ggml.merges")
+            .unwrap_or_default();
         let scores_raw = gguf.get_f32_array("tokenizer.ggml.scores");
         let token_scores = if let Some(s) = scores_raw {
             if s.len() == vocab_size as usize {
@@ -230,9 +232,15 @@ impl VrcAutonomousCompiler {
             vec![0.0f32; vocab_size as usize]
         };
 
-        let bos_token_id = gguf.get_u32_meta("tokenizer.ggml.bos_token_id").unwrap_or(1);
-        let eos_token_id = gguf.get_u32_meta("tokenizer.ggml.eos_token_id").unwrap_or(2);
-        let pad_token_id = gguf.get_u32_meta("tokenizer.ggml.padding_token_id").unwrap_or(0);
+        let bos_token_id = gguf
+            .get_u32_meta("tokenizer.ggml.bos_token_id")
+            .unwrap_or(1);
+        let eos_token_id = gguf
+            .get_u32_meta("tokenizer.ggml.eos_token_id")
+            .unwrap_or(2);
+        let pad_token_id = gguf
+            .get_u32_meta("tokenizer.ggml.padding_token_id")
+            .unwrap_or(0);
 
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut string_offsets = Vec::with_capacity(tokens.len() + 1);
@@ -264,13 +272,22 @@ impl VrcAutonomousCompiler {
 
         // Sort merges lexicographically by (left << 32 | right) for O(log M) binary search
         bpe_merges.sort_by_key(|e| e.key());
-        println!("  * Crystallized {} tokens, {} sorted BPE merges", vocab_size, bpe_merges.len());
+        println!(
+            "  * Crystallized {} tokens, {} sorted BPE merges",
+            vocab_size,
+            bpe_merges.len()
+        );
 
         // 3. Extract and Quantize Global Tensors (Embeddings, Output Norm, LM Head)
         println!("  * Crystallizing Global Tensors (Embeddings & LM Head)...");
         let emb_name = "token_embd.weight";
-        let emb_info = gguf.tensors.get(emb_name).ok_or_else(|| format!("Missing {}", emb_name))?;
-        let emb_raw = gguf.get_tensor_data(emb_name).ok_or_else(|| format!("No data for {}", emb_name))?;
+        let emb_info = gguf
+            .tensors
+            .get(emb_name)
+            .ok_or_else(|| format!("Missing {}", emb_name))?;
+        let emb_raw = gguf
+            .get_tensor_data(emb_name)
+            .ok_or_else(|| format!("No data for {}", emb_name))?;
         let emb_elements = (vocab_size * d_model) as usize;
         let mut emb_f32 = vec![0.0f32; emb_elements];
         dequantize_tensor_chunk_into(emb_info.tensor_type, emb_raw, emb_elements, &mut emb_f32)?;
@@ -284,19 +301,33 @@ impl VrcAutonomousCompiler {
 
         // Output RMSNorm
         let on_name = "output_norm.weight";
-        let on_info = gguf.tensors.get(on_name).ok_or_else(|| format!("Missing {}", on_name))?;
-        let on_raw = gguf.get_tensor_data(on_name).ok_or_else(|| format!("No data for {}", on_name))?;
+        let on_info = gguf
+            .tensors
+            .get(on_name)
+            .ok_or_else(|| format!("Missing {}", on_name))?;
+        let on_raw = gguf
+            .get_tensor_data(on_name)
+            .ok_or_else(|| format!("No data for {}", on_name))?;
         let mut output_norm = vec![0.0f32; d_model as usize];
-        dequantize_tensor_chunk_into(on_info.tensor_type, on_raw, d_model as usize, &mut output_norm)?;
+        dequantize_tensor_chunk_into(
+            on_info.tensor_type,
+            on_raw,
+            d_model as usize,
+            &mut output_norm,
+        )?;
 
         // LM Head (output.weight)
         let out_name = "output.weight";
-        let output_weight_payload = if let (Some(out_info), Some(out_raw)) = (
-            gguf.tensors.get(out_name),
-            gguf.get_tensor_data(out_name),
-        ) {
+        let output_weight_payload = if let (Some(out_info), Some(out_raw)) =
+            (gguf.tensors.get(out_name), gguf.get_tensor_data(out_name))
+        {
             let mut out_f32 = vec![0.0f32; emb_elements];
-            dequantize_tensor_chunk_into(out_info.tensor_type, out_raw, emb_elements, &mut out_f32)?;
+            dequantize_tensor_chunk_into(
+                out_info.tensor_type,
+                out_raw,
+                emb_elements,
+                &mut out_f32,
+            )?;
             let mut payload = Vec::with_capacity(emb_elements * 2);
             for &val in &out_f32 {
                 let bits = f32_to_f16_bits(val);
@@ -318,7 +349,11 @@ impl VrcAutonomousCompiler {
             output_weight_bytes: output_weight_payload.len() as u64,
             embd_format: VRC_TENSOR_FORMAT_FP16,
             output_format: VRC_TENSOR_FORMAT_FP16,
-            versor_seed: if codec_mode == VrcCodecMode::Clifford3 { versor_seed } else { 0 },
+            versor_seed: if codec_mode == VrcCodecMode::Clifford3 {
+                versor_seed
+            } else {
+                0
+            },
         };
 
         let codec_label = match codec_mode {
@@ -327,45 +362,83 @@ impl VrcAutonomousCompiler {
         };
 
         // 4. Extract and Quantize Dense Layer Tensors (Parallelized over layers)
-        println!("  * Crystallizing {} Dense Attention Layers into {}...", total_layers, codec_label);
+        println!(
+            "  * Crystallizing {} Dense Attention Layers into {}...",
+            total_layers, codec_label
+        );
         let dense_layers: Result<Vec<VrcAutonomousDenseLayerPayload>, String> = (0..total_layers)
             .into_par_iter()
             .map(|l| {
                 // Pre-attention RMSNorm (FP32)
                 let an_name = format!("blk.{}.attn_norm.weight", l);
-                let an_info = gguf.tensors.get(&an_name).ok_or_else(|| format!("Missing {}", an_name))?;
-                let an_raw = gguf.get_tensor_data(&an_name).ok_or_else(|| format!("No data for {}", an_name))?;
+                let an_info = gguf
+                    .tensors
+                    .get(&an_name)
+                    .ok_or_else(|| format!("Missing {}", an_name))?;
+                let an_raw = gguf
+                    .get_tensor_data(&an_name)
+                    .ok_or_else(|| format!("No data for {}", an_name))?;
                 let mut attn_norm = vec![0.0f32; d_model as usize];
-                dequantize_tensor_chunk_into(an_info.tensor_type, an_raw, d_model as usize, &mut attn_norm)?;
+                dequantize_tensor_chunk_into(
+                    an_info.tensor_type,
+                    an_raw,
+                    d_model as usize,
+                    &mut attn_norm,
+                )?;
 
                 // Attention Q, K, V, Out
                 let q_name = format!("blk.{}.attn_q.weight", l);
-                let q_info = gguf.tensors.get(&q_name).ok_or_else(|| format!("Missing {}", q_name))?;
-                let q_raw = gguf.get_tensor_data(&q_name).ok_or_else(|| format!("No data for {}", q_name))?;
+                let q_info = gguf
+                    .tensors
+                    .get(&q_name)
+                    .ok_or_else(|| format!("Missing {}", q_name))?;
+                let q_raw = gguf
+                    .get_tensor_data(&q_name)
+                    .ok_or_else(|| format!("No data for {}", q_name))?;
                 let q_elements = (n_heads * head_dim * d_model) as usize;
                 let mut q_f32 = vec![0.0f32; q_elements];
                 dequantize_tensor_chunk_into(q_info.tensor_type, q_raw, q_elements, &mut q_f32)?;
 
                 let k_name = format!("blk.{}.attn_k.weight", l);
-                let k_info = gguf.tensors.get(&k_name).ok_or_else(|| format!("Missing {}", k_name))?;
-                let k_raw = gguf.get_tensor_data(&k_name).ok_or_else(|| format!("No data for {}", k_name))?;
+                let k_info = gguf
+                    .tensors
+                    .get(&k_name)
+                    .ok_or_else(|| format!("Missing {}", k_name))?;
+                let k_raw = gguf
+                    .get_tensor_data(&k_name)
+                    .ok_or_else(|| format!("No data for {}", k_name))?;
                 let k_elements = (n_kv_heads * head_dim * d_model) as usize;
                 let mut k_f32 = vec![0.0f32; k_elements];
                 dequantize_tensor_chunk_into(k_info.tensor_type, k_raw, k_elements, &mut k_f32)?;
 
                 let v_name = format!("blk.{}.attn_v.weight", l);
-                let v_info = gguf.tensors.get(&v_name).ok_or_else(|| format!("Missing {}", v_name))?;
-                let v_raw = gguf.get_tensor_data(&v_name).ok_or_else(|| format!("No data for {}", v_name))?;
+                let v_info = gguf
+                    .tensors
+                    .get(&v_name)
+                    .ok_or_else(|| format!("Missing {}", v_name))?;
+                let v_raw = gguf
+                    .get_tensor_data(&v_name)
+                    .ok_or_else(|| format!("No data for {}", v_name))?;
                 let v_elements = (n_kv_heads * head_dim * d_model) as usize;
                 let mut v_f32 = vec![0.0f32; v_elements];
                 dequantize_tensor_chunk_into(v_info.tensor_type, v_raw, v_elements, &mut v_f32)?;
 
                 let out_name = format!("blk.{}.attn_output.weight", l);
-                let out_info = gguf.tensors.get(&out_name).ok_or_else(|| format!("Missing {}", out_name))?;
-                let out_raw = gguf.get_tensor_data(&out_name).ok_or_else(|| format!("No data for {}", out_name))?;
+                let out_info = gguf
+                    .tensors
+                    .get(&out_name)
+                    .ok_or_else(|| format!("Missing {}", out_name))?;
+                let out_raw = gguf
+                    .get_tensor_data(&out_name)
+                    .ok_or_else(|| format!("No data for {}", out_name))?;
                 let out_elements = (d_model * n_heads * head_dim) as usize;
                 let mut out_f32 = vec![0.0f32; out_elements];
-                dequantize_tensor_chunk_into(out_info.tensor_type, out_raw, out_elements, &mut out_f32)?;
+                dequantize_tensor_chunk_into(
+                    out_info.tensor_type,
+                    out_raw,
+                    out_elements,
+                    &mut out_f32,
+                )?;
 
                 let (attn_q, attn_k, attn_v, attn_out, format_flags) = match codec_mode {
                     VrcCodecMode::Asym64 => (
@@ -376,26 +449,65 @@ impl VrcAutonomousCompiler {
                         VRC_TENSOR_FORMAT_ASYM64,
                     ),
                     VrcCodecMode::Clifford3 => (
-                        quantize_clifford3_matrix(&q_f32, (n_heads * head_dim) as usize, d_model as usize, versor_seed)?,
-                        quantize_clifford3_matrix(&k_f32, (n_kv_heads * head_dim) as usize, d_model as usize, versor_seed)?,
-                        quantize_clifford3_matrix(&v_f32, (n_kv_heads * head_dim) as usize, d_model as usize, versor_seed)?,
-                        quantize_clifford3_matrix(&out_f32, d_model as usize, (n_heads * head_dim) as usize, versor_seed)?,
+                        quantize_clifford3_matrix(
+                            &q_f32,
+                            (n_heads * head_dim) as usize,
+                            d_model as usize,
+                            versor_seed,
+                        )?,
+                        quantize_clifford3_matrix(
+                            &k_f32,
+                            (n_kv_heads * head_dim) as usize,
+                            d_model as usize,
+                            versor_seed,
+                        )?,
+                        quantize_clifford3_matrix(
+                            &v_f32,
+                            (n_kv_heads * head_dim) as usize,
+                            d_model as usize,
+                            versor_seed,
+                        )?,
+                        quantize_clifford3_matrix(
+                            &out_f32,
+                            d_model as usize,
+                            (n_heads * head_dim) as usize,
+                            versor_seed,
+                        )?,
                         VRC_TENSOR_FORMAT_CLIFFORD3,
                     ),
                 };
 
                 // Pre-FFN RMSNorm (FP32)
-                let fn_name = if gguf.tensors.contains_key(&format!("blk.{}.ffn_norm.weight", l)) {
+                let fn_name = if gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.ffn_norm.weight", l))
+                {
                     format!("blk.{}.ffn_norm.weight", l)
-                } else if gguf.tensors.contains_key(&format!("blk.{}.post_attention_norm.weight", l)) {
+                } else if gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.post_attention_norm.weight", l))
+                {
                     format!("blk.{}.post_attention_norm.weight", l)
                 } else {
-                    return Err(format!("Missing ffn_norm or post_attention_norm for layer {}", l));
+                    return Err(format!(
+                        "Missing ffn_norm or post_attention_norm for layer {}",
+                        l
+                    ));
                 };
-                let fn_info = gguf.tensors.get(&fn_name).ok_or_else(|| format!("Missing {}", fn_name))?;
-                let fn_raw = gguf.get_tensor_data(&fn_name).ok_or_else(|| format!("No data for {}", fn_name))?;
+                let fn_info = gguf
+                    .tensors
+                    .get(&fn_name)
+                    .ok_or_else(|| format!("Missing {}", fn_name))?;
+                let fn_raw = gguf
+                    .get_tensor_data(&fn_name)
+                    .ok_or_else(|| format!("No data for {}", fn_name))?;
                 let mut ffn_norm = vec![0.0f32; d_model as usize];
-                dequantize_tensor_chunk_into(fn_info.tensor_type, fn_raw, d_model as usize, &mut ffn_norm)?;
+                dequantize_tensor_chunk_into(
+                    fn_info.tensor_type,
+                    fn_raw,
+                    d_model as usize,
+                    &mut ffn_norm,
+                )?;
 
                 // QK-Norms (if present)
                 let mut qk_norm = Vec::new();
@@ -411,8 +523,18 @@ impl VrcAutonomousCompiler {
                     let kn_count = (n_kv_heads * head_dim) as usize;
                     let mut qn_f32 = vec![0.0f32; qn_count];
                     let mut kn_f32 = vec![0.0f32; kn_count];
-                    dequantize_tensor_chunk_into(qn_info.tensor_type, qn_raw, qn_count, &mut qn_f32)?;
-                    dequantize_tensor_chunk_into(kn_info.tensor_type, kn_raw, kn_count, &mut kn_f32)?;
+                    dequantize_tensor_chunk_into(
+                        qn_info.tensor_type,
+                        qn_raw,
+                        qn_count,
+                        &mut qn_f32,
+                    )?;
+                    dequantize_tensor_chunk_into(
+                        kn_info.tensor_type,
+                        kn_raw,
+                        kn_count,
+                        &mut kn_f32,
+                    )?;
                     qk_norm.extend_from_slice(&qn_f32);
                     qk_norm.extend_from_slice(&kn_f32);
                 }
@@ -435,13 +557,25 @@ impl VrcAutonomousCompiler {
 
         // 5. Extract and Quantize MoE Strata (if present)
         let moe_layers: Option<Vec<VrcMoeLayerPayload>> = if n_experts > 0 {
-            println!("  * Crystallizing {} MoE Strata Layers into 4096B Page-Aligned {}...", total_layers, codec_label);
+            println!(
+                "  * Crystallizing {} MoE Strata Layers into 4096B Page-Aligned {}...",
+                total_layers, codec_label
+            );
             let layers: Result<Vec<VrcMoeLayerPayload>, String> = (0..total_layers)
                 .into_par_iter()
                 .map(|l| {
-                    let router_name = if gguf.tensors.contains_key(&format!("blk.{}.ffn_gate_inp.weight", l)) {
+                    let router_name = if gguf
+                        .tensors
+                        .contains_key(&format!("blk.{}.ffn_gate_inp.weight", l))
+                    {
                         format!("blk.{}.ffn_gate_inp.weight", l)
-                    } else if gguf.tensors.contains_key(&format!("blk.{}.ffn_gate_exps.weight", l)) && gguf.tensors.contains_key(&format!("blk.{}.ffn_gate.weight", l)) {
+                    } else if gguf
+                        .tensors
+                        .contains_key(&format!("blk.{}.ffn_gate_exps.weight", l))
+                        && gguf
+                            .tensors
+                            .contains_key(&format!("blk.{}.ffn_gate.weight", l))
+                    {
                         format!("blk.{}.ffn_gate.weight", l)
                     } else {
                         String::new()
@@ -454,9 +588,17 @@ impl VrcAutonomousCompiler {
                         ) {
                             let total_el = (r_info.dims[0] * r_info.dims[1]) as usize;
                             let mut r_f32 = vec![0.0f32; total_el];
-                            dequantize_tensor_chunk_into(r_info.tensor_type, r_raw, total_el, &mut r_f32)?;
+                            dequantize_tensor_chunk_into(
+                                r_info.tensor_type,
+                                r_raw,
+                                total_el,
+                                &mut r_f32,
+                            )?;
                             let r_u8 = unsafe {
-                                std::slice::from_raw_parts(r_f32.as_ptr() as *const u8, total_el * 4)
+                                std::slice::from_raw_parts(
+                                    r_f32.as_ptr() as *const u8,
+                                    total_el * 4,
+                                )
                             };
                             r_u8.to_vec()
                         } else {
@@ -467,14 +609,21 @@ impl VrcAutonomousCompiler {
                     };
 
                     // Shared expert (if present) or dense FFN (for leading dense layer)
-                    let (sg_name, su_name, sd_name) = if gguf.tensors.contains_key(&format!("blk.{}.ffn_gate_shexp.weight", l)) {
-                        (format!("blk.{}.ffn_gate_shexp.weight", l),
-                         format!("blk.{}.ffn_up_shexp.weight", l),
-                         format!("blk.{}.ffn_down_shexp.weight", l))
+                    let (sg_name, su_name, sd_name) = if gguf
+                        .tensors
+                        .contains_key(&format!("blk.{}.ffn_gate_shexp.weight", l))
+                    {
+                        (
+                            format!("blk.{}.ffn_gate_shexp.weight", l),
+                            format!("blk.{}.ffn_up_shexp.weight", l),
+                            format!("blk.{}.ffn_down_shexp.weight", l),
+                        )
                     } else {
-                        (format!("blk.{}.ffn_gate.weight", l),
-                         format!("blk.{}.ffn_up.weight", l),
-                         format!("blk.{}.ffn_down.weight", l))
+                        (
+                            format!("blk.{}.ffn_gate.weight", l),
+                            format!("blk.{}.ffn_up.weight", l),
+                            format!("blk.{}.ffn_down.weight", l),
+                        )
                     };
                     let shexp_payload = if let (
                         Some(g_info),
@@ -510,9 +659,24 @@ impl VrcAutonomousCompiler {
                                 quantize_asym64_refined(&d_f32, 2)?,
                             ),
                             VrcCodecMode::Clifford3 => (
-                                quantize_clifford3_matrix(&g_f32, g_info.dims[1] as usize, g_info.dims[0] as usize, versor_seed)?,
-                                quantize_clifford3_matrix(&u_f32, u_info.dims[1] as usize, u_info.dims[0] as usize, versor_seed)?,
-                                quantize_clifford3_matrix(&d_f32, d_info.dims[1] as usize, d_info.dims[0] as usize, versor_seed)?,
+                                quantize_clifford3_matrix(
+                                    &g_f32,
+                                    g_info.dims[1] as usize,
+                                    g_info.dims[0] as usize,
+                                    versor_seed,
+                                )?,
+                                quantize_clifford3_matrix(
+                                    &u_f32,
+                                    u_info.dims[1] as usize,
+                                    u_info.dims[0] as usize,
+                                    versor_seed,
+                                )?,
+                                quantize_clifford3_matrix(
+                                    &d_f32,
+                                    d_info.dims[1] as usize,
+                                    d_info.dims[0] as usize,
+                                    versor_seed,
+                                )?,
                             ),
                         };
 
@@ -572,20 +736,36 @@ impl VrcAutonomousCompiler {
                                 &mut d_buf,
                             )?;
 
-                            let (gate_asym64, up_asym64, down_asym64, format_type) = match codec_mode {
-                                VrcCodecMode::Asym64 => (
-                                    quantize_asym64_refined(&g_buf, 2)?,
-                                    quantize_asym64_refined(&u_buf, 2)?,
-                                    quantize_asym64_refined(&d_buf, 2)?,
-                                    VRC_EXPERT_FORMAT_ASYM64,
-                                ),
-                                VrcCodecMode::Clifford3 => (
-                                    quantize_clifford3_matrix(&g_buf, moe_expert_dim as usize, d_model as usize, versor_seed)?,
-                                    quantize_clifford3_matrix(&u_buf, moe_expert_dim as usize, d_model as usize, versor_seed)?,
-                                    quantize_clifford3_matrix(&d_buf, d_model as usize, moe_expert_dim as usize, versor_seed)?,
-                                    VRC_EXPERT_FORMAT_CLIFFORD3,
-                                ),
-                            };
+                            let (gate_asym64, up_asym64, down_asym64, format_type) =
+                                match codec_mode {
+                                    VrcCodecMode::Asym64 => (
+                                        quantize_asym64_refined(&g_buf, 2)?,
+                                        quantize_asym64_refined(&u_buf, 2)?,
+                                        quantize_asym64_refined(&d_buf, 2)?,
+                                        VRC_EXPERT_FORMAT_ASYM64,
+                                    ),
+                                    VrcCodecMode::Clifford3 => (
+                                        quantize_clifford3_matrix(
+                                            &g_buf,
+                                            moe_expert_dim as usize,
+                                            d_model as usize,
+                                            versor_seed,
+                                        )?,
+                                        quantize_clifford3_matrix(
+                                            &u_buf,
+                                            moe_expert_dim as usize,
+                                            d_model as usize,
+                                            versor_seed,
+                                        )?,
+                                        quantize_clifford3_matrix(
+                                            &d_buf,
+                                            d_model as usize,
+                                            moe_expert_dim as usize,
+                                            versor_seed,
+                                        )?,
+                                        VRC_EXPERT_FORMAT_CLIFFORD3,
+                                    ),
+                                };
 
                             experts.push(VrcMoeExpertPayload {
                                 expert_idx: e as u32,
@@ -626,7 +806,11 @@ impl VrcAutonomousCompiler {
         if has_shexp {
             flags |= VRC_FLAG_AUTONOMOUS_SHARED_EXP;
         }
-        let is_neox = arch == "olmoe" || arch == "olmo" || arch == "qwen" || arch == "qwen2" || arch == "stablelm";
+        let is_neox = arch == "olmoe"
+            || arch == "olmo"
+            || arch == "qwen"
+            || arch == "qwen2"
+            || arch == "stablelm";
         if is_neox {
             flags |= VRC_FLAG_AUTONOMOUS_ROPE_NEOX;
         }
@@ -688,7 +872,9 @@ impl VrcAutonomousCompiler {
             tokenizer_type: 0,
         };
 
-        println!("  * Serializing 64B & 4096B page-aligned standalone .vrc v6 container to disk...");
+        println!(
+            "  * Serializing 64B & 4096B page-aligned standalone .vrc v6 container to disk..."
+        );
         VrcAutonomousWriter::write_to_file(
             output_vrc.as_ref(),
             header,
@@ -703,11 +889,15 @@ impl VrcAutonomousCompiler {
             &output_weight_payload,
             &dense_layers,
             moe_layers.as_deref(),
-        ).map_err(|e| format!("Failed to write autonomous .vrc file: {:?}", e))?;
+        )
+        .map_err(|e| format!("Failed to write autonomous .vrc file: {:?}", e))?;
 
         let elapsed = t_start.elapsed().as_secs_f64();
         println!("-------------------------------------------------------------------------------");
-        println!("SUCCESS: Standalone .vrc v6 autonomous container crystallized in {:.2} s", elapsed);
+        println!(
+            "SUCCESS: Standalone .vrc v6 autonomous container crystallized in {:.2} s",
+            elapsed
+        );
         println!("  * Output artifact: {}", output_vrc.as_ref().display());
         println!("  * Zero GGUF dependency: Can be loaded directly by open_autonomous");
         println!("-------------------------------------------------------------------------------");

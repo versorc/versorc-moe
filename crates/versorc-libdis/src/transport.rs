@@ -147,9 +147,9 @@ impl ExpertShardMap {
                     channel_name: ipc_name.to_string(),
                 }
             } else {
-                let addr: SocketAddr = target_trimmed
-                    .parse()
-                    .map_err(|e| format!("Invalid remote socket address '{}': {}", target_trimmed, e))?;
+                let addr: SocketAddr = target_trimmed.parse().map_err(|e| {
+                    format!("Invalid remote socket address '{}': {}", target_trimmed, e)
+                })?;
                 ExpertHost::RemoteTcp { endpoint: addr }
             };
 
@@ -265,6 +265,7 @@ impl PersistentSocketPool {
 
     /// Executes a full RPC roundtrip (`send_forward_request` + `read_forward_response_slice_auth`)
     /// directly writing into a pre-allocated slice `out_y` (ZERO heap allocations).
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_rpc_slice(
         &self,
         endpoint: SocketAddr,
@@ -306,6 +307,7 @@ impl PersistentSocketPool {
     }
 
     /// Executes a full RPC roundtrip writing into a `Vec<f32>`, delegating to `execute_rpc_slice`.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_rpc(
         &self,
         endpoint: SocketAddr,
@@ -317,6 +319,14 @@ impl PersistentSocketPool {
         out_y: &mut Vec<f32>,
     ) -> io::Result<bool> {
         out_y.resize(x.len(), 0.0);
-        self.execute_rpc_slice(endpoint, seq, layer, expert, weight, x, out_y.as_mut_slice())
+        self.execute_rpc_slice(
+            endpoint,
+            seq,
+            layer,
+            expert,
+            weight,
+            x,
+            out_y.as_mut_slice(),
+        )
     }
 }

@@ -190,7 +190,7 @@ impl VrcAsym64Block {
     #[inline]
     pub fn nibble(&self, i: usize) -> u8 {
         let byte = self.qs[i / 2];
-        if i % 2 == 0 {
+        if i.is_multiple_of(2) {
             byte & 0x0f
         } else {
             byte >> 4
@@ -247,7 +247,7 @@ impl VrcAsym64Block {
 
 /// Exact serialised size for `n` weights. Errors instead of silently padding.
 pub fn asym64_size(n_weights: usize) -> Result<usize, String> {
-    if n_weights % ASYM64_WEIGHTS != 0 {
+    if !n_weights.is_multiple_of(ASYM64_WEIGHTS) {
         return Err(format!(
             "asym64 needs a multiple of {} weights, got {} (padding is not permitted)",
             ASYM64_WEIGHTS, n_weights
@@ -260,7 +260,7 @@ pub fn asym64_size(n_weights: usize) -> Result<usize, String> {
 pub fn quantize_asym64(w: &[f32]) -> Result<Vec<u8>, String> {
     let total = asym64_size(w.len())?;
     let mut out = Vec::with_capacity(total);
-    for chunk in w.chunks_exact(ASYM64_WEIGHTS) {
+    for chunk in w.as_chunks::<ASYM64_WEIGHTS>().0 {
         out.extend_from_slice(&VrcAsym64Block::quantize(chunk).to_bytes());
     }
     Ok(out)
@@ -281,11 +281,18 @@ pub fn dequantize_asym64(bytes: &[u8], out: &mut Vec<f32>) {
 
 /// Per-block sums of `x`, computed once per input row and reused by every block in it.
 pub fn block_sums(x: &[f32]) -> Vec<f32> {
-    x.chunks_exact(ASYM64_WEIGHTS)
+    x.as_chunks::<ASYM64_WEIGHTS>()
+        .0
+        .iter()
         .map(|c| c.iter().sum())
         .collect()
 }
 
+/// AVX2 dot product over a single 64-weight `VrcAsym64` block.
+///
+/// # Safety
+///
+/// Requires `avx2` + `fma`, `qs_ptr` valid for 32 readable bytes, and `x_ptr` valid for 64 readable `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn dot_asym64_block_avx2(qs_ptr: *const u8, x_ptr: *const f32) -> f32 {
@@ -349,21 +356,21 @@ pub fn dot_row_asym64(bytes: &[u8], x: &[f32], x_sums: &[f32]) -> f32 {
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             let mut acc = 0.0f32;
-            for b in 0..n_blocks {
+            for (b, &x_sum) in x_sums.iter().enumerate().take(n_blocks) {
                 let off = b * ASYM64_BYTES;
                 let d = f16_bits_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
                 let m = f16_bits_to_f32(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]));
                 let qs_ptr = unsafe { bytes.as_ptr().add(off + 4) };
                 let x_ptr = unsafe { x.as_ptr().add(b * ASYM64_WEIGHTS) };
                 let inner = unsafe { dot_asym64_block_avx2(qs_ptr, x_ptr) };
-                acc += d * inner + m * x_sums[b];
+                acc += d * inner + m * x_sum;
             }
             return acc;
         }
     }
 
     let mut acc = 0.0f32;
-    for (b, chunk) in x.chunks_exact(ASYM64_WEIGHTS).enumerate() {
+    for (b, chunk) in x.as_chunks::<ASYM64_WEIGHTS>().0.iter().enumerate() {
         let blk = VrcAsym64Block::from_bytes(&bytes[b * ASYM64_BYTES..(b + 1) * ASYM64_BYTES]);
         acc += blk.dot(chunk, x_sums[b]);
     }
@@ -427,7 +434,7 @@ pub fn quantize_asym64_refined(w: &[f32], iters: usize) -> Result<Vec<u8>, Strin
     let total = asym64_size(w.len())?;
     let n = ASYM64_WEIGHTS as f32;
     let mut out = Vec::with_capacity(total);
-    for chunk in w.chunks_exact(ASYM64_WEIGHTS) {
+    for chunk in w.as_chunks::<ASYM64_WEIGHTS>().0 {
         let w_min = chunk.iter().cloned().fold(f32::INFINITY, f32::min);
         let w_max = chunk.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut d = (w_max - w_min) / 15.0;
@@ -463,7 +470,7 @@ pub fn quantize_asym64_refined(w: &[f32], iters: usize) -> Result<Vec<u8>, Strin
                 break;
             }
             // stop if the solution has converged in f16 storage
-            let (cur_d, cur_m) = (f32_to_f16_bits(d as f32), f32_to_f16_bits(m as f32));
+            let (cur_d, cur_m) = (f32_to_f16_bits(d), f32_to_f16_bits(m));
             d = nd as f32;
             m = nm as f32;
             if f32_to_f16_bits(d) == cur_d && f32_to_f16_bits(m) == cur_m {
@@ -504,11 +511,14 @@ pub fn quantize_asym64_refined(w: &[f32], iters: usize) -> Result<Vec<u8>, Strin
 /// Present so the asymmetric claim can be compared against the symmetric ceiling on the
 /// same data instead of being asserted from a quoted number.
 pub fn quantize_sym64(w: &[f32]) -> Result<Vec<u8>, String> {
-    if w.len() % ASYM64_WEIGHTS != 0 {
-        return Err(format!("sym64 needs a multiple of {} weights", ASYM64_WEIGHTS));
+    if !w.len().is_multiple_of(ASYM64_WEIGHTS) {
+        return Err(format!(
+            "sym64 needs a multiple of {} weights",
+            ASYM64_WEIGHTS
+        ));
     }
     let mut out = Vec::with_capacity(w.len() / ASYM64_WEIGHTS * SYM64_BYTES);
-    for chunk in w.chunks_exact(ASYM64_WEIGHTS) {
+    for chunk in w.as_chunks::<ASYM64_WEIGHTS>().0 {
         let amax = chunk.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
         let d = if amax > 0.0 { amax / 7.0 } else { 0.0 };
         let d_bits = f32_to_f16_bits(d);
@@ -596,7 +606,17 @@ mod tests {
     #[test]
     fn f16_roundtrip_is_exact_for_representable_values_and_monotone() {
         // exactly representable in IEEE-754 half (powers of two, and the f16 max)
-        for v in [0.0f32, 1.0, -1.0, 0.5, 0.25, 2.0, 0.0009765625, 65504.0, -65504.0] {
+        for v in [
+            0.0f32,
+            1.0,
+            -1.0,
+            0.5,
+            0.25,
+            2.0,
+            0.0009765625,
+            65504.0,
+            -65504.0,
+        ] {
             let back = f16_bits_to_f32(f32_to_f16_bits(v));
             assert_eq!(back, v, "f16 roundtrip lost {v}");
         }
@@ -607,7 +627,10 @@ mod tests {
             let back = f16_bits_to_f32(f32_to_f16_bits(v));
             assert!(back.is_finite());
             let rel = ((back - v) / v).abs();
-            assert!(rel <= 2f32.powi(-11), "{v} -> {back} (rel {rel:e}) exceeds half an f16 ulp");
+            assert!(
+                rel <= 2f32.powi(-11),
+                "{v} -> {back} (rel {rel:e}) exceeds half an f16 ulp"
+            );
         }
         // Below the f16 normal minimum (2^-14 = 6.1035e-5) the grid is absolute, so a
         // relative bound is meaningless: IEEE only guarantees half a subnormal ulp (2^-25).
@@ -637,7 +660,10 @@ mod tests {
             let mine = f32_to_f16_bits(v);
             let theirs = versorc_core_f16::f32_to_f16(v);
             if std::arch::is_x86_feature_detected!("f16c") {
-                assert_eq!(mine, theirs, "RNE mismatch at {v}: {mine:#06x} vs {theirs:#06x}");
+                assert_eq!(
+                    mine, theirs,
+                    "RNE mismatch at {v}: {mine:#06x} vs {theirs:#06x}"
+                );
                 checked += 1;
             }
         }
@@ -667,7 +693,9 @@ mod tests {
 
     #[test]
     fn quantize_dequantize_roundtrip_is_close_and_constant_block_is_exact() {
-        let w: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() * 2.5 - 1.25).collect();
+        let w: Vec<f32> = (0..64)
+            .map(|i| (i as f32 * 0.37).sin() * 2.5 - 1.25)
+            .collect();
         let q = quantize_asym64(&w).unwrap();
         assert_eq!(q.len(), 36);
         let mut back = Vec::new();
@@ -677,8 +705,15 @@ mod tests {
         let w_min = w.iter().cloned().fold(f32::INFINITY, f32::min);
         let w_max = w.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let step = (w_max - w_min) / 15.0;
-        let max_err = w.iter().zip(&back).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_err <= step * 1.001, "max err {max_err} exceeds one quantization step {step}");
+        let max_err = w
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= step * 1.001,
+            "max err {max_err} exceeds one quantization step {step}"
+        );
         let c = cosine(&w, &back);
         assert!(c > 0.995, "cosine after roundtrip {c}");
         let flat = vec![3.25f32; 64];
@@ -692,8 +727,12 @@ mod tests {
 
     #[test]
     fn fused_dot_equals_materialised_dot() {
-        let w: Vec<f32> = (0..1408).map(|i| ((i * 7 % 101) as f32 / 50.0) - 1.0).collect();
-        let x: Vec<f32> = (0..1408).map(|i| ((i * 13 % 97) as f32 / 40.0) - 1.2).collect();
+        let w: Vec<f32> = (0..1408)
+            .map(|i| ((i * 7 % 101) as f32 / 50.0) - 1.0)
+            .collect();
+        let x: Vec<f32> = (0..1408)
+            .map(|i| ((i * 13 % 97) as f32 / 40.0) - 1.2)
+            .collect();
         let bytes = quantize_asym64(&w).unwrap();
         let sums = block_sums(&x);
         let fused = dot_row_asym64(&bytes, &x, &sums);

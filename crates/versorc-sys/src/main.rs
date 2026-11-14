@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 // Designed for AMD Ryzen 7 (16 Threads) + NVIDIA RTX 4050 Dedicated GPU
 // ============================================================================
 
-
 const SHM_HEARTBEAT_PATH: &str = "/dev/shm/versorc_heartbeat";
 const SHM_STATUS_PATH: &str = "/dev/shm/hardware_status";
 const SHM_MODE_PATH: &str = "/dev/shm/versorc_mode";
@@ -53,10 +52,12 @@ impl AmdNvidiaThermalGovernor {
             for entry in entries.flatten() {
                 let hwmon_path = entry.path();
                 let name_path = hwmon_path.join("name");
-                
+
                 let is_amd_sensor = if let Ok(name_content) = fs::read_to_string(&name_path) {
                     let name_str = name_content.trim().to_lowercase();
-                    name_str.contains("k10temp") || name_str.contains("zenpower") || name_str.contains("acpitz")
+                    name_str.contains("k10temp")
+                        || name_str.contains("zenpower")
+                        || name_str.contains("acpitz")
                 } else {
                     false
                 };
@@ -121,7 +122,10 @@ impl AmdNvidiaThermalGovernor {
 
         // 2. Fast fallback via nvidia-smi
         let output = Command::new("nvidia-smi")
-            .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
+            .args([
+                "--query-gpu=temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ])
             .output();
 
         if let Ok(out) = output {
@@ -142,7 +146,9 @@ impl AmdNvidiaThermalGovernor {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
                     let name_str = name.to_string_lossy();
-                    if name_str.starts_with("cpu") && name_str[3..].chars().all(|c| c.is_ascii_digit()) {
+                    if name_str.starts_with("cpu")
+                        && name_str[3..].chars().all(|c| c.is_ascii_digit())
+                    {
                         let epp_path = entry.path().join("cpufreq/energy_performance_preference");
                         if epp_path.exists() {
                             let _ = fs::write(&epp_path, epp_mode);
@@ -215,8 +221,11 @@ impl StaccatoEngine {
 
                 let (burst_ratio_x1000, peak_target) = if temp_mc > 75_000 || load_x100 > 1200 {
                     if !in_panic {
-                        let current_user = env::var("USER").unwrap_or_else(|_| "versorc".to_string());
-                        let _ = Command::new("pkill").args(["-CONT", "-u", &current_user]).output();
+                        let current_user =
+                            env::var("USER").unwrap_or_else(|_| "versorc".to_string());
+                        let _ = Command::new("pkill")
+                            .args(["-CONT", "-u", &current_user])
+                            .output();
                         in_panic = true;
                         println!("[STACCATO] Panic/Failsafe mode activated. Resuming threads (User: {}).", current_user);
                     }
@@ -267,7 +276,12 @@ impl StaccatoEngine {
     }
 
     fn write_shm_intensity(val: u8) {
-        if let Ok(mut f) = OpenOptions::new().create(true).write(true).open(SHM_HEARTBEAT_PATH) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(SHM_HEARTBEAT_PATH)
+        {
             let _ = f.write_all(&[val]);
             let _ = f.flush();
         }
@@ -277,7 +291,9 @@ impl StaccatoEngine {
         // 1. Try thermal_zone0
         if let Ok(content) = fs::read_to_string("/sys/class/thermal/thermal_zone0/temp") {
             if let Ok(val) = content.trim().parse::<i64>() {
-                if val > 0 { return val; }
+                if val > 0 {
+                    return val;
+                }
             }
         }
         // 2. Fallback to AMD hwmon (k10temp)
@@ -286,7 +302,9 @@ impl StaccatoEngine {
                 let temp_path = entry.path().join("temp1_input");
                 if let Ok(c) = fs::read_to_string(temp_path) {
                     if let Ok(val) = c.trim().parse::<i64>() {
-                        if val > 0 { return val; }
+                        if val > 0 {
+                            return val;
+                        }
                     }
                 }
             }
@@ -509,7 +527,11 @@ fn query_nvidia_rtx_metrics() -> NvidiaGpuMetrics {
                 let temp = parts[1].parse::<u32>().unwrap_or(0);
                 let mem_used = parts[2].parse::<u32>().unwrap_or(0);
                 let mem_total = parts[3].parse::<u32>().unwrap_or(6144);
-                let ver_str = if parts.len() >= 5 { format!("NVIDIA {}", parts[4]) } else { driver_ver };
+                let ver_str = if parts.len() >= 5 {
+                    format!("NVIDIA {}", parts[4])
+                } else {
+                    driver_ver
+                };
                 return NvidiaGpuMetrics {
                     utilization_pct: util,
                     temp_c: temp,
@@ -564,7 +586,10 @@ fn is_process_using_gpu(pid: i32, cmd_lower: &str) -> bool {
         for entry in entries.flatten() {
             if let Ok(link) = fs::read_link(entry.path()) {
                 let link_str = link.to_string_lossy().to_lowercase();
-                if link_str.contains("/dev/nvidia") || link_str.contains("/dev/dri/card") || link_str.contains("/dev/dri/render") {
+                if link_str.contains("/dev/nvidia")
+                    || link_str.contains("/dev/dri/card")
+                    || link_str.contains("/dev/dri/render")
+                {
                     return true;
                 }
             }
@@ -652,8 +677,8 @@ fn fetch_process_list() -> (Vec<ProcessInfo>, Vec<ProcessInfo>) {
         }
     }
 
-    cpu_procs.sort_by(|a, b| b.mem_kb.cmp(&a.mem_kb));
-    gpu_procs.sort_by(|a, b| b.mem_kb.cmp(&a.mem_kb));
+    cpu_procs.sort_by_key(|p| std::cmp::Reverse(p.mem_kb));
+    gpu_procs.sort_by_key(|p| std::cmp::Reverse(p.mem_kb));
     cpu_procs.truncate(8);
     gpu_procs.truncate(8);
 
@@ -669,7 +694,10 @@ fn read_per_core_stats() -> Vec<CpuCoreStat> {
     let mut stats = Vec::new();
     if let Ok(content) = fs::read_to_string("/proc/stat") {
         for line in content.lines() {
-            if line.starts_with("cpu") && line.len() > 3 && line.chars().nth(3).unwrap().is_ascii_digit() {
+            if line.starts_with("cpu")
+                && line.len() > 3
+                && line.chars().nth(3).unwrap().is_ascii_digit()
+            {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 5 {
                     let user: u64 = parts[1].parse().unwrap_or(0);
@@ -744,8 +772,12 @@ fn run_terminal_cockpit_dashboard() {
         let mut cpu_percents = vec![0.0f64; num_cores];
         for i in 0..num_cores {
             if i < curr_cpu_stats.len() && i < prev_cpu_stats.len() {
-                let d_total = curr_cpu_stats[i].total.saturating_sub(prev_cpu_stats[i].total) as f64;
-                let d_idle = curr_cpu_stats[i].idle.saturating_sub(prev_cpu_stats[i].idle) as f64;
+                let d_total = curr_cpu_stats[i]
+                    .total
+                    .saturating_sub(prev_cpu_stats[i].total) as f64;
+                let d_idle = curr_cpu_stats[i]
+                    .idle
+                    .saturating_sub(prev_cpu_stats[i].idle) as f64;
                 if d_total > 0.0 {
                     cpu_percents[i] = ((d_total - d_idle) / d_total * 100.0).clamp(0.0, 100.0);
                 }
@@ -780,26 +812,54 @@ fn run_terminal_cockpit_dashboard() {
         println!("\x1B[1;36m================================================================================\x1B[0m");
 
         println!("\x1B[1;34m [AMD RYZEN 7 (16 CPU THREADS)] \x1B[0m      \x1B[1;35m [NVIDIA GEFORCE RTX 4050 DEDICATED] \x1B[0m");
-        
+
         let display_rows = 8;
         for r in 0..display_rows {
             let c_left = r;
             let c_right = r + 8;
 
-            let pct_left = if c_left < cpu_percents.len() { cpu_percents[c_left] } else { 0.0 };
+            let pct_left = if c_left < cpu_percents.len() {
+                cpu_percents[c_left]
+            } else {
+                0.0
+            };
             let w_left = ((pct_left as usize) * 10) / 100;
-            let bar_left = format!("[{}{}{}]", "\x1B[1;32m", "|".repeat(w_left), " ".repeat(10 - w_left));
+            let bar_left = format!(
+                "[{}{}{}]",
+                "\x1B[1;32m",
+                "|".repeat(w_left),
+                " ".repeat(10 - w_left)
+            );
 
             if c_right < cpu_percents.len() {
                 let pct_right = cpu_percents[c_right];
                 let w_right = ((pct_right as usize) * 10) / 100;
-                let bar_right = format!("[{}{}{}]", "\x1B[1;32m", "|".repeat(w_right), " ".repeat(10 - w_right));
+                let bar_right = format!(
+                    "[{}{}{}]",
+                    "\x1B[1;32m",
+                    "|".repeat(w_right),
+                    " ".repeat(10 - w_right)
+                );
 
                 if r == 0 {
                     let gpu_w = ((nvidia_metrics.utilization_pct as usize) * 12) / 100;
-                    let gpu_bar = format!("[{}{}{}]", "\x1B[1;35m", "|".repeat(gpu_w), " ".repeat(12 - gpu_w));
-                    println!(" T{:<2} {} {:>4.0}% | T{:<2} {} {:>4.0}% | GPU Util : {} {:>3}%", 
-                             c_left, bar_left, pct_left, c_right, bar_right, pct_right, gpu_bar, nvidia_metrics.utilization_pct);
+                    let gpu_bar = format!(
+                        "[{}{}{}]",
+                        "\x1B[1;35m",
+                        "|".repeat(gpu_w),
+                        " ".repeat(12 - gpu_w)
+                    );
+                    println!(
+                        " T{:<2} {} {:>4.0}% | T{:<2} {} {:>4.0}% | GPU Util : {} {:>3}%",
+                        c_left,
+                        bar_left,
+                        pct_left,
+                        c_right,
+                        bar_right,
+                        pct_right,
+                        gpu_bar,
+                        nvidia_metrics.utilization_pct
+                    );
                 } else if r == 1 {
                     println!(" T{:<2} {} {:>4.0}% | T{:<2} {} {:>4.0}% | GPU Temp : \x1B[1;31m{} C\x1B[0m", 
                              c_left, bar_left, pct_left, c_right, bar_right, pct_right, nvidia_metrics.temp_c);
@@ -821,7 +881,11 @@ fn run_terminal_cockpit_dashboard() {
             Some(mv) => format!("{:.2}V", mv as f64 / 1000.0),
             None => "AC-Online".to_string(),
         };
-        let gpu_temp_str = if nvidia_metrics.temp_c > 0 { format!("{} C", nvidia_metrics.temp_c) } else { "Sleep".to_string() };
+        let gpu_temp_str = if nvidia_metrics.temp_c > 0 {
+            format!("{} C", nvidia_metrics.temp_c)
+        } else {
+            "Sleep".to_string()
+        };
 
         println!("\x1B[1;34m[THERMODYNAMICS]\x1B[0m Temp CPU: \x1B[1;31m{:.1} C\x1B[0m | Temp GPU: \x1B[1;35m{}\x1B[0m | Power: \x1B[1;32m{}\x1B[0m | Load: \x1B[1;33m{:.2}\x1B[0m | Mode: \x1B[1;35m{}\x1B[0m", 
                  cpu_temp_c, gpu_temp_str, bat_str, load_float, mode.trim().to_uppercase());
@@ -829,8 +893,8 @@ fn run_terminal_cockpit_dashboard() {
         let heart_bar_width = ((heartbeat_val as usize) * 18) / 255;
         let heart_bar = "|".repeat(heart_bar_width);
         let heart_space = " ".repeat(18 - heart_bar_width);
-        println!("\x1B[1;34m[STACCATO HEARTBEAT]\x1B[0m Pulse: {} [{}\x1B[1;36m{}\x1B[0m{}] | IPC: \x1B[1;32m{}\x1B[0m", 
-                 heartbeat_val, "\x1B[1;36m", heart_bar, heart_space, hw_status.trim());
+        println!("\x1B[1;34m[STACCATO HEARTBEAT]\x1B[0m Pulse: {} [\x1B[1;36m\x1B[1;36m{}\x1B[0m{}] | IPC: \x1B[1;32m{}\x1B[0m", 
+                 heartbeat_val, heart_bar, heart_space, hw_status.trim());
 
         if let Some(ref msg) = kill_message {
             println!("\n\x1B[1;41;37m {} \x1B[0m", msg);
@@ -844,9 +908,15 @@ fn run_terminal_cockpit_dashboard() {
             let truncated_cmd: String = proc.cmd.chars().take(45).collect();
 
             if is_selected {
-                println!("\x1B[1;30;47m > {:<6} {:<8} {:<10.1} {:<45} < \x1B[0m", proc.pid, proc.user, mem_mb, truncated_cmd);
+                println!(
+                    "\x1B[1;30;47m > {:<6} {:<8} {:<10.1} {:<45} < \x1B[0m",
+                    proc.pid, proc.user, mem_mb, truncated_cmd
+                );
             } else {
-                println!("   {:<6} {:<8} {:<10.1} {:<45}", proc.pid, proc.user, mem_mb, truncated_cmd);
+                println!(
+                    "   {:<6} {:<8} {:<10.1} {:<45}",
+                    proc.pid, proc.user, mem_mb, truncated_cmd
+                );
             }
         }
 
@@ -858,9 +928,15 @@ fn run_terminal_cockpit_dashboard() {
             let truncated_cmd: String = proc.cmd.chars().take(45).collect();
 
             if is_selected {
-                println!("\x1B[1;30;47m > {:<6} {:<8} {:<10.1} {:<45} < \x1B[0m", proc.pid, proc.user, mem_mb, truncated_cmd);
+                println!(
+                    "\x1B[1;30;47m > {:<6} {:<8} {:<10.1} {:<45} < \x1B[0m",
+                    proc.pid, proc.user, mem_mb, truncated_cmd
+                );
             } else {
-                println!("   {:<6} {:<8} {:<10.1} {:<45}", proc.pid, proc.user, mem_mb, truncated_cmd);
+                println!(
+                    "   {:<6} {:<8} {:<10.1} {:<45}",
+                    proc.pid, proc.user, mem_mb, truncated_cmd
+                );
             }
         }
 
@@ -870,7 +946,11 @@ fn run_terminal_cockpit_dashboard() {
         let mut input_buf = [0u8; 8];
         #[cfg(target_os = "linux")]
         unsafe {
-            let bytes_read = libc::read(libc::STDIN_FILENO, input_buf.as_mut_ptr() as *mut libc::c_void, input_buf.len());
+            let bytes_read = libc::read(
+                libc::STDIN_FILENO,
+                input_buf.as_mut_ptr() as *mut libc::c_void,
+                input_buf.len(),
+            );
             if bytes_read > 0 {
                 let bytes = &input_buf[..bytes_read as usize];
                 if bytes == b"q" || bytes == b"\x03" {
@@ -884,15 +964,19 @@ fn run_terminal_cockpit_dashboard() {
                     if selected_idx + 1 < all_procs.len() {
                         selected_idx += 1;
                     }
-                } else if bytes == b"k" || bytes == b"\r" || bytes == b"\n" {
-                    if selected_idx < all_procs.len() {
-                        let target_proc = &all_procs[selected_idx];
-                        let res = libc::kill(target_proc.pid, libc::SIGKILL);
-                        if res == 0 {
-                            kill_message = Some(format!("Proceso {} ({}) terminado exitosamente", target_proc.pid, target_proc.cmd.chars().take(20).collect::<String>()));
-                        } else {
-                            kill_message = Some(format!("Fallo al matar proceso {}", target_proc.pid));
-                        }
+                } else if (bytes == b"k" || bytes == b"\r" || bytes == b"\n")
+                    && selected_idx < all_procs.len()
+                {
+                    let target_proc = &all_procs[selected_idx];
+                    let res = libc::kill(target_proc.pid, libc::SIGKILL);
+                    if res == 0 {
+                        kill_message = Some(format!(
+                            "Proceso {} ({}) terminado exitosamente",
+                            target_proc.pid,
+                            target_proc.cmd.chars().take(20).collect::<String>()
+                        ));
+                    } else {
+                        kill_message = Some(format!("Fallo al matar proceso {}", target_proc.pid));
                     }
                 }
             }
@@ -917,7 +1001,9 @@ fn main() {
     }
 
     println!("=== CNET UNIFIED SYSTEM SUITE v25.0 (AMD RYZEN + NVIDIA RTX RUST) ===");
-    println!("[ORCHESTRATION] Servidor de Gobernancia Segura: AMD-Pstate EPP + NVML + Staccato Pulse");
+    println!(
+        "[ORCHESTRATION] Servidor de Gobernancia Segura: AMD-Pstate EPP + NVML + Staccato Pulse"
+    );
 
     let mut thermal_gov = AmdNvidiaThermalGovernor::new();
     let staccato = StaccatoEngine::new();
@@ -940,8 +1026,11 @@ fn main() {
             // NATIVE PERMISSIVE MODE (FPU / GAMING / CRITICAL PROCESSES):
             // 1. Zero clock throttling or core pinning interference.
             // 2. Thermal control 100% delegated to proactive hardware fan curves.
-            let _ = fs::write(SHM_MODE_PATH, "PERMISSIVE_PASSTHROUGH (Native Drivers Active)");
-            if cycle_count % 3 == 0 {
+            let _ = fs::write(
+                SHM_MODE_PATH,
+                "PERMISSIVE_PASSTHROUGH (Native Drivers Active)",
+            );
+            if cycle_count.is_multiple_of(3) {
                 versorc_sys::hardware_fan_curve::HardwareFanCurve::apply_proactive_curve();
             }
         } else {
@@ -950,7 +1039,7 @@ fn main() {
             harmonic_governor.inspect(current_temp_mc, &mut thermal_gov);
             core_rotator.tick_and_rotate();
 
-            if cycle_count % 3 == 0 {
+            if cycle_count.is_multiple_of(3) {
                 omni_engine.inspect_processes();
                 HardwareWatchdog::inspect();
                 versorc_sys::hardware_fan_curve::HardwareFanCurve::apply_proactive_curve();

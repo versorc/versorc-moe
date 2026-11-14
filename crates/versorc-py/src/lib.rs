@@ -258,12 +258,9 @@ impl VrcEngine {
         let t0 = Instant::now();
 
         for step in 0..max_tokens {
-            let next = self.backend.step_generate(
-                curr,
-                start_pos + step,
-                &params,
-                DETERMINISTIC_RNG,
-            )?;
+            let next =
+                self.backend
+                    .step_generate(curr, start_pos + step, &params, DETERMINISTIC_RNG)?;
             let piece = self.tokenizer.decode(&[next]);
             let eos = self.tokenizer.eos_id.map(|e| e == next).unwrap_or(false)
                 || piece.contains("<|im_end|>")

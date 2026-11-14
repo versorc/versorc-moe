@@ -8,10 +8,10 @@
 // - Hybrid SSM / Gated DeltaNet + Gated Attention (Qwen3.5, Qwen3.6)
 // ============================================================================
 
-use std::sync::Arc;
-use versorc_core::GgufMmapTensorReader;
 use crate::attention::{GqaAttentionLayer, GqaConfig, RoPeTable};
 use crate::mamba::{MambaConfig, MambaLayerState, MambaSsmLayer};
+use std::sync::Arc;
+use versorc_core::GgufMmapTensorReader;
 
 /// Supported neural network architecture families.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +92,11 @@ impl ArchitectureBuilder {
         d_model: usize,
         reader: &Arc<GgufMmapTensorReader>,
         max_seq_len: usize,
-    ) -> (Vec<LayerSequenceOperator>, Vec<LayerRuntimeState>, Option<RoPeTable>) {
+    ) -> (
+        Vec<LayerSequenceOperator>,
+        Vec<LayerRuntimeState>,
+        Option<RoPeTable>,
+    ) {
         let mut operators = Vec::with_capacity(total_layers);
         let mut states = Vec::with_capacity(total_layers);
 
@@ -102,17 +106,33 @@ impl ArchitectureBuilder {
                     .get_u32_meta("qwen35.full_attention_interval")
                     .unwrap_or(4) as usize;
 
-                let n_heads = reader.get_u32_meta("qwen35.attention.head_count").unwrap_or(16) as usize;
-                let n_kv_heads = reader.get_u32_meta("qwen35.attention.head_count_kv").unwrap_or(4) as usize;
-                let key_len = reader.get_u32_meta("qwen35.attention.key_length").unwrap_or(256) as usize;
-                let rope_theta = reader.get_f32_meta("qwen35.rope.freq_base").unwrap_or(10_000_000.0);
-                let rope_dim = reader.get_u32_meta("qwen35.rope.dimension_count").unwrap_or(64) as usize;
+                let n_heads = reader
+                    .get_u32_meta("qwen35.attention.head_count")
+                    .unwrap_or(16) as usize;
+                let n_kv_heads = reader
+                    .get_u32_meta("qwen35.attention.head_count_kv")
+                    .unwrap_or(4) as usize;
+                let key_len = reader
+                    .get_u32_meta("qwen35.attention.key_length")
+                    .unwrap_or(256) as usize;
+                let rope_theta = reader
+                    .get_f32_meta("qwen35.rope.freq_base")
+                    .unwrap_or(10_000_000.0);
+                let rope_dim = reader
+                    .get_u32_meta("qwen35.rope.dimension_count")
+                    .unwrap_or(64) as usize;
 
-                let conv_kernel = reader.get_u32_meta("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
-                let group_count = reader.get_u32_meta("qwen35.ssm.group_count").unwrap_or(16) as usize;
-                let inner_size = reader.get_u32_meta("qwen35.ssm.inner_size").unwrap_or(4096) as usize;
-                let state_size = reader.get_u32_meta("qwen35.ssm.state_size").unwrap_or(128) as usize;
-                let time_step_rank = reader.get_u32_meta("qwen35.ssm.time_step_rank").unwrap_or(32) as usize;
+                let conv_kernel =
+                    reader.get_u32_meta("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
+                let group_count =
+                    reader.get_u32_meta("qwen35.ssm.group_count").unwrap_or(16) as usize;
+                let inner_size =
+                    reader.get_u32_meta("qwen35.ssm.inner_size").unwrap_or(4096) as usize;
+                let state_size =
+                    reader.get_u32_meta("qwen35.ssm.state_size").unwrap_or(128) as usize;
+                let time_step_rank = reader
+                    .get_u32_meta("qwen35.ssm.time_step_rank")
+                    .unwrap_or(32) as usize;
 
                 let gqa_config = GqaConfig {
                     d_model,
@@ -151,7 +171,9 @@ impl ArchitectureBuilder {
                             l,
                             mamba_config.clone(),
                         )));
-                        states.push(LayerRuntimeState::MambaSsm(MambaLayerState::new(&mamba_config)));
+                        states.push(LayerRuntimeState::MambaSsm(MambaLayerState::new(
+                            &mamba_config,
+                        )));
                     }
                 }
 

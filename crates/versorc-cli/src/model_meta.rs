@@ -193,7 +193,7 @@ fn sha256(chunks: &[&[u8]]) -> [u8; 32] {
         0x5be0cd19,
     ];
 
-    for block in msg.chunks_exact(64) {
+    for block in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -268,7 +268,10 @@ mod tests {
     fn sha256_matches_known_vectors() {
         let empty = sha256(&[b""]);
         assert_eq!(
-            empty.iter().map(|b| format!("{:02x}", b)).collect::<String>(),
+            empty
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         let abc = sha256(&[b"abc"]);
@@ -284,9 +287,18 @@ mod tests {
             parse_parameter_size("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"),
             Some("1.5B".to_string())
         );
-        assert_eq!(parse_parameter_size("deepseek-moe-16b-base-q4_k_m.gguf"), Some("16B".to_string()));
-        assert_eq!(parse_quantization("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"), Some("Q4_K_M".to_string()));
-        assert_eq!(parse_quantization("Qwen2.5-0.5B-Instruct-fp16.vrc"), Some("FP16".to_string()));
+        assert_eq!(
+            parse_parameter_size("deepseek-moe-16b-base-q4_k_m.gguf"),
+            Some("16B".to_string())
+        );
+        assert_eq!(
+            parse_quantization("Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf"),
+            Some("Q4_K_M".to_string())
+        );
+        assert_eq!(
+            parse_quantization("Qwen2.5-0.5B-Instruct-fp16.vrc"),
+            Some("FP16".to_string())
+        );
         assert_eq!(parse_quantization("model.vrc"), None);
         assert_eq!(parse_parameter_size("model.vrc"), None);
     }

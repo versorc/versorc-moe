@@ -22,8 +22,7 @@ use versorc_core::gguf::{block_sums, matvec_asym64, GgufMmapTensorReader, GgufTe
 use versorc_core::vrc::{VrcAutonomousModel, VRC_EXPERT_FORMAT_ASYM64};
 use versorc_tiering::{
     probe_host_memory_telemetry, BlockDescriptor, BlockId, BlockKind, DeviceTierBudgets,
-    DopExpertTagTable, GgufDirectBackingReader,
-    NvmeExtent, PhysicalTierStore, ProcessingAttractor,
+    DopExpertTagTable, GgufDirectBackingReader, NvmeExtent, PhysicalTierStore, ProcessingAttractor,
     ThermalCoolingGovernor, TriAttractorLayerVault, WeightDigest,
 };
 
@@ -35,11 +34,11 @@ use std::arch::x86_64::*;
 
 #[inline(always)]
 fn fast_exp_f32(x: f32) -> f32 {
-    let x_clamped = x.max(-87.0).min(87.0);
-    let y = x_clamped * 1.4426950408889634; // x * log2(e)
+    let x_clamped = x.clamp(-87.0, 87.0);
+    let y = x_clamped * std::f32::consts::LOG2_E;
     let n = (y + if y >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let f = y - n as f32;
-    let p = 1.0 + f * (0.69314718 + f * 0.24022651);
+    let p = 1.0 + f * (std::f32::consts::LN_2 + f * 0.240_226_5);
     let two_n = f32::from_bits(((n + 127) as u32) << 23);
     p * two_n
 }
@@ -92,9 +91,9 @@ fn silu_mul_slice(gate: &[f32], up: &[f32], dst: &mut [f32]) {
 unsafe fn silu_mul_slice_avx2(gate: &[f32], up: &[f32], dst: &mut [f32]) {
     let n = gate.len().min(up.len()).min(dst.len());
     let chunks = n / 8;
-    let c_log2e = _mm256_set1_ps(1.4426950408889634);
-    let c_poly_c1 = _mm256_set1_ps(0.69314718);
-    let c_poly_c2 = _mm256_set1_ps(0.24022651);
+    let c_log2e = _mm256_set1_ps(std::f32::consts::LOG2_E);
+    let c_poly_c1 = _mm256_set1_ps(std::f32::consts::LN_2);
+    let c_poly_c2 = _mm256_set1_ps(0.240_226_5);
     let c_one = _mm256_set1_ps(1.0);
     let c_two = _mm256_set1_ps(2.0);
     let c_clamp_min = _mm256_set1_ps(-87.0);
@@ -107,7 +106,10 @@ unsafe fn silu_mul_slice_avx2(gate: &[f32], up: &[f32], dst: &mut [f32]) {
         let vneg_x = _mm256_xor_ps(vx, _mm256_set1_ps(-0.0));
         let v_clamped = _mm256_max_ps(c_clamp_min, _mm256_min_ps(c_clamp_max, vneg_x));
         let vy = _mm256_mul_ps(v_clamped, c_log2e);
-        let vn_int = _mm256_cvtps_epi32(_mm256_round_ps(vy, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        let vn_int = _mm256_cvtps_epi32(_mm256_round_ps(
+            vy,
+            _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC,
+        ));
         let vn_float = _mm256_cvtepi32_ps(vn_int);
         let vf = _mm256_sub_ps(vy, vn_float);
         let vp = _mm256_fmadd_ps(vf, _mm256_fmadd_ps(vf, c_poly_c2, c_poly_c1), c_one);
@@ -205,7 +207,10 @@ pub fn apply_partial_rope(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") && limit == 32 {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && limit == 32
+        {
             unsafe {
                 apply_partial_rope_avx2_32(x, n_heads, head_dim, &cos_buf, &sin_buf);
             }
@@ -361,7 +366,9 @@ impl Qwen3NextConfig {
         } else {
             None
         };
-        let eos_id = r.get_u32_meta("tokenizer.ggml.eos_token_id").or(Some(151645));
+        let eos_id = r
+            .get_u32_meta("tokenizer.ggml.eos_token_id")
+            .or(Some(151645));
 
         Ok(Self {
             n_layers,
@@ -395,7 +402,7 @@ impl Qwen3NextConfig {
 pub struct SsmState {
     pub conv_history: Vec<f32>, // [d_conv, qkv_dim] = [4, 8192] = 32,768 floats
     pub conv_cursor: usize,
-    pub ssm_state: Vec<f32>,    // [num_v_heads, d_state, d_state] = [32, 128, 128] = 524,288 floats
+    pub ssm_state: Vec<f32>, // [num_v_heads, d_state, d_state] = [32, 128, 128] = 524,288 floats
 }
 
 impl SsmState {
@@ -618,27 +625,28 @@ impl Qwen3NextModel {
         let zram_cap = explicit_zram_budget.unwrap_or(tier_budgets.zram_budget_bytes as usize);
 
         // Level 1: VRAM Hot Expert Arena & Vulkan Tri-Attractor Pipelines
-        let (dgpu_pipeline, igpu_pipeline) = if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-            let d_pipe = if let Some(ref dgpu) = dual_ctx.dgpu {
-                match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(_) => None,
-                }
+        let (dgpu_pipeline, igpu_pipeline) =
+            if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
+                let d_pipe = if let Some(ref dgpu) = dual_ctx.dgpu {
+                    match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
+                    match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                (d_pipe, i_pipe)
             } else {
-                None
+                (None, None)
             };
-            let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
-                match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            (d_pipe, i_pipe)
-        } else {
-            (None, None)
-        };
         let vram_arena_opt: Option<Arc<versorc_tiering::VramHotExpertArena>> = None;
 
         // Level 4: Initialize IoUringNvmeDirectReader if on Linux, otherwise fallback to direct mmap
@@ -658,10 +666,7 @@ impl Qwen3NextModel {
 
         #[cfg(not(target_os = "linux"))]
         let backing_reader: Arc<dyn versorc_tiering::NvmeBackingReader> = Arc::new(unsafe {
-            GgufDirectBackingReader::from_raw_mmap(
-                reader.raw_mmap_ptr(),
-                reader.raw_mmap_len(),
-            )
+            GgufDirectBackingReader::from_raw_mmap(reader.raw_mmap_ptr(), reader.raw_mmap_len())
         });
 
         let tier_store = PhysicalTierStore::with_vram_and_backing(
@@ -683,9 +688,18 @@ impl Qwen3NextModel {
             let u_name = format!("blk.{}.ffn_up_exps.weight", l);
             let d_name = format!("blk.{}.ffn_down_exps.weight", l);
 
-            let g = reader.tensors.get(&g_name).ok_or_else(|| format!("Missing {}", g_name))?;
-            let u = reader.tensors.get(&u_name).ok_or_else(|| format!("Missing {}", u_name))?;
-            let d = reader.tensors.get(&d_name).ok_or_else(|| format!("Missing {}", d_name))?;
+            let g = reader
+                .tensors
+                .get(&g_name)
+                .ok_or_else(|| format!("Missing {}", g_name))?;
+            let u = reader
+                .tensors
+                .get(&u_name)
+                .ok_or_else(|| format!("Missing {}", u_name))?;
+            let d = reader
+                .tensors
+                .get(&d_name)
+                .ok_or_else(|| format!("Missing {}", d_name))?;
 
             let g_per = g.size_bytes / cfg.n_experts;
             let u_per = u.size_bytes / cfg.n_experts;
@@ -743,9 +757,18 @@ impl Qwen3NextModel {
                     digest: WeightDigest([0; 32]), // Skip hashing 46 GB at startup
                 };
                 let extents = vec![
-                    NvmeExtent { offset: g_off, len: g_per },
-                    NvmeExtent { offset: u_off, len: u_per },
-                    NvmeExtent { offset: d_off, len: d_per },
+                    NvmeExtent {
+                        offset: g_off,
+                        len: g_per,
+                    },
+                    NvmeExtent {
+                        offset: u_off,
+                        len: u_per,
+                    },
+                    NvmeExtent {
+                        offset: d_off,
+                        len: d_per,
+                    },
                 ];
 
                 if let Some(ref store) = tier_store {
@@ -862,24 +885,39 @@ impl Qwen3NextModel {
 
     /// Opens an autonomous .vrc v6 container without touching GGUF.
     /// Loads vocabulary, geometry, embeddings, attention and MoE strata directly from mmap.
-    pub fn open_autonomous(
-        vrc_path: &str,
-        max_ctx: usize,
-    ) -> Result<Self, String> {
-        let vrc = Arc::new(versorc_core::vrc::VrcAutonomousModel::open(vrc_path)
-            .map_err(|e| format!("Failed to open autonomous .vrc model container '{}': {}", vrc_path, e))?);
+    pub fn open_autonomous(vrc_path: &str, max_ctx: usize) -> Result<Self, String> {
+        let vrc = Arc::new(
+            versorc_core::vrc::VrcAutonomousModel::open(vrc_path).map_err(|e| {
+                format!(
+                    "Failed to open autonomous .vrc model container '{}': {}",
+                    vrc_path, e
+                )
+            })?,
+        );
         let h = &vrc.header;
 
         let cfg = Qwen3NextConfig {
             n_layers: h.n_layers as usize,
             d_model: h.d_model as usize,
             vocab: h.vocab_size as usize,
-            eps: if h.rms_norm_eps > 0.0 { h.rms_norm_eps } else { 1e-6 },
+            eps: if h.rms_norm_eps > 0.0 {
+                h.rms_norm_eps
+            } else {
+                1e-6
+            },
             n_attn_heads: h.n_heads as usize,
             n_kv_heads: h.n_kv_heads as usize,
-            head_dim: if h.head_dim > 0 { h.head_dim as usize } else { 256 },
+            head_dim: if h.head_dim > 0 {
+                h.head_dim as usize
+            } else {
+                256
+            },
             rot_dim: 64,
-            rope_theta: if h.rope_freq_base > 0.0 { h.rope_freq_base } else { 10000.0 },
+            rope_theta: if h.rope_freq_base > 0.0 {
+                h.rope_freq_base
+            } else {
+                10000.0
+            },
             ssm_d_inner: (h.d_model as usize) * 2,
             ssm_d_state: 128,
             ssm_d_conv: 4,
@@ -891,13 +929,20 @@ impl Qwen3NextModel {
             top_k: h.n_experts_active as usize,
             d_ff_exp: h.moe_expert_dim as usize,
             d_ff_shexp: h.ffn_hidden_dim as usize,
-            bos_id: if vrc.tokenizer_header.bos_token_id > 0 { Some(vrc.tokenizer_header.bos_token_id) } else { None },
-            eos_id: if vrc.tokenizer_header.eos_token_id > 0 { Some(vrc.tokenizer_header.eos_token_id) } else { None },
+            bos_id: if vrc.tokenizer_header.bos_token_id > 0 {
+                Some(vrc.tokenizer_header.bos_token_id)
+            } else {
+                None
+            },
+            eos_id: if vrc.tokenizer_header.eos_token_id > 0 {
+                Some(vrc.tokenizer_header.eos_token_id)
+            } else {
+                None
+            },
         };
 
-        let mmap_slice = unsafe {
-            std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len())
-        };
+        let mmap_slice =
+            unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len()) };
         let tokenizer = VersorCTokenizer::from_vrc_mmap(mmap_slice, &vrc.header)
             .map_err(|e| format!("Failed to initialize tokenizer from vrc mmap: {}", e))?;
 
@@ -928,27 +973,28 @@ impl Qwen3NextModel {
         let tag_table = DopExpertTagTable::new(cfg.n_layers, cfg.n_experts);
         let vault = TriAttractorLayerVault::new(cfg.d_model);
 
-        let (dgpu_pipeline, igpu_pipeline) = if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-            let d_pipe = if let Some(ref dgpu) = dual_ctx.dgpu {
-                match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(_) => None,
-                }
+        let (dgpu_pipeline, igpu_pipeline) =
+            if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
+                let d_pipe = if let Some(ref dgpu) = dual_ctx.dgpu {
+                    match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(dgpu)) {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
+                    match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
+                        Ok(p) => Some(Arc::new(p)),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                (d_pipe, i_pipe)
             } else {
-                None
+                (None, None)
             };
-            let i_pipe = if let Some(ref igpu) = dual_ctx.igpu {
-                match versorc_tiering::VulkanTriAttractorPipeline::create(Arc::clone(igpu)) {
-                    Ok(p) => Some(Arc::new(p)),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
-            (d_pipe, i_pipe)
-        } else {
-            (None, None)
-        };
 
         Ok(Self {
             reader,
@@ -1130,7 +1176,10 @@ impl Qwen3NextModel {
         constraint: Option<&mut crate::grammar::GrammarConstraint>,
     ) -> Result<(u32, bool), String> {
         if pos >= self.max_ctx {
-            return Err(format!("Position {} exceeds max context {}", pos, self.max_ctx));
+            return Err(format!(
+                "Position {} exceeds max context {}",
+                pos, self.max_ctx
+            ));
         }
         self.forward(token, pos)?;
         let (next_tok, should_stop) = crate::sampler::sample_token_constrained(
@@ -1156,15 +1205,16 @@ impl Qwen3NextModel {
         params: &crate::sampler::SamplingParams,
         rng_unit: f32,
     ) -> Result<u32, String> {
-        self.step_generate_constrained(token, pos, params, rng_unit, None).map(|(t, _)| t)
+        self.step_generate_constrained(token, pos, params, rng_unit, None)
+            .map(|(t, _)| t)
     }
 
     /// Evaluates Attention GQA block for layer `l` (where `l % 4 == 3`).
     fn forward_attention(&mut self, l: usize, pos: usize) -> Result<(), String> {
         let nh = self.cfg.n_attn_heads; // 16
-        let nkv = self.cfg.n_kv_heads;   // 2
-        let hd = self.cfg.head_dim;     // 256
-        let rot = self.cfg.rot_dim;     // 64
+        let nkv = self.cfg.n_kv_heads; // 2
+        let hd = self.cfg.head_dim; // 256
+        let rot = self.cfg.rot_dim; // 64
         let eps = self.cfg.eps;
 
         if let Some(ref vrc) = self.vrc_autonomous {
@@ -1173,9 +1223,30 @@ impl Qwen3NextModel {
             let k_bytes = vrc.layer_attn_k(l).ok_or("Missing layer attn_k in vrc")?;
             let v_bytes = vrc.layer_attn_v(l).ok_or("Missing layer attn_v in vrc")?;
 
-            matvec_asym64(q_bytes, nh * hd, self.cfg.d_model, &self.buf_normed, &normed_sums, &mut self.buf_q[..nh * hd]);
-            matvec_asym64(k_bytes, nkv * hd, self.cfg.d_model, &self.buf_normed, &normed_sums, &mut self.buf_k[..nkv * hd]);
-            matvec_asym64(v_bytes, nkv * hd, self.cfg.d_model, &self.buf_normed, &normed_sums, &mut self.buf_v[..nkv * hd]);
+            matvec_asym64(
+                q_bytes,
+                nh * hd,
+                self.cfg.d_model,
+                &self.buf_normed,
+                &normed_sums,
+                &mut self.buf_q[..nh * hd],
+            );
+            matvec_asym64(
+                k_bytes,
+                nkv * hd,
+                self.cfg.d_model,
+                &self.buf_normed,
+                &normed_sums,
+                &mut self.buf_k[..nkv * hd],
+            );
+            matvec_asym64(
+                v_bytes,
+                nkv * hd,
+                self.cfg.d_model,
+                &self.buf_normed,
+                &normed_sums,
+                &mut self.buf_v[..nkv * hd],
+            );
 
             if let Some(qk_norm) = vrc.layer_qk_norm(l) {
                 if qk_norm.len() >= 2 * hd {
@@ -1204,7 +1275,8 @@ impl Qwen3NextModel {
 
                     let mut max_s = f32::NEG_INFINITY;
                     for p in 0..=pos {
-                        let k_cached = &kv_cache.k[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
+                        let k_cached =
+                            &kv_cache.k[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
                         let mut dot = 0.0f32;
                         for d in 0..hd {
                             dot += q_slice[d] * k_cached[d];
@@ -1229,7 +1301,8 @@ impl Qwen3NextModel {
 
                     for p in 0..=pos {
                         let weight = self.buf_attn_scores[p] * inv_sum;
-                        let v_cached = &kv_cache.v[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
+                        let v_cached =
+                            &kv_cache.v[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
                         for d in 0..hd {
                             ctx_chunk[d] += weight * v_cached[d];
                         }
@@ -1237,9 +1310,18 @@ impl Qwen3NextModel {
                 }
             }
 
-            let out_bytes = vrc.layer_attn_out(l).ok_or("Missing layer attn_out in vrc")?;
+            let out_bytes = vrc
+                .layer_attn_out(l)
+                .ok_or("Missing layer attn_out in vrc")?;
             let ctx_sums = block_sums(&self.buf_attn_ctx[..nh * hd]);
-            matvec_asym64(out_bytes, self.cfg.d_model, nh * hd, &self.buf_attn_ctx[..nh * hd], &ctx_sums, &mut self.buf_attn_out[..self.cfg.d_model]);
+            matvec_asym64(
+                out_bytes,
+                self.cfg.d_model,
+                nh * hd,
+                &self.buf_attn_ctx[..nh * hd],
+                &ctx_sums,
+                &mut self.buf_attn_out[..self.cfg.d_model],
+            );
 
             for i in 0..self.cfg.d_model {
                 self.buf_x[i] += self.buf_attn_out[i];
@@ -1251,9 +1333,22 @@ impl Qwen3NextModel {
         // Note: In qwen3next, attn_q.weight outputs [2 * head_dim, n_heads] = [512, 16] interleaved per head:
         // For head h in 0..16, Q[h] is q_fused[h * 512 .. h * 512 + 256] and Gate[h] is q_fused[h * 512 + 256 .. (h + 1) * 512].
         let q_name = format!("blk.{}.attn_q.weight", l);
-        let q_info = self.reader.tensors.get(&q_name).ok_or("Missing attn_q tensor")?;
-        let q_data = self.reader.get_tensor_data(&q_name).ok_or("Missing attn_q data")?;
-        gguf_matvec_in_place(q_info, q_data, &self.buf_normed, &mut self.buf_q_fused, None)?;
+        let q_info = self
+            .reader
+            .tensors
+            .get(&q_name)
+            .ok_or("Missing attn_q tensor")?;
+        let q_data = self
+            .reader
+            .get_tensor_data(&q_name)
+            .ok_or("Missing attn_q data")?;
+        gguf_matvec_in_place(
+            q_info,
+            q_data,
+            &self.buf_normed,
+            &mut self.buf_q_fused,
+            None,
+        )?;
 
         for h in 0..nh {
             let src_base = h * 2 * hd;
@@ -1266,23 +1361,45 @@ impl Qwen3NextModel {
 
         // 2. MatVec for K: [2048 -> 512]
         let k_name = format!("blk.{}.attn_k.weight", l);
-        let k_info = self.reader.tensors.get(&k_name).ok_or("Missing attn_k tensor")?;
-        let k_data = self.reader.get_tensor_data(&k_name).ok_or("Missing attn_k data")?;
+        let k_info = self
+            .reader
+            .tensors
+            .get(&k_name)
+            .ok_or("Missing attn_k tensor")?;
+        let k_data = self
+            .reader
+            .get_tensor_data(&k_name)
+            .ok_or("Missing attn_k data")?;
         gguf_matvec_in_place(k_info, k_data, &self.buf_normed, &mut self.buf_k, None)?;
 
         // 3. MatVec for V: [2048 -> 512]
         let v_name = format!("blk.{}.attn_v.weight", l);
-        let v_info = self.reader.tensors.get(&v_name).ok_or("Missing attn_v tensor")?;
-        let v_data = self.reader.get_tensor_data(&v_name).ok_or("Missing attn_v data")?;
+        let v_info = self
+            .reader
+            .tensors
+            .get(&v_name)
+            .ok_or("Missing attn_v tensor")?;
+        let v_data = self
+            .reader
+            .get_tensor_data(&v_name)
+            .ok_or("Missing attn_v data")?;
         gguf_matvec_in_place(v_info, v_data, &self.buf_normed, &mut self.buf_v, None)?;
 
         // 4. Head-wise RMSNorm on Q and K
-        let q_norm_raw = self.reader.get_tensor_data(&format!("blk.{}.attn_q_norm.weight", l)).ok_or("Missing attn_q_norm")?;
-        let q_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(q_norm_raw.as_ptr() as *const f32, 256) };
+        let q_norm_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.attn_q_norm.weight", l))
+            .ok_or("Missing attn_q_norm")?;
+        let q_norm_w: &[f32] =
+            unsafe { std::slice::from_raw_parts(q_norm_raw.as_ptr() as *const f32, 256) };
         head_rms_norm(&mut self.buf_q, q_norm_w, nh, hd, eps);
 
-        let k_norm_raw = self.reader.get_tensor_data(&format!("blk.{}.attn_k_norm.weight", l)).ok_or("Missing attn_k_norm")?;
-        let k_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(k_norm_raw.as_ptr() as *const f32, 256) };
+        let k_norm_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.attn_k_norm.weight", l))
+            .ok_or("Missing attn_k_norm")?;
+        let k_norm_w: &[f32] =
+            unsafe { std::slice::from_raw_parts(k_norm_raw.as_ptr() as *const f32, 256) };
         head_rms_norm(&mut self.buf_k, k_norm_w, nkv, hd, eps);
 
         // 5. Partial RoPE (first 64 dimensions rotated)
@@ -1300,7 +1417,7 @@ impl Qwen3NextModel {
 
             // 7. Compute GQA Attention Scores and Context
             let scale = 1.0 / (hd as f32).sqrt(); // 1 / 16 = 0.0625
-            let heads_per_kv = nh / nkv;          // 16 / 2 = 8
+            let heads_per_kv = nh / nkv; // 16 / 2 = 8
 
             for h in 0..nh {
                 let kv_h = h / heads_per_kv;
@@ -1309,7 +1426,8 @@ impl Qwen3NextModel {
                 let mut max_s = f32::NEG_INFINITY;
 
                 for p in 0..=pos {
-                    let k_cached = &kv_cache.k[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
+                    let k_cached =
+                        &kv_cache.k[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
                     let mut dot = 0.0f32;
                     for d in 0..hd {
                         dot += q_slice[d] * k_cached[d];
@@ -1334,7 +1452,8 @@ impl Qwen3NextModel {
 
                 for p in 0..=pos {
                     let weight = self.buf_attn_scores[p] * inv_sum;
-                    let v_cached = &kv_cache.v[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
+                    let v_cached =
+                        &kv_cache.v[p * kv_dim + kv_h * hd..p * kv_dim + (kv_h + 1) * hd];
                     for d in 0..hd {
                         ctx_chunk[d] += weight * v_cached[d];
                     }
@@ -1349,9 +1468,22 @@ impl Qwen3NextModel {
 
         // 9. Out projection: [4096 -> 2048]
         let out_name = format!("blk.{}.attn_output.weight", l);
-        let out_info = self.reader.tensors.get(&out_name).ok_or("Missing attn_output tensor")?;
-        let out_data = self.reader.get_tensor_data(&out_name).ok_or("Missing attn_output data")?;
-        gguf_matvec_in_place(out_info, out_data, &self.buf_attn_ctx, &mut self.buf_attn_out, None)?;
+        let out_info = self
+            .reader
+            .tensors
+            .get(&out_name)
+            .ok_or("Missing attn_output tensor")?;
+        let out_data = self
+            .reader
+            .get_tensor_data(&out_name)
+            .ok_or("Missing attn_output data")?;
+        gguf_matvec_in_place(
+            out_info,
+            out_data,
+            &self.buf_attn_ctx,
+            &mut self.buf_attn_out,
+            None,
+        )?;
 
         // 10. Residual add into hidden state
         for i in 0..self.cfg.d_model {
@@ -1366,41 +1498,90 @@ impl Qwen3NextModel {
         let qkv_dim = self.cfg.ssm_qkv_dim; // 8192
         let d_inner = self.cfg.ssm_d_inner; // 4096
         let d_state = self.cfg.ssm_d_state; // 128
-        let d_conv = self.cfg.ssm_d_conv;   // 4
+        let d_conv = self.cfg.ssm_d_conv; // 4
         let n_groups = self.cfg.ssm_n_groups; // 16
         let num_v_heads = self.cfg.ssm_num_v_heads; // 32
         let v_per_k_group = num_v_heads / n_groups; // 2
 
         // 1. MatVec for fused QKV: [2048 -> 8192] (Q5_K)
         let qkv_name = format!("blk.{}.attn_qkv.weight", l);
-        let qkv_info = self.reader.tensors.get(&qkv_name).ok_or("Missing attn_qkv")?;
-        let qkv_data = self.reader.get_tensor_data(&qkv_name).ok_or("Missing attn_qkv data")?;
-        gguf_matvec_in_place(qkv_info, qkv_data, &self.buf_normed, &mut self.buf_ssm_qkv, None)?;
+        let qkv_info = self
+            .reader
+            .tensors
+            .get(&qkv_name)
+            .ok_or("Missing attn_qkv")?;
+        let qkv_data = self
+            .reader
+            .get_tensor_data(&qkv_name)
+            .ok_or("Missing attn_qkv data")?;
+        gguf_matvec_in_place(
+            qkv_info,
+            qkv_data,
+            &self.buf_normed,
+            &mut self.buf_ssm_qkv,
+            None,
+        )?;
 
         // 2. MatVec for SSM Output Gate: [2048 -> 4096] (Q4_K)
         let gate_name = format!("blk.{}.attn_gate.weight", l);
-        let gate_info = self.reader.tensors.get(&gate_name).ok_or("Missing attn_gate")?;
-        let gate_data = self.reader.get_tensor_data(&gate_name).ok_or("Missing attn_gate data")?;
-        gguf_matvec_in_place(gate_info, gate_data, &self.buf_normed, &mut self.buf_ssm_gate, None)?;
+        let gate_info = self
+            .reader
+            .tensors
+            .get(&gate_name)
+            .ok_or("Missing attn_gate")?;
+        let gate_data = self
+            .reader
+            .get_tensor_data(&gate_name)
+            .ok_or("Missing attn_gate data")?;
+        gguf_matvec_in_place(
+            gate_info,
+            gate_data,
+            &self.buf_normed,
+            &mut self.buf_ssm_gate,
+            None,
+        )?;
 
         // 3. MatVec for Discretization BA: [2048 -> 64] (Q4_K)
         let ba_name = format!("blk.{}.ssm_ba.weight", l);
         let ba_info = self.reader.tensors.get(&ba_name).ok_or("Missing ssm_ba")?;
-        let ba_data = self.reader.get_tensor_data(&ba_name).ok_or("Missing ssm_ba data")?;
-        gguf_matvec_in_place(ba_info, ba_data, &self.buf_normed, &mut self.buf_ssm_ba, None)?;
+        let ba_data = self
+            .reader
+            .get_tensor_data(&ba_name)
+            .ok_or("Missing ssm_ba data")?;
+        gguf_matvec_in_place(
+            ba_info,
+            ba_data,
+            &self.buf_normed,
+            &mut self.buf_ssm_ba,
+            None,
+        )?;
 
         // Fetch ssm_a and ssm_dt.bias
-        let a_raw = self.reader.get_tensor_data(&format!("blk.{}.ssm_a", l)).ok_or("Missing ssm_a")?;
+        let a_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.ssm_a", l))
+            .ok_or("Missing ssm_a")?;
         let ssm_a: &[f32] = unsafe { std::slice::from_raw_parts(a_raw.as_ptr() as *const f32, 32) };
 
-        let dt_bias_raw = self.reader.get_tensor_data(&format!("blk.{}.ssm_dt.bias", l)).ok_or("Missing ssm_dt.bias")?;
-        let ssm_dt_bias: &[f32] = unsafe { std::slice::from_raw_parts(dt_bias_raw.as_ptr() as *const f32, 32) };
+        let dt_bias_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.ssm_dt.bias", l))
+            .ok_or("Missing ssm_dt.bias")?;
+        let ssm_dt_bias: &[f32] =
+            unsafe { std::slice::from_raw_parts(dt_bias_raw.as_ptr() as *const f32, 32) };
 
         // 4. Causal 1D Depthwise Convolution across 8192 channels
-        let conv_raw = self.reader.get_tensor_data(&format!("blk.{}.ssm_conv1d.weight", l)).ok_or("Missing ssm_conv1d")?;
-        let conv_w: &[f32] = unsafe { std::slice::from_raw_parts(conv_raw.as_ptr() as *const f32, conv_raw.len() / 4) };
+        let conv_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.ssm_conv1d.weight", l))
+            .ok_or("Missing ssm_conv1d")?;
+        let conv_w: &[f32] = unsafe {
+            std::slice::from_raw_parts(conv_raw.as_ptr() as *const f32, conv_raw.len() / 4)
+        };
 
-        let state = self.ssm_states[l].as_mut().ok_or("SSM state missing for layer")?;
+        let state = self.ssm_states[l]
+            .as_mut()
+            .ok_or("SSM state missing for layer")?;
         let slot_offset = state.conv_cursor * qkv_dim;
         state.conv_history[slot_offset..slot_offset + qkv_dim].copy_from_slice(&self.buf_ssm_qkv);
 
@@ -1484,22 +1665,25 @@ impl Qwen3NextModel {
             for i in 0..d_state {
                 let k_i = k_g[i];
                 let row = &ssm_h[i * d_state..(i + 1) * d_state];
-                for j in 0..d_state {
-                    self.buf_v_hat[j] += k_i * row[j];
+                for (hat, &r) in self.buf_v_hat[..d_state].iter_mut().zip(row) {
+                    *hat += k_i * r;
                 }
             }
 
             // C. Gated prediction error: delta = write_gate * (v_h - v_hat)
-            for j in 0..d_state {
-                self.buf_delta[j] = write_gate * (v_h[j] - self.buf_v_hat[j]);
+            for (d, (&vh, &vhat)) in self.buf_delta[..d_state]
+                .iter_mut()
+                .zip(v_h[..d_state].iter().zip(&self.buf_v_hat[..d_state]))
+            {
+                *d = write_gate * (vh - vhat);
             }
 
             // D. Outer-product rank-1 update: S_h <- S_h + k_g (x) delta
             for i in 0..d_state {
                 let k_i = k_g[i];
                 let row = &mut ssm_h[i * d_state..(i + 1) * d_state];
-                for j in 0..d_state {
-                    row[j] += k_i * self.buf_delta[j];
+                for (r, &d) in row[..d_state].iter_mut().zip(&self.buf_delta[..d_state]) {
+                    *r += k_i * d;
                 }
             }
 
@@ -1516,9 +1700,19 @@ impl Qwen3NextModel {
         }
 
         // 7. Per-head RMSNorm on SSM outputs (ssm_norm.weight of length 128)
-        let ssm_norm_raw = self.reader.get_tensor_data(&format!("blk.{}.ssm_norm.weight", l)).ok_or("Missing ssm_norm")?;
-        let ssm_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(ssm_norm_raw.as_ptr() as *const f32, 128) };
-        head_rms_norm(&mut self.buf_ssm_out, ssm_norm_w, num_v_heads, d_state, self.cfg.eps);
+        let ssm_norm_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.ssm_norm.weight", l))
+            .ok_or("Missing ssm_norm")?;
+        let ssm_norm_w: &[f32] =
+            unsafe { std::slice::from_raw_parts(ssm_norm_raw.as_ptr() as *const f32, 128) };
+        head_rms_norm(
+            &mut self.buf_ssm_out,
+            ssm_norm_w,
+            num_v_heads,
+            d_state,
+            self.cfg.eps,
+        );
 
         // 8. Elementwise gating with SiLU(attn_gate)
         for i in 0..d_inner {
@@ -1527,9 +1721,22 @@ impl Qwen3NextModel {
 
         // 9. Out projection: [4096 -> 2048] (Q4_K)
         let ssm_out_name = format!("blk.{}.ssm_out.weight", l);
-        let ssm_out_info = self.reader.tensors.get(&ssm_out_name).ok_or("Missing ssm_out")?;
-        let ssm_out_data = self.reader.get_tensor_data(&ssm_out_name).ok_or("Missing ssm_out data")?;
-        gguf_matvec_in_place(ssm_out_info, ssm_out_data, &self.buf_ssm_out, &mut self.buf_attn_out, None)?;
+        let ssm_out_info = self
+            .reader
+            .tensors
+            .get(&ssm_out_name)
+            .ok_or("Missing ssm_out")?;
+        let ssm_out_data = self
+            .reader
+            .get_tensor_data(&ssm_out_name)
+            .ok_or("Missing ssm_out data")?;
+        gguf_matvec_in_place(
+            ssm_out_info,
+            ssm_out_data,
+            &self.buf_ssm_out,
+            &mut self.buf_attn_out,
+            None,
+        )?;
 
         // 10. Residual add
         for i in 0..self.cfg.d_model {
@@ -1543,30 +1750,44 @@ impl Qwen3NextModel {
     fn forward_moe(&mut self, l: usize) -> Result<(), String> {
         let d = self.cfg.d_model;
         let n_exp = self.cfg.n_experts; // 512
-        let top_k = self.cfg.top_k;     // 10
-        let d_ff = self.cfg.d_ff_exp;   // 512
+        let top_k = self.cfg.top_k; // 10
+        let d_ff = self.cfg.d_ff_exp; // 512
 
         // 1. MoE Router MatVec: [2048 -> 512] (F32)
         let t_router_start = Instant::now();
         if let Some(ref vrc) = self.vrc_autonomous {
-            let r_bytes = vrc.moe_router_bytes(l).ok_or("Missing router in autonomous vrc")?;
+            let r_bytes = vrc
+                .moe_router_bytes(l)
+                .ok_or("Missing router in autonomous vrc")?;
             let rows_n = self.cfg.n_experts;
-            let router: &[f32] = unsafe {
-                std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, rows_n * d)
-            };
+            let router: &[f32] =
+                unsafe { std::slice::from_raw_parts(r_bytes.as_ptr() as *const f32, rows_n * d) };
             for e in 0..rows_n {
                 let mut sum = 0.0f32;
                 let row = &router[e * d..(e + 1) * d];
-                for i in 0..d {
-                    sum += row[i] * self.buf_post_normed[i];
+                for (&r, &p) in row.iter().zip(&self.buf_post_normed[..d]) {
+                    sum += r * p;
                 }
                 self.buf_router_logits[e] = sum;
             }
         } else {
             let r_name = format!("blk.{}.ffn_gate_inp.weight", l);
-            let r_info = self.reader.tensors.get(&r_name).ok_or("Missing ffn_gate_inp")?;
-            let r_data = self.reader.get_tensor_data(&r_name).ok_or("Missing ffn_gate_inp data")?;
-            gguf_matvec_in_place(r_info, r_data, &self.buf_post_normed, &mut self.buf_router_logits, None)?;
+            let r_info = self
+                .reader
+                .tensors
+                .get(&r_name)
+                .ok_or("Missing ffn_gate_inp")?;
+            let r_data = self
+                .reader
+                .get_tensor_data(&r_name)
+                .ok_or("Missing ffn_gate_inp data")?;
+            gguf_matvec_in_place(
+                r_info,
+                r_data,
+                &self.buf_post_normed,
+                &mut self.buf_router_logits,
+                None,
+            )?;
         }
 
         // 2. Softmax over 512 router logits
@@ -1588,7 +1809,8 @@ impl Qwen3NextModel {
         }
 
         // Sort Top-K
-        self.buf_router_probs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        self.buf_router_probs
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut active_probs = [(0usize, 0.0f32); 16];
         let k = top_k.min(16);
@@ -1606,7 +1828,8 @@ impl Qwen3NextModel {
         for &(expert, _) in &active_probs[..k] {
             let global_idx = l * self.cfg.n_experts + expert;
             if global_idx < self.expert_activations.len() {
-                self.expert_activations[global_idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.expert_activations[global_idx]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             self.expert_trace.push((l, expert));
         }
@@ -1615,11 +1838,20 @@ impl Qwen3NextModel {
         self.vault.reset_lanes();
 
         // 3. Evaluate Top-10 Routed Experts through PhysicalTierStore & 3 Heterogeneous Attractors
-        let (g_per, u_per, d_per, is_vrc_asym64, moe_gate_info, moe_up_info, moe_down_info) = if let Some(moe_info) = self.layer_moe_tensors.get(l) {
-            (moe_info.g_per, moe_info.u_per, moe_info.d_per, moe_info.is_vrc_asym64, Some(&moe_info.gate_info), Some(&moe_info.up_info), Some(&moe_info.down_info))
-        } else {
-            (0, 0, 0, true, None, None, None)
-        };
+        let (g_per, u_per, d_per, is_vrc_asym64, moe_gate_info, moe_up_info, moe_down_info) =
+            if let Some(moe_info) = self.layer_moe_tensors.get(l) {
+                (
+                    moe_info.g_per,
+                    moe_info.u_per,
+                    moe_info.d_per,
+                    moe_info.is_vrc_asym64,
+                    Some(&moe_info.gate_info),
+                    Some(&moe_info.up_info),
+                    Some(&moe_info.down_info),
+                )
+            } else {
+                (0, 0, 0, true, None, None, None)
+            };
 
         let tier_store_opt = self.tier_store.clone();
 
@@ -1662,7 +1894,9 @@ impl Qwen3NextModel {
                 let id = BlockId::new(l as u16, expert as u16, BlockKind::RoutedExpert);
                 store.get_attractor(&id)
             } else {
-                self.tag_table.get_attractor(l, expert).unwrap_or(ProcessingAttractor::HostCpu)
+                self.tag_table
+                    .get_attractor(l, expert)
+                    .unwrap_or(ProcessingAttractor::HostCpu)
             };
             match attractor {
                 ProcessingAttractor::DiscreteGpu => dgpu_tasks.push((expert, w)),
@@ -1710,14 +1944,39 @@ impl Qwen3NextModel {
                             let u_bytes = &bytes[g_len..g_len + u_len];
                             let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
 
-                            matvec_asym64(g_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.gate[..d_ff]);
-                            matvec_asym64(u_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.up[..d_ff]);
-                            silu_mul_slice(&scratch.gate[..d_ff], &scratch.up[..d_ff], &mut scratch.act[..d_ff]);
+                            matvec_asym64(
+                                g_bytes,
+                                d_ff,
+                                d,
+                                post_normed,
+                                &post_normed_sums,
+                                &mut scratch.gate[..d_ff],
+                            );
+                            matvec_asym64(
+                                u_bytes,
+                                d_ff,
+                                d,
+                                post_normed,
+                                &post_normed_sums,
+                                &mut scratch.up[..d_ff],
+                            );
+                            silu_mul_slice(
+                                &scratch.gate[..d_ff],
+                                &scratch.up[..d_ff],
+                                &mut scratch.act[..d_ff],
+                            );
                             let act_sums = block_sums(&scratch.act[..d_ff]);
-                            matvec_asym64(d_bytes, d, d_ff, &scratch.act[..d_ff], &act_sums, &mut scratch.down[..d]);
+                            matvec_asym64(
+                                d_bytes,
+                                d,
+                                d_ff,
+                                &scratch.act[..d_ff],
+                                &act_sums,
+                                &mut scratch.down[..d],
+                            );
 
-                            for i in 0..d {
-                                lane[i] += w * scratch.down[i];
+                            for (l_val, &d_val) in lane[..d].iter_mut().zip(&scratch.down[..d]) {
+                                *l_val += w * d_val;
                             }
                             comp_ms += t_c.elapsed().as_secs_f64() * 1000.0;
                             continue;
@@ -1736,16 +1995,65 @@ impl Qwen3NextModel {
                     let d_bytes = &scratch.raw_bytes[g_per + u_per..g_per + u_per + d_per];
 
                     if is_vrc_asym64 {
-                        matvec_asym64(g_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.gate[..d_ff]);
-                        matvec_asym64(u_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.up[..d_ff]);
-                        silu_mul_slice(&scratch.gate[..d_ff], &scratch.up[..d_ff], &mut scratch.act[..d_ff]);
+                        matvec_asym64(
+                            g_bytes,
+                            d_ff,
+                            d,
+                            post_normed,
+                            &post_normed_sums,
+                            &mut scratch.gate[..d_ff],
+                        );
+                        matvec_asym64(
+                            u_bytes,
+                            d_ff,
+                            d,
+                            post_normed,
+                            &post_normed_sums,
+                            &mut scratch.up[..d_ff],
+                        );
+                        silu_mul_slice(
+                            &scratch.gate[..d_ff],
+                            &scratch.up[..d_ff],
+                            &mut scratch.act[..d_ff],
+                        );
                         let act_sums = block_sums(&scratch.act[..d_ff]);
-                        matvec_asym64(d_bytes, d, d_ff, &scratch.act[..d_ff], &act_sums, &mut scratch.down[..d]);
-                    } else if let (Some(gi), Some(ui), Some(di)) = (moe_gate_info, moe_up_info, moe_down_info) {
-                        gguf_matvec_in_place(gi, g_bytes, post_normed, &mut scratch.gate[..d_ff], None)?;
-                        gguf_matvec_in_place(ui, u_bytes, post_normed, &mut scratch.up[..d_ff], None)?;
-                        silu_mul_slice(&scratch.gate[..d_ff], &scratch.up[..d_ff], &mut scratch.act[..d_ff]);
-                        gguf_matvec_in_place(di, d_bytes, &scratch.act[..d_ff], &mut scratch.down[..d], None)?;
+                        matvec_asym64(
+                            d_bytes,
+                            d,
+                            d_ff,
+                            &scratch.act[..d_ff],
+                            &act_sums,
+                            &mut scratch.down[..d],
+                        );
+                    } else if let (Some(gi), Some(ui), Some(di)) =
+                        (moe_gate_info, moe_up_info, moe_down_info)
+                    {
+                        gguf_matvec_in_place(
+                            gi,
+                            g_bytes,
+                            post_normed,
+                            &mut scratch.gate[..d_ff],
+                            None,
+                        )?;
+                        gguf_matvec_in_place(
+                            ui,
+                            u_bytes,
+                            post_normed,
+                            &mut scratch.up[..d_ff],
+                            None,
+                        )?;
+                        silu_mul_slice(
+                            &scratch.gate[..d_ff],
+                            &scratch.up[..d_ff],
+                            &mut scratch.act[..d_ff],
+                        );
+                        gguf_matvec_in_place(
+                            di,
+                            d_bytes,
+                            &scratch.act[..d_ff],
+                            &mut scratch.down[..d],
+                            None,
+                        )?;
                     }
                     comp_ms += t_c.elapsed().as_secs_f64() * 1000.0;
                 } else {
@@ -1753,9 +2061,15 @@ impl Qwen3NextModel {
                     let u_name = format!("blk.{}.ffn_up_exps.weight", l);
                     let d_name = format!("blk.{}.ffn_down_exps.weight", l);
 
-                    let g_raw = reader.get_tensor_data(&g_name).ok_or("Missing gate exps data")?;
-                    let u_raw = reader.get_tensor_data(&u_name).ok_or("Missing up exps data")?;
-                    let d_raw = reader.get_tensor_data(&d_name).ok_or("Missing down exps data")?;
+                    let g_raw = reader
+                        .get_tensor_data(&g_name)
+                        .ok_or("Missing gate exps data")?;
+                    let u_raw = reader
+                        .get_tensor_data(&u_name)
+                        .ok_or("Missing up exps data")?;
+                    let d_raw = reader
+                        .get_tensor_data(&d_name)
+                        .ok_or("Missing down exps data")?;
 
                     let g_bytes = &g_raw[expert * g_per..(expert + 1) * g_per];
                     let u_bytes = &u_raw[expert * u_per..(expert + 1) * u_per];
@@ -1763,22 +2077,71 @@ impl Qwen3NextModel {
 
                     let t_c = Instant::now();
                     if is_vrc_asym64 {
-                        matvec_asym64(g_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.gate[..d_ff]);
-                        matvec_asym64(u_bytes, d_ff, d, post_normed, &post_normed_sums, &mut scratch.up[..d_ff]);
-                        silu_mul_slice(&scratch.gate[..d_ff], &scratch.up[..d_ff], &mut scratch.act[..d_ff]);
+                        matvec_asym64(
+                            g_bytes,
+                            d_ff,
+                            d,
+                            post_normed,
+                            &post_normed_sums,
+                            &mut scratch.gate[..d_ff],
+                        );
+                        matvec_asym64(
+                            u_bytes,
+                            d_ff,
+                            d,
+                            post_normed,
+                            &post_normed_sums,
+                            &mut scratch.up[..d_ff],
+                        );
+                        silu_mul_slice(
+                            &scratch.gate[..d_ff],
+                            &scratch.up[..d_ff],
+                            &mut scratch.act[..d_ff],
+                        );
                         let act_sums = block_sums(&scratch.act[..d_ff]);
-                        matvec_asym64(d_bytes, d, d_ff, &scratch.act[..d_ff], &act_sums, &mut scratch.down[..d]);
-                    } else if let (Some(gi), Some(ui), Some(di)) = (moe_gate_info, moe_up_info, moe_down_info) {
-                        gguf_matvec_in_place(gi, g_bytes, post_normed, &mut scratch.gate[..d_ff], None)?;
-                        gguf_matvec_in_place(ui, u_bytes, post_normed, &mut scratch.up[..d_ff], None)?;
-                        silu_mul_slice(&scratch.gate[..d_ff], &scratch.up[..d_ff], &mut scratch.act[..d_ff]);
-                        gguf_matvec_in_place(di, d_bytes, &scratch.act[..d_ff], &mut scratch.down[..d], None)?;
+                        matvec_asym64(
+                            d_bytes,
+                            d,
+                            d_ff,
+                            &scratch.act[..d_ff],
+                            &act_sums,
+                            &mut scratch.down[..d],
+                        );
+                    } else if let (Some(gi), Some(ui), Some(di)) =
+                        (moe_gate_info, moe_up_info, moe_down_info)
+                    {
+                        gguf_matvec_in_place(
+                            gi,
+                            g_bytes,
+                            post_normed,
+                            &mut scratch.gate[..d_ff],
+                            None,
+                        )?;
+                        gguf_matvec_in_place(
+                            ui,
+                            u_bytes,
+                            post_normed,
+                            &mut scratch.up[..d_ff],
+                            None,
+                        )?;
+                        silu_mul_slice(
+                            &scratch.gate[..d_ff],
+                            &scratch.up[..d_ff],
+                            &mut scratch.act[..d_ff],
+                        );
+                        gguf_matvec_in_place(
+                            di,
+                            d_bytes,
+                            &scratch.act[..d_ff],
+                            &mut scratch.down[..d],
+                            None,
+                        )?;
                     }
                     comp_ms += t_c.elapsed().as_secs_f64() * 1000.0;
                 }
 
-                for i in 0..d {
-                    lane[i] += w * scratch.down[i];
+                for (l_val, &d_val) in lane[..d].iter_mut().zip(&scratch.down[..d]) {
+                    *l_val += w * d_val;
                 }
             }
             Ok((read_ms, comp_ms))
@@ -1876,21 +2239,48 @@ impl Qwen3NextModel {
         if let Some(ref vrc) = self.vrc_autonomous {
             if let Some(shexp) = vrc.moe_shexp_bytes(l) {
                 if !shexp.is_empty() {
-                    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+                    let g_stride = (d / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS)
+                        * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
                     let g_len = d_ff * g_stride;
                     let u_len = g_len;
-                    let d_stride = (d_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS) * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
+                    let d_stride = (d_ff / versorc_core::gguf::vrc_asym64::ASYM64_WEIGHTS)
+                        * versorc_core::gguf::vrc_asym64::ASYM64_BYTES;
                     let d_len = d * d_stride;
                     if shexp.len() >= g_len + u_len + d_len {
                         let g_bytes = &shexp[0..g_len];
                         let u_bytes = &shexp[g_len..g_len + u_len];
                         let d_bytes = &shexp[g_len + u_len..g_len + u_len + d_len];
 
-                        matvec_asym64(g_bytes, d_ff, d, &self.buf_post_normed, &post_normed_sums, &mut self.buf_shexp_gate[..d_ff]);
-                        matvec_asym64(u_bytes, d_ff, d, &self.buf_post_normed, &post_normed_sums, &mut self.buf_shexp_up[..d_ff]);
-                        silu_mul_slice(&self.buf_shexp_gate[..d_ff], &self.buf_shexp_up[..d_ff], &mut self.buf_shexp_act[..d_ff]);
+                        matvec_asym64(
+                            g_bytes,
+                            d_ff,
+                            d,
+                            &self.buf_post_normed,
+                            &post_normed_sums,
+                            &mut self.buf_shexp_gate[..d_ff],
+                        );
+                        matvec_asym64(
+                            u_bytes,
+                            d_ff,
+                            d,
+                            &self.buf_post_normed,
+                            &post_normed_sums,
+                            &mut self.buf_shexp_up[..d_ff],
+                        );
+                        silu_mul_slice(
+                            &self.buf_shexp_gate[..d_ff],
+                            &self.buf_shexp_up[..d_ff],
+                            &mut self.buf_shexp_act[..d_ff],
+                        );
                         let shexp_act_sums = block_sums(&self.buf_shexp_act[..d_ff]);
-                        matvec_asym64(d_bytes, d, d_ff, &self.buf_shexp_act[..d_ff], &shexp_act_sums, &mut self.buf_shexp_out[..d]);
+                        matvec_asym64(
+                            d_bytes,
+                            d,
+                            d_ff,
+                            &self.buf_shexp_act[..d_ff],
+                            &shexp_act_sums,
+                            &mut self.buf_shexp_out[..d],
+                        );
 
                         for i in 0..d {
                             self.buf_x[i] += self.buf_moe_out[i] + self.buf_shexp_out[i];
@@ -1910,28 +2300,99 @@ impl Qwen3NextModel {
         let su_name = format!("blk.{}.ffn_up_shexp.weight", l);
         let sd_name = format!("blk.{}.ffn_down_shexp.weight", l);
 
-        let sg_info = self.reader.tensors.get(&sg_name).ok_or("Missing ffn_gate_shexp")?;
-        let sg_data = self.reader.get_tensor_data(&sg_name).ok_or("Missing ffn_gate_shexp data")?;
-        let su_info = self.reader.tensors.get(&su_name).ok_or("Missing ffn_up_shexp")?;
-        let su_data = self.reader.get_tensor_data(&su_name).ok_or("Missing ffn_up_shexp data")?;
-        let sd_info = self.reader.tensors.get(&sd_name).ok_or("Missing ffn_down_shexp")?;
-        let sd_data = self.reader.get_tensor_data(&sd_name).ok_or("Missing ffn_down_shexp data")?;
+        let sg_info = self
+            .reader
+            .tensors
+            .get(&sg_name)
+            .ok_or("Missing ffn_gate_shexp")?;
+        let sg_data = self
+            .reader
+            .get_tensor_data(&sg_name)
+            .ok_or("Missing ffn_gate_shexp data")?;
+        let su_info = self
+            .reader
+            .tensors
+            .get(&su_name)
+            .ok_or("Missing ffn_up_shexp")?;
+        let su_data = self
+            .reader
+            .get_tensor_data(&su_name)
+            .ok_or("Missing ffn_up_shexp data")?;
+        let sd_info = self
+            .reader
+            .tensors
+            .get(&sd_name)
+            .ok_or("Missing ffn_down_shexp")?;
+        let sd_data = self
+            .reader
+            .get_tensor_data(&sd_name)
+            .ok_or("Missing ffn_down_shexp data")?;
 
         if sg_info.tensor_type == VRC_EXPERT_FORMAT_ASYM64 {
-            matvec_asym64(sg_data, d_ff, d, &self.buf_post_normed, &post_normed_sums, &mut self.buf_shexp_gate[..d_ff]);
-            matvec_asym64(su_data, d_ff, d, &self.buf_post_normed, &post_normed_sums, &mut self.buf_shexp_up[..d_ff]);
-            silu_mul_slice(&self.buf_shexp_gate[..d_ff], &self.buf_shexp_up[..d_ff], &mut self.buf_shexp_act[..d_ff]);
+            matvec_asym64(
+                sg_data,
+                d_ff,
+                d,
+                &self.buf_post_normed,
+                &post_normed_sums,
+                &mut self.buf_shexp_gate[..d_ff],
+            );
+            matvec_asym64(
+                su_data,
+                d_ff,
+                d,
+                &self.buf_post_normed,
+                &post_normed_sums,
+                &mut self.buf_shexp_up[..d_ff],
+            );
+            silu_mul_slice(
+                &self.buf_shexp_gate[..d_ff],
+                &self.buf_shexp_up[..d_ff],
+                &mut self.buf_shexp_act[..d_ff],
+            );
             let shexp_act_sums = block_sums(&self.buf_shexp_act[..d_ff]);
-            matvec_asym64(sd_data, d, d_ff, &self.buf_shexp_act[..d_ff], &shexp_act_sums, &mut self.buf_shexp_out[..d]);
+            matvec_asym64(
+                sd_data,
+                d,
+                d_ff,
+                &self.buf_shexp_act[..d_ff],
+                &shexp_act_sums,
+                &mut self.buf_shexp_out[..d],
+            );
         } else {
-            gguf_matvec_in_place(sg_info, sg_data, &self.buf_post_normed, &mut self.buf_shexp_gate, None)?;
-            gguf_matvec_in_place(su_info, su_data, &self.buf_post_normed, &mut self.buf_shexp_up, None)?;
-            silu_mul_slice(&self.buf_shexp_gate[..d_ff], &self.buf_shexp_up[..d_ff], &mut self.buf_shexp_act[..d_ff]);
-            gguf_matvec_in_place(sd_info, sd_data, &self.buf_shexp_act, &mut self.buf_shexp_out, None)?;
+            gguf_matvec_in_place(
+                sg_info,
+                sg_data,
+                &self.buf_post_normed,
+                &mut self.buf_shexp_gate,
+                None,
+            )?;
+            gguf_matvec_in_place(
+                su_info,
+                su_data,
+                &self.buf_post_normed,
+                &mut self.buf_shexp_up,
+                None,
+            )?;
+            silu_mul_slice(
+                &self.buf_shexp_gate[..d_ff],
+                &self.buf_shexp_up[..d_ff],
+                &mut self.buf_shexp_act[..d_ff],
+            );
+            gguf_matvec_in_place(
+                sd_info,
+                sd_data,
+                &self.buf_shexp_act,
+                &mut self.buf_shexp_out,
+                None,
+            )?;
         }
 
         // Gate multiplier for shared expert: sigmoid(dot(w_gate_inp, x))
-        let sinp_raw = self.reader.get_tensor_data(&format!("blk.{}.ffn_gate_inp_shexp.weight", l)).ok_or("Missing ffn_gate_inp_shexp")?;
+        let sinp_raw = self
+            .reader
+            .get_tensor_data(&format!("blk.{}.ffn_gate_inp_shexp.weight", l))
+            .ok_or("Missing ffn_gate_inp_shexp")?;
         // Dequantize BF16 (type 30) row of length 2048 into pre-allocated buf_sinp_w
         dequantize_tensor_chunk_into(30, sinp_raw, d, &mut self.buf_sinp_w)?;
 
@@ -1965,8 +2426,15 @@ impl Qwen3NextModel {
             let chunk = &raw_emb[tid * bpr..(tid + 1) * bpr];
             dequantize_tensor_chunk_into(1, chunk, d, &mut self.buf_x)?;
         } else {
-            let emb_info = self.reader.tensors.get("token_embd.weight").ok_or("Missing token_embd.weight")?;
-            let emb_raw = self.reader.get_tensor_data("token_embd.weight").ok_or("Missing token_embd data")?;
+            let emb_info = self
+                .reader
+                .tensors
+                .get("token_embd.weight")
+                .ok_or("Missing token_embd.weight")?;
+            let emb_raw = self
+                .reader
+                .get_tensor_data("token_embd.weight")
+                .ok_or("Missing token_embd data")?;
             let rows = emb_info.dims[1] as usize;
             let tid = (token as usize).min(rows.saturating_sub(1));
             let bpr = emb_raw.len() / rows;
@@ -1983,11 +2451,17 @@ impl Qwen3NextModel {
         for l in 0..self.cfg.n_layers {
             // A. Pre-sequence LayerNorm
             if let Some(ref vrc) = self.vrc_autonomous {
-                let an_w = vrc.layer_attn_norm(l).ok_or("Missing layer attn_norm in vrc")?;
+                let an_w = vrc
+                    .layer_attn_norm(l)
+                    .ok_or("Missing layer attn_norm in vrc")?;
                 rms_norm(&self.buf_x, an_w, self.cfg.eps, &mut self.buf_normed);
             } else {
-                let attn_norm_raw = self.reader.get_tensor_data(&format!("blk.{}.attn_norm.weight", l)).ok_or("Missing attn_norm")?;
-                let attn_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(attn_norm_raw.as_ptr() as *const f32, d) };
+                let attn_norm_raw = self
+                    .reader
+                    .get_tensor_data(&format!("blk.{}.attn_norm.weight", l))
+                    .ok_or("Missing attn_norm")?;
+                let attn_norm_w: &[f32] =
+                    unsafe { std::slice::from_raw_parts(attn_norm_raw.as_ptr() as *const f32, d) };
                 rms_norm(&self.buf_x, attn_norm_w, self.cfg.eps, &mut self.buf_normed);
             }
 
@@ -2004,12 +2478,28 @@ impl Qwen3NextModel {
 
             // C. Pre-FFN Post-Attention LayerNorm
             if let Some(ref vrc) = self.vrc_autonomous {
-                let post_norm_w = vrc.layer_ffn_norm(l).ok_or("Missing layer ffn_norm in vrc")?;
-                rms_norm(&self.buf_x, post_norm_w, self.cfg.eps, &mut self.buf_post_normed);
+                let post_norm_w = vrc
+                    .layer_ffn_norm(l)
+                    .ok_or("Missing layer ffn_norm in vrc")?;
+                rms_norm(
+                    &self.buf_x,
+                    post_norm_w,
+                    self.cfg.eps,
+                    &mut self.buf_post_normed,
+                );
             } else {
-                let post_norm_raw = self.reader.get_tensor_data(&format!("blk.{}.post_attention_norm.weight", l)).ok_or("Missing post_attention_norm")?;
-                let post_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(post_norm_raw.as_ptr() as *const f32, d) };
-                rms_norm(&self.buf_x, post_norm_w, self.cfg.eps, &mut self.buf_post_normed);
+                let post_norm_raw = self
+                    .reader
+                    .get_tensor_data(&format!("blk.{}.post_attention_norm.weight", l))
+                    .ok_or("Missing post_attention_norm")?;
+                let post_norm_w: &[f32] =
+                    unsafe { std::slice::from_raw_parts(post_norm_raw.as_ptr() as *const f32, d) };
+                rms_norm(
+                    &self.buf_x,
+                    post_norm_w,
+                    self.cfg.eps,
+                    &mut self.buf_post_normed,
+                );
             }
 
             // Lookahead L+1 prefetch: Slowly Evolving Embeddings draft routing.
@@ -2024,17 +2514,38 @@ impl Qwen3NextModel {
                         self.reader.tensors.get(&next_r_key),
                         self.reader.get_tensor_data(&next_r_key),
                     ) {
-                        let next_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(next_norm_raw.as_ptr() as *const f32, d) };
-                        rms_norm(&self.buf_x, next_norm_w, self.cfg.eps, &mut self.buf_draft_norm);
-                        if gguf_matvec_in_place(next_r_info, next_r_data, &self.buf_draft_norm, &mut self.buf_draft_logits, None).is_ok() {
+                        let next_norm_w: &[f32] = unsafe {
+                            std::slice::from_raw_parts(next_norm_raw.as_ptr() as *const f32, d)
+                        };
+                        rms_norm(
+                            &self.buf_x,
+                            next_norm_w,
+                            self.cfg.eps,
+                            &mut self.buf_draft_norm,
+                        );
+                        if gguf_matvec_in_place(
+                            next_r_info,
+                            next_r_data,
+                            &self.buf_draft_norm,
+                            &mut self.buf_draft_logits,
+                            None,
+                        )
+                        .is_ok()
+                        {
                             let n_exp = self.cfg.n_experts;
                             for i in 0..n_exp {
                                 self.buf_draft_probs[i] = (i, self.buf_draft_logits[i]);
                             }
-                            self.buf_draft_probs.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                            self.buf_draft_probs.sort_unstable_by(|a, b| {
+                                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                            });
                             let top_k = self.cfg.top_k.min(n_exp);
                             for &(expert_idx, _) in self.buf_draft_probs.iter().take(top_k) {
-                                let id = BlockId::new(next_l as u16, expert_idx as u16, BlockKind::RoutedExpert);
+                                let id = BlockId::new(
+                                    next_l as u16,
+                                    expert_idx as u16,
+                                    BlockKind::RoutedExpert,
+                                );
                                 store.prefetch_expert(id);
                             }
                         }
@@ -2060,12 +2571,25 @@ impl Qwen3NextModel {
             let embd_format = vrc.global_tensors.output_format;
             if embd_format == versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64 {
                 let normed_sums = versorc_core::gguf::block_sums(&self.buf_normed);
-                versorc_core::gguf::matvec_asym64(out_bytes, n_vocab, d, &self.buf_normed, &normed_sums, &mut self.logits[..n_vocab]);
+                versorc_core::gguf::matvec_asym64(
+                    out_bytes,
+                    n_vocab,
+                    d,
+                    &self.buf_normed,
+                    &normed_sums,
+                    &mut self.logits[..n_vocab],
+                );
             } else if embd_format == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16 {
                 let u16_slice = unsafe {
                     std::slice::from_raw_parts(out_bytes.as_ptr() as *const u16, n_vocab * d)
                 };
-                versorc_core::gguf::matvec_f16_f32_parallel(u16_slice, &self.buf_normed, &mut self.logits[..n_vocab], n_vocab, d);
+                versorc_core::gguf::matvec_f16_f32_parallel(
+                    u16_slice,
+                    &self.buf_normed,
+                    &mut self.logits[..n_vocab],
+                    n_vocab,
+                    d,
+                );
             } else {
                 return Err("Unsupported output.weight format in autonomous vrc".into());
             }
@@ -2074,14 +2598,31 @@ impl Qwen3NextModel {
             return Ok(());
         }
 
-        let out_norm_raw = self.reader.get_tensor_data("output_norm.weight").ok_or("Missing output_norm")?;
-        let out_norm_w: &[f32] = unsafe { std::slice::from_raw_parts(out_norm_raw.as_ptr() as *const f32, d) };
+        let out_norm_raw = self
+            .reader
+            .get_tensor_data("output_norm.weight")
+            .ok_or("Missing output_norm")?;
+        let out_norm_w: &[f32] =
+            unsafe { std::slice::from_raw_parts(out_norm_raw.as_ptr() as *const f32, d) };
         rms_norm(&self.buf_x, out_norm_w, self.cfg.eps, &mut self.buf_normed);
 
         let t_lm = Instant::now();
-        let lm_head_info = self.reader.tensors.get("output.weight").ok_or("Missing output.weight")?;
-        let lm_head_data = self.reader.get_tensor_data("output.weight").ok_or("Missing output.weight data")?;
-        gguf_matvec_in_place(lm_head_info, lm_head_data, &self.buf_normed, &mut self.logits, None)?;
+        let lm_head_info = self
+            .reader
+            .tensors
+            .get("output.weight")
+            .ok_or("Missing output.weight")?;
+        let lm_head_data = self
+            .reader
+            .get_tensor_data("output.weight")
+            .ok_or("Missing output.weight data")?;
+        gguf_matvec_in_place(
+            lm_head_info,
+            lm_head_data,
+            &self.buf_normed,
+            &mut self.logits,
+            None,
+        )?;
         self.stage_telemetry.lm_head_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
         self.stage_telemetry.total_ms = t_forward_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -2137,7 +2678,8 @@ impl Qwen3NextModel {
                 crate::sampler::sample_top_p(&self.logits, temperature, 0.9, rng.next_f32())
             };
 
-            let is_eos = next_tok == 151643 || next_tok == 151645 || Some(next_tok) == self.cfg.eos_id;
+            let is_eos =
+                next_tok == 151643 || next_tok == 151645 || Some(next_tok) == self.cfg.eos_id;
             if is_eos {
                 break;
             }
@@ -2210,8 +2752,8 @@ mod tests {
         let pos = 5;
 
         let mut x = vec![1.0f32; n_heads * head_dim];
-        for i in 0..x.len() {
-            x[i] = (i % 50) as f32 + 1.0;
+        for (i, val) in x.iter_mut().enumerate() {
+            *val = (i % 50) as f32 + 1.0;
         }
         let original = x.clone();
 
@@ -2245,7 +2787,12 @@ mod tests {
             let chunk = &x[h * head_dim..(h + 1) * head_dim];
             let sum_sq: f32 = chunk.iter().map(|&v| v * v).sum();
             let rms = (sum_sq / head_dim as f32).sqrt();
-            assert!((rms - 1.0).abs() < 1e-4, "Head {} RMS should be close to 1.0, got {}", h, rms);
+            assert!(
+                (rms - 1.0).abs() < 1e-4,
+                "Head {} RMS should be close to 1.0, got {}",
+                h,
+                rms
+            );
         }
     }
 
@@ -2282,7 +2829,10 @@ mod tests {
             "models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
             "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf",
         ];
-        let gguf_path = match candidate_paths.iter().find(|p| std::path::Path::new(p).exists()) {
+        let gguf_path = match candidate_paths
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+        {
             Some(p) => *p,
             None => {
                 eprintln!("SKIP: Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf missing");
@@ -2291,7 +2841,10 @@ mod tests {
         };
 
         let reader = GgufMmapTensorReader::open(gguf_path).expect("open gguf");
-        let g = reader.tensors.get("blk.0.ffn_gate_exps.weight").expect("gate exps present");
+        let g = reader
+            .tensors
+            .get("blk.0.ffn_gate_exps.weight")
+            .expect("gate exps present");
         assert_eq!(g.dims, vec![2048, 512, 512]);
         assert_eq!(g.tensor_type, 12); // Q4_K
 
@@ -2300,7 +2853,10 @@ mod tests {
         // Each expert slice in Q4_K must be a multiple of super-block size (144 bytes)
         assert_eq!(per_expert % 144, 0);
 
-        let d = reader.tensors.get("blk.0.ffn_down_exps.weight").expect("down exps present");
+        let d = reader
+            .tensors
+            .get("blk.0.ffn_down_exps.weight")
+            .expect("down exps present");
         assert_eq!(d.dims, vec![512, 2048, 512]);
         assert_eq!(d.tensor_type, 14); // Q6_K
         let per_down = d.size_bytes / 512;
