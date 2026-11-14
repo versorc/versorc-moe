@@ -111,6 +111,14 @@ impl VrcCompiler {
         crate::autonomous_compiler::VrcAutonomousCompiler::compile(input_gguf, output_vrc)
     }
 
+    pub fn compile_autonomous_with_codec<P: AsRef<Path>, Q: AsRef<Path>>(
+        input_gguf: P,
+        output_vrc: Q,
+        codec_mode: crate::autonomous_compiler::VrcCodecMode,
+    ) -> Result<(), String> {
+        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(input_gguf, output_vrc, codec_mode)
+    }
+
     pub fn compile_from_gguf<P: AsRef<Path>, Q: AsRef<Path>>(
         input_gguf: P,
         output_vrc: Q,
@@ -582,9 +590,10 @@ impl VrcCompiler {
                 let mut d_buf = vec![0.0f32; gate_elements];
 
                 for e in 0..n_experts {
-                    let (g_raw, _, _) = gguf
+                    let (g_raw_all, g_off, g_per) = gguf
                         .expert_slice(&gate_name, e)
                         .ok_or_else(|| format!("Missing expert {} in {}", e, gate_name))?;
+                    let g_raw = &g_raw_all[g_off..g_off + g_per];
                     dequantize_tensor_chunk_into(
                         g_info.tensor_type,
                         g_raw,
@@ -593,9 +602,10 @@ impl VrcCompiler {
                     )?;
                     let gate_asym64 = quantize_asym64_refined(&g_buf, 2)?;
 
-                    let (u_raw, _, _) = gguf
+                    let (u_raw_all, u_off, u_per) = gguf
                         .expert_slice(&up_name, e)
                         .ok_or_else(|| format!("Missing expert {} in {}", e, up_name))?;
+                    let u_raw = &u_raw_all[u_off..u_off + u_per];
                     dequantize_tensor_chunk_into(
                         u_info.tensor_type,
                         u_raw,
@@ -604,9 +614,10 @@ impl VrcCompiler {
                     )?;
                     let up_asym64 = quantize_asym64_refined(&u_buf, 2)?;
 
-                    let (d_raw, _, _) = gguf
+                    let (d_raw_all, d_off, d_per) = gguf
                         .expert_slice(&down_name, e)
                         .ok_or_else(|| format!("Missing expert {} in {}", e, down_name))?;
+                    let d_raw = &d_raw_all[d_off..d_off + d_per];
                     dequantize_tensor_chunk_into(
                         d_info.tensor_type,
                         d_raw,

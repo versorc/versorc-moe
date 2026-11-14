@@ -25,6 +25,7 @@ versorc-core = { path = "../versorc-core", version = "0.0.1" }
 versorc-tiering = { path = "../versorc-tiering", version = "0.0.1" }
 versorc-libdis = { path = "../versorc-libdis", version = "0.0.1" }
 versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.0.1" }
+versorc-math = { workspace = true }
 libc = "0.2"
 rayon = "1.10"
 llguidance = { workspace = true }

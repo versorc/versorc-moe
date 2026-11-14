@@ -76,7 +76,16 @@ impl VersorCTokenizer {
     pub fn from_gguf_reader(reader: &GgufMmapTensorReader) -> Option<Self> {
         let tokens = reader.get_string_array("tokenizer.ggml.tokens")?;
         let merges_list = reader.get_string_array("tokenizer.ggml.merges").unwrap_or_default();
-        let bos_id = reader.get_u32_meta("tokenizer.ggml.bos_token_id");
+        let bos_id = if reader
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .map(|v| format!("{:?}", v).contains("false"))
+            .unwrap_or(false)
+        {
+            None
+        } else {
+            reader.get_u32_meta("tokenizer.ggml.bos_token_id")
+        };
         let eos_id = reader.get_u32_meta("tokenizer.ggml.eos_token_id");
 
         let mut token_to_id = HashMap::with_capacity(tokens.len());
@@ -736,7 +745,10 @@ mod tests {
             n_shared_experts: 0,
             rope_freq_base: 10000.0,
             rms_norm_eps: 1e-5,
-            _reserved: [0u8; 16],
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            attention_scale: 0.0,
+            logit_scale: 1.0,
         };
 
         let tok_header = VrcTokenizerHeader {

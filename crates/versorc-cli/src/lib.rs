@@ -36,6 +36,8 @@ pub fn print_usage() {
     println!("  compile    Crystallizes a GGUF model into a 64B-aligned .vrc container");
     println!("             --input, -i <path.gguf>      Path to input GGUF model");
     println!("             --output, -o <path.vrc>     Path to output .vrc container");
+    println!("             --autonomous, --v6          Compile into standalone GGUF-free .vrc v6 DOP container");
+    println!("             --clifford3, --3bit         Use Clifford 3-Bit geometric quantization (requires --autonomous)");
     println!("             --hot-ratio <1.0>           FFN neurons stored in INT4, 0.0-1.0");
     println!("                                         1.0 = full-FFN INT4 (4.02 bpw, recommended: 3.38 ms/layer)");
     println!("                                         <1.0 keeps the archived 2-bit cold stratum (4.4x slower)");
@@ -166,9 +168,18 @@ fn handle_compile(args: &[String]) {
     let output_path = output.unwrap_or(&default_output);
 
     let autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
+    let is_clifford3 = args.iter().any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
+        || args.iter().position(|a| a == "--codec").and_then(|idx| args.get(idx + 1)).map_or(false, |s| s == "clifford3" || s == "3bit");
+
     if autonomous {
-        println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container (DOP Zero-Copy, GGUF-Free)...\x1b[0m");
-        if let Err(e) = VrcCompiler::compile_autonomous(input_path, output_path) {
+        let codec = if is_clifford3 {
+            println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford 3-Bit AVX2 Codec (DOP Zero-Copy, GGUF-Free)...\x1b[0m");
+            versorc_compiler::VrcCodecMode::Clifford3
+        } else {
+            println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with VrcAsym64 Codec (DOP Zero-Copy, GGUF-Free)...\x1b[0m");
+            versorc_compiler::VrcCodecMode::Asym64
+        };
+        if let Err(e) = VrcCompiler::compile_autonomous_with_codec(input_path, output_path, codec) {
             eprintln!("\x1b[31m[ERROR] Autonomous compilation failed: {}\x1b[0m", e);
             std::process::exit(1);
         }

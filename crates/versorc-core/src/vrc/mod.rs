@@ -75,6 +75,7 @@ pub const VRC_FLAG_MOE: u32 = 0x0000_0001;
 pub const VRC_EXPERT_FORMAT_FP16: u32 = 1;
 pub const VRC_EXPERT_FORMAT_INT4: u32 = 4;
 pub const VRC_EXPERT_FORMAT_ASYM64: u32 = 5;
+pub const VRC_EXPERT_FORMAT_CLIFFORD3: u32 = 6;
 
 /// Aligned header for .vrc container format (exact 64 bytes).
 #[repr(C, align(64))]

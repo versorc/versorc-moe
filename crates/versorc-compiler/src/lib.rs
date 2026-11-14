@@ -12,7 +12,7 @@ pub mod ridge;
 pub mod tiering_solver;
 pub mod vrc_compiler;
 
-pub use autonomous_compiler::VrcAutonomousCompiler;
+pub use autonomous_compiler::{VrcAutonomousCompiler, VrcCodecMode};
 pub use ridge::{solve_cholesky_ridge, AnalyticRidgeSolver};
 pub use tiering_solver::{
     compute_dynamic_activation_impact, solve_multitier_gap, solve_optimal_tiering,

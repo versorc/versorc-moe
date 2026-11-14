@@ -29,6 +29,7 @@ pub const VRC_TENSOR_FORMAT_FP32: u32 = 0;
 pub const VRC_TENSOR_FORMAT_FP16: u32 = 1;
 pub const VRC_TENSOR_FORMAT_INT4: u32 = 4;
 pub const VRC_TENSOR_FORMAT_ASYM64: u32 = 5;
+pub const VRC_TENSOR_FORMAT_CLIFFORD3: u32 = 6;
 pub const VRC_TENSOR_FORMAT_INT8: u32 = 8;
 
 /// SECTION 0: Autonomous Main Header — Exactly 128 bytes (2 L1 cache lines)
@@ -61,9 +62,34 @@ pub struct VrcAutonomousHeader {
     pub n_shared_experts: u32,        // 100..104: Shared experts (DeepSeek/Qwen)
     pub rope_freq_base: f32,          // 104..108: RoPE frequency base theta (e.g., 10000.0 or 1000000.0)
     pub rms_norm_eps: f32,            // 108..112: RMSNorm epsilon (e.g., 1e-6)
-    pub _reserved: [u8; 16],          // 112..128: Explicit padding to 128B
+    pub embedding_scale: f32,         // 112..116: Input embedding multiplier (Granite=12.0, default 1.0)
+    pub residual_scale: f32,          // 116..120: Residual connection multiplier (Granite=0.22, default 1.0)
+    pub attention_scale: f32,         // 120..124: Attention scale multiplier (Granite=0.015625, <=0 means 1/sqrt(head_dim))
+    pub logit_scale: f32,             // 124..128: Final logit divisor (Granite=6.0, default 1.0)
 }
 const _: () = assert!(std::mem::size_of::<VrcAutonomousHeader>() == 128);
+
+impl VrcAutonomousHeader {
+    #[inline(always)]
+    pub fn get_embedding_scale(&self) -> f32 {
+        if self.embedding_scale > 0.0 { self.embedding_scale } else { 1.0 }
+    }
+
+    #[inline(always)]
+    pub fn get_residual_scale(&self) -> f32 {
+        if self.residual_scale > 0.0 { self.residual_scale } else { 1.0 }
+    }
+
+    #[inline(always)]
+    pub fn get_attention_scale(&self) -> Option<f32> {
+        if self.attention_scale > 0.0 { Some(self.attention_scale) } else { None }
+    }
+
+    #[inline(always)]
+    pub fn get_logit_scale(&self) -> f32 {
+        if self.logit_scale > 0.0 { self.logit_scale } else { 1.0 }
+    }
+}
 
 /// SECTION 1: DOP Tokenizer Header — Exactly 64 bytes (1 cache line)
 #[repr(C, align(64))]
@@ -396,7 +422,11 @@ impl VrcAutonomousModel {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_q_offset as usize;
         let weights = (self.header.n_heads * self.header.head_dim * self.header.d_model) as usize;
-        let bytes = (weights / 64) * 36;
+        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
+            (weights / 128) * 64
+        } else {
+            (weights / 64) * 36
+        };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
         } else {
@@ -408,7 +438,11 @@ impl VrcAutonomousModel {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_k_offset as usize;
         let weights = (self.header.n_kv_heads * self.header.head_dim * self.header.d_model) as usize;
-        let bytes = (weights / 64) * 36;
+        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
+            (weights / 128) * 64
+        } else {
+            (weights / 64) * 36
+        };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
         } else {
@@ -420,7 +454,11 @@ impl VrcAutonomousModel {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_v_offset as usize;
         let weights = (self.header.n_kv_heads * self.header.head_dim * self.header.d_model) as usize;
-        let bytes = (weights / 64) * 36;
+        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
+            (weights / 128) * 64
+        } else {
+            (weights / 64) * 36
+        };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
         } else {
@@ -432,7 +470,11 @@ impl VrcAutonomousModel {
         let desc = self.layer_descriptor(l)?;
         let off = desc.attn_out_offset as usize;
         let weights = (self.header.d_model * self.header.n_heads * self.header.head_dim) as usize;
-        let bytes = (weights / 64) * 36;
+        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
+            (weights / 128) * 64
+        } else {
+            (weights / 64) * 36
+        };
         if off > 0 && off + bytes <= self.file_size {
             unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), bytes)) }
         } else {

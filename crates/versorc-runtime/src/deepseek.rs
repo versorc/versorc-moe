@@ -43,13 +43,21 @@ pub struct DeepSeekConfig {
     pub norm_topk_prob: bool,
     /// `tokenizer.ggml.bos_token_id` — prepended when `add_bos_token` is true.
     pub bos_id: Option<u32>,
+    /// Scaling multiplier applied to input embeddings (Granite MoE uses 12.0).
+    pub embedding_scale: f32,
+    /// Scaling multiplier applied to residual connections (Granite MoE uses 0.22).
+    pub residual_scale: f32,
+    /// Scaling multiplier applied to attention scores before softmax (Granite MoE uses 0.015625).
+    pub attention_scale: Option<f32>,
+    /// Divisor applied to final logits (Granite MoE uses 6.0).
+    pub logit_scale: f32,
 }
 
 impl DeepSeekConfig {
     pub fn from_reader(r: &GgufMmapTensorReader) -> Result<Self, String> {
         let arch = r.get_architecture().unwrap_or_default();
-        if arch != "deepseek" && arch != "olmoe" {
-            return Err(format!("arch is {}, expected deepseek or olmoe", arch));
+        if arch != "deepseek" && arch != "olmoe" && arch != "granitemoe" {
+            return Err(format!("arch is {}, expected deepseek, olmoe or granitemoe", arch));
         }
         let m = |k: &str| -> Result<usize, String> {
             r.get_u32_meta(&format!("{}.{}", arch, k))
@@ -61,6 +69,23 @@ impl DeepSeekConfig {
         let head_dim = r.get_u32_meta(&format!("{}.rope.dimension_count", arch))
             .map(|v| v as usize)
             .unwrap_or_else(|| emb_len / n_heads);
+        let embedding_scale = r.get_f32_meta(&format!("{}.embedding_scale", arch)).unwrap_or(1.0);
+        let residual_scale = r.get_f32_meta(&format!("{}.residual_scale", arch)).unwrap_or(1.0);
+        let attention_scale = r.get_f32_meta(&format!("{}.attention.scale", arch));
+        let logit_scale = r.get_f32_meta(&format!("{}.logit_scale", arch)).unwrap_or(1.0);
+        let norm_topk_prob = if arch == "granitemoe" {
+            true
+        } else {
+            r.metadata
+                .get(&format!("{}.norm_topk_prob", arch))
+                .or_else(|| r.metadata.get("deepseek.norm_topk_prob"))
+                .or_else(|| r.metadata.get("norm_topk_prob"))
+                .and_then(|v| match v {
+                    versorc_core::GgufMetadataValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(false)
+        };
         Ok(DeepSeekConfig {
             n_layers: m("block_count")?,
             d_model: emb_len,
@@ -96,16 +121,7 @@ impl DeepSeekConfig {
                 .get_f32_meta(&format!("{}.expert_weights_scale", arch))
                 .unwrap_or(1.0),
             arch: arch.to_string(),
-            norm_topk_prob: r
-                .metadata
-                .get(&format!("{}.norm_topk_prob", arch))
-                .or_else(|| r.metadata.get("deepseek.norm_topk_prob"))
-                .or_else(|| r.metadata.get("norm_topk_prob"))
-                .and_then(|v| match v {
-                    versorc_core::GgufMetadataValue::Bool(b) => Some(*b),
-                    _ => None,
-                })
-                .unwrap_or(false),
+            norm_topk_prob,
             bos_id: {
                 let add_bos = r
                     .metadata
@@ -118,6 +134,10 @@ impl DeepSeekConfig {
                     None
                 }
             },
+            embedding_scale,
+            residual_scale,
+            attention_scale,
+            logit_scale,
         })
     }
 
@@ -341,6 +361,59 @@ unsafe fn saxpy_f32_128_avx2(dst: *mut f32, src: *const f32, p: f32) {
     }
 }
 
+#[inline]
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot_f32_64_avx2(a: *const f32, b: *const f32) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let mut sum2 = _mm256_setzero_ps();
+    let mut sum3 = _mm256_setzero_ps();
+
+    for i in 0..2 {
+        let va0 = _mm256_loadu_ps(a.add(i * 32));
+        let vb0 = _mm256_loadu_ps(b.add(i * 32));
+        sum0 = _mm256_fmadd_ps(va0, vb0, sum0);
+
+        let va1 = _mm256_loadu_ps(a.add(i * 32 + 8));
+        let vb1 = _mm256_loadu_ps(b.add(i * 32 + 8));
+        sum1 = _mm256_fmadd_ps(va1, vb1, sum1);
+
+        let va2 = _mm256_loadu_ps(a.add(i * 32 + 16));
+        let vb2 = _mm256_loadu_ps(b.add(i * 32 + 16));
+        sum2 = _mm256_fmadd_ps(va2, vb2, sum2);
+
+        let va3 = _mm256_loadu_ps(a.add(i * 32 + 24));
+        let vb3 = _mm256_loadu_ps(b.add(i * 32 + 24));
+        sum3 = _mm256_fmadd_ps(va3, vb3, sum3);
+    }
+    let s01 = _mm256_add_ps(sum0, sum1);
+    let s23 = _mm256_add_ps(sum2, sum3);
+    let s = _mm256_add_ps(s01, s23);
+
+    let hi = _mm256_extractf128_ps(s, 1);
+    let lo = _mm256_castps256_ps128(s);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sum64 = _mm_add_ps(sum128, shuf);
+    let hi64 = _mm_movehl_ps(sum64, sum64);
+    let res = _mm_add_ss(sum64, hi64);
+    _mm_cvtss_f32(res)
+}
+
+#[inline]
+#[cfg(target_arch = "x86_64")]
+unsafe fn saxpy_f32_64_avx2(dst: *mut f32, src: *const f32, p: f32) {
+    use std::arch::x86_64::*;
+    let vp = _mm256_set1_ps(p);
+    for i in 0..8 {
+        let v_src = _mm256_loadu_ps(src.add(i * 8));
+        let v_dst = _mm256_loadu_ps(dst.add(i * 8));
+        let res = _mm256_fmadd_ps(vp, v_src, v_dst);
+        _mm256_storeu_ps(dst.add(i * 8), res);
+    }
+}
+
 impl DeepSeekModel {
     pub fn open(path: &str, max_ctx: usize, with_placement: bool) -> Result<Self, String> {
         Self::open_with_strata_budgets(path, max_ctx, with_placement, None, None, None)
@@ -422,17 +495,23 @@ impl DeepSeekModel {
             n_dense_layers: 0,
             vocab: h.vocab_size as usize,
             routed_scale: first_moe_hdr.map(|mh| mh.routing_scale).unwrap_or(1.0),
-            arch: if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 || h.n_shared_experts == 0 {
+            arch: if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
                 "olmoe".to_string()
+            } else if h.n_shared_experts == 0 {
+                "granitemoe".to_string()
             } else {
                 "deepseek".to_string()
             },
-            norm_topk_prob: if h.n_shared_experts == 0 {
+            norm_topk_prob: if (h.flags & versorc_core::vrc::VRC_FLAG_AUTONOMOUS_ROPE_NEOX) != 0 {
                 false
             } else {
-                first_moe_hdr.map(|mh| mh.norm_topk_prob != 0).unwrap_or(false)
+                first_moe_hdr.map(|mh| mh.norm_topk_prob != 0).unwrap_or(true)
             },
             bos_id: if vrc.tokenizer_header.bos_token_id > 0 { Some(vrc.tokenizer_header.bos_token_id) } else { None },
+            embedding_scale: h.get_embedding_scale(),
+            residual_scale: h.get_residual_scale(),
+            attention_scale: h.get_attention_scale(),
+            logit_scale: h.get_logit_scale(),
         };
 
         let mmap_slice = unsafe {
@@ -509,14 +588,19 @@ impl DeepSeekModel {
         });
 
         let slot_size = vrc.moe_expert_entry(cfg.n_dense_layers, 0).map(|e| e.cold_payload_bytes as usize).unwrap_or(4_866_048);
+        let is_clifford3_container = vrc.moe_expert_entry(cfg.n_dense_layers, 0)
+            .map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+            || vrc.layer_descriptor(0).map_or(false, |d| d.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
 
         let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): (
             Option<Arc<versorc_tiering::VramHotExpertArena>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
-        ) = if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-            let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
+        ) = if !is_clifford3_container && cfg.d_model % 64 == 0 && cfg.d_ff_exp % 64 == 0
+        {
+            if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
+                let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
                 let budget = gpu_probe.as_ref().map(|b| b.tier0_budget_bytes as usize).unwrap_or(512 * 1024 * 1024);
                 let total_model_experts = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
                 let mut safe_slots = (budget / slot_size.max(1024)).min(total_model_experts).max(2);
@@ -589,7 +673,10 @@ impl DeepSeekModel {
             (arena_opt, d_pipe, i_pipe, fused_pipe)
         } else {
             (None, None, None, None)
-        };
+        }
+    } else {
+        (None, None, None, None)
+    };
 
         let tier_store = versorc_tiering::PhysicalTierStore::with_vram_and_backing(
             vram_arena,
@@ -754,7 +841,12 @@ impl DeepSeekModel {
                 let gate_u32_len = entry0.map(|e| e.gate_bytes / 4).unwrap_or(0);
                 let up_u32_len = entry0.map(|e| e.up_bytes / 4).unwrap_or(0);
 
-                if build_ok && gate_u32_len > 0 && arena_buf_handle.is_some() {
+                let is_standard_scales = (cfg.embedding_scale - 1.0).abs() < 1e-4
+                    && (cfg.residual_scale - 1.0).abs() < 1e-4
+                    && cfg.attention_scale.is_none()
+                    && (cfg.logit_scale - 1.0).abs() < 1e-4;
+
+                if is_standard_scales && build_ok && gate_u32_len > 0 && arena_buf_handle.is_some() {
                     let full_cfg = versorc_tiering::FullModelGpuConfig {
                         n_layers: cfg.n_layers,
                         d_model: cfg.d_model,
@@ -817,13 +909,9 @@ impl DeepSeekModel {
             None
         };
 
-        let (k_cache, v_cache) = if full_model_pipeline.is_some() {
-            (vec![Vec::new(); cfg.n_layers], vec![Vec::new(); cfg.n_layers])
-        } else {
-            let kc = vec![vec![0.0f32; max_ctx * kv_dim]; cfg.n_layers];
-            let vc = kc.clone();
-            (kc, vc)
-        };
+        let kc = vec![vec![0.0f32; max_ctx * kv_dim]; cfg.n_layers];
+        let vc = kc.clone();
+        let (k_cache, v_cache) = (kc, vc);
 
         let buf_trace_ids = vec![0u32; cfg.n_layers * cfg.top_k];
 
@@ -1045,7 +1133,10 @@ impl DeepSeekModel {
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
-        ) = if vrc_model.is_some() {
+        ) = if vrc_model.is_some()
+            && cfg.d_model % 64 == 0
+            && cfg.d_ff_exp % 64 == 0
+        {
             if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
                 let (arena, pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
                     let budget = gpu_probe.as_ref().map(|b| b.tier0_budget_bytes as usize).unwrap_or(512 * 1024 * 1024);
@@ -1154,6 +1245,7 @@ impl DeepSeekModel {
                                 versorc_tiering::MemoryTier::DramWarm
                             };
                             let _ = store.ingest_block_with_nvme_offset(desc, slice, target_tier, off);
+                            tier_governor.register_block(id, len as u64, target_tier);
                         }
                     }
                 }
@@ -1216,6 +1308,13 @@ impl DeepSeekModel {
         let expert_scratch = vec![0u8; max_exp_bytes + 4096];
         let buf_trace_ids = vec![0u32; cfg_n_layers * cfg.top_k];
 
+        let total_routed_experts = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+        let all_experts_in_vram = tier_store
+            .as_ref()
+            .map_or(false, |s| s.vram_hot_blocks() >= total_routed_experts && total_routed_experts > 0);
+        let all_experts_resident = all_experts_in_vram
+            || vrc_model.as_ref().map_or(false, |v| v.raw_mmap_len() <= dram_cap);
+
         Ok(Self {
             logits: vec![0.0f32; cfg.vocab],
             reader,
@@ -1228,7 +1327,7 @@ impl DeepSeekModel {
             v_cache,
             max_ctx,
             expert_trace: Vec::new(),
-            prefetch: true,
+            prefetch: !all_experts_resident,
             pool_hits: 0,
             pool_fetches: 0,
             prev_routing: vec![Vec::new(); cfg_n_layers],
@@ -1237,7 +1336,7 @@ impl DeepSeekModel {
             recall_total: vec![0; cfg_n_layers],
             prefetch_calls: 0,
             dispatcher,
-            tier_governor: Some(tier_governor),
+            tier_governor: if all_experts_resident { None } else { Some(tier_governor) },
             tier_transitions: 0,
             tier_store,
             gpu_pipeline,
@@ -1620,24 +1719,42 @@ impl DeepSeekModel {
     ) -> Vec<f32> {
         use rayon::prelude::*;
         let t_dram_batch = std::time::Instant::now();
+
+        let is_clifford3 = dram_selected.first().map_or(false, |&(expert, _)| {
+            if let Some(ref vrc) = vrc_autonomous {
+                vrc.moe_expert_entry(l, expert).map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+            } else if let Some(ref vrc) = vrc_model {
+                vrc.moe_expert_entry(l, expert).map_or(false, |e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+            } else {
+                false
+            }
+        });
+
+        let mut h_rot = vec![0.0f32; d];
+        if is_clifford3 {
+            h_rot.copy_from_slice(h);
+            let versor_d = versorc_math::versor::DyadicWalshVersor::new(d, 0x5645_5253_4F52_4331);
+            versor_d.apply_in_place(&mut h_rot);
+        }
+
         let dram_accum: Vec<f32> = dram_selected
             .par_iter()
             .map(|&(expert, w)| {
                 let mut local_out = vec![0.0f32; d];
-                let (g_len, u_len, d_len, bytes_opt) = if let Some(ref vrc) = vrc_autonomous {
+                let (g_len, u_len, d_len, format_type, bytes_opt) = if let Some(ref vrc) = vrc_autonomous {
                     if let (Some(entry), Some(bytes)) = (vrc.moe_expert_entry(l, expert), vrc.moe_expert_bytes(l, expert)) {
-                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, Some(bytes))
+                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, entry.format_type, Some(bytes))
                     } else {
-                        (0, 0, 0, None)
+                        (0, 0, 0, 0, None)
                     }
                 } else if let Some(ref vrc) = vrc_model {
                     if let (Some(entry), Some(bytes)) = (vrc.moe_expert_entry(l, expert), vrc.moe_expert_bytes(l, expert)) {
-                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, Some(bytes))
+                        (entry.gate_bytes as usize, entry.up_bytes as usize, entry.down_bytes as usize, entry.format_type, Some(bytes))
                     } else {
-                        (0, 0, 0, None)
+                        (0, 0, 0, 0, None)
                     }
                 } else {
-                    (0, 0, 0, None)
+                    (0, 0, 0, 0, None)
                 };
 
                 if let Some(bytes) = bytes_opt {
@@ -1650,13 +1767,24 @@ impl DeepSeekModel {
                         let u_bytes = &bytes[g_len..g_len + u_len];
                         let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
 
-                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, h_sums, &mut gate);
-                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, h_sums, &mut up);
-                        for i in 0..n_ff {
-                            act[i] = silu(gate[i]) * up[i];
+                        if format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3 {
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(g_bytes, n_ff, d, &h_rot, &mut gate);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(u_bytes, n_ff, d, &h_rot, &mut up);
+                            for i in 0..n_ff {
+                                act[i] = silu(gate[i]) * up[i];
+                            }
+                            let versor_ff = versorc_math::versor::DyadicWalshVersor::new(n_ff, 0x5645_5253_4F52_4331);
+                            versor_ff.apply_in_place(&mut act);
+                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(d_bytes, d, n_ff, &act, &mut local_out);
+                        } else {
+                            versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, h_sums, &mut gate);
+                            versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, h_sums, &mut up);
+                            for i in 0..n_ff {
+                                act[i] = silu(gate[i]) * up[i];
+                            }
+                            let act_sums = versorc_core::gguf::block_sums(&act);
+                            versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut local_out);
                         }
-                        let act_sums = versorc_core::gguf::block_sums(&act);
-                        versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut local_out);
                         for val in local_out.iter_mut() {
                             *val *= w;
                         }
@@ -2100,6 +2228,12 @@ impl DeepSeekModel {
             )?;
         }
 
+        if self.cfg.embedding_scale != 1.0 {
+            for v in x.iter_mut() {
+                *v *= self.cfg.embedding_scale;
+            }
+        }
+
         // Predictive lookahead: routing for layer L depends on layer L-1's output, so a
         // true one-layer lookahead is impossible in a sequential decoder. What is
         // available is the previous token's routing, which is sticky across adjacent
@@ -2129,14 +2263,24 @@ impl DeepSeekModel {
                 let an_w = vrc.layer_attn_norm(l).ok_or("Missing layer attn_norm in vrc")?;
                 rms_norm(&x, an_w, self.cfg.eps, &mut normed);
 
-                let normed_sums = versorc_core::gguf::block_sums(&normed);
                 let q_bytes = vrc.layer_attn_q(l).ok_or("Missing layer attn_q in vrc")?;
                 let k_bytes = vrc.layer_attn_k(l).ok_or("Missing layer attn_k in vrc")?;
                 let v_bytes = vrc.layer_attn_v(l).ok_or("Missing layer attn_v in vrc")?;
 
-                versorc_core::gguf::matvec_asym64(q_bytes, nh * hd, d, &normed, &normed_sums, &mut q);
-                versorc_core::gguf::matvec_asym64(k_bytes, nkv * hd, d, &normed, &normed_sums, &mut k);
-                versorc_core::gguf::matvec_asym64(v_bytes, nkv * hd, d, &normed, &normed_sums, &mut v);
+                let is_attn_clifford3 = vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                if is_attn_clifford3 {
+                    let mut normed_rot = normed.clone();
+                    let versor_d = versorc_math::versor::DyadicWalshVersor::new(d, 0x5645_5253_4F52_4331);
+                    versor_d.apply_in_place(&mut normed_rot);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(q_bytes, nh * hd, d, &normed_rot, &mut q);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(k_bytes, nkv * hd, d, &normed_rot, &mut k);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(v_bytes, nkv * hd, d, &normed_rot, &mut v);
+                } else {
+                    let normed_sums = versorc_core::gguf::block_sums(&normed);
+                    versorc_core::gguf::matvec_asym64(q_bytes, nh * hd, d, &normed, &normed_sums, &mut q);
+                    versorc_core::gguf::matvec_asym64(k_bytes, nkv * hd, d, &normed, &normed_sums, &mut k);
+                    versorc_core::gguf::matvec_asym64(v_bytes, nkv * hd, d, &normed, &normed_sums, &mut v);
+                }
             } else {
                 let (_, an) = self.tensor(&format!("blk.{}.attn_norm.weight", l))?;
                 let an_w = self.dequant_norm(an, d)?;
@@ -2177,16 +2321,19 @@ impl DeepSeekModel {
             vc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
 
             ctx.fill(0.0);
-            let scale = 1.0 / (hd as f32).sqrt();
+            let scale = self.cfg.attention_scale.unwrap_or_else(|| 1.0 / (hd as f32).sqrt());
             let attend_to = if std::env::var("VERSORC_DS_NOKV").is_ok() { pos } else { 0 };
+            let gqa_ratio = (nh / nkv).max(1);
             for h in 0..nh {
-                let kvh = h % nkv;
+                let kvh = h / gqa_ratio;
                 let qb = h * hd;
                 for t in attend_to..=pos {
                     let kb = t * kv_dim + kvh * hd;
                     #[cfg(target_arch = "x86_64")]
                     let s = if has_avx2_fma && hd == 128 {
                         unsafe { dot_f32_128_avx2(q.as_ptr().add(qb), kc.as_ptr().add(kb)) }
+                    } else if has_avx2_fma && hd == 64 {
+                        unsafe { dot_f32_64_avx2(q.as_ptr().add(qb), kc.as_ptr().add(kb)) }
                     } else {
                         let mut sum = 0.0f32;
                         for i in 0..hd {
@@ -2218,6 +2365,8 @@ impl DeepSeekModel {
                     #[cfg(target_arch = "x86_64")]
                     if has_avx2_fma && hd == 128 {
                         unsafe { saxpy_f32_128_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p) };
+                    } else if has_avx2_fma && hd == 64 {
+                        unsafe { saxpy_f32_64_avx2(ctx.as_mut_ptr().add(qb), vc.as_ptr().add(vb), p) };
                     } else {
                         for i in 0..hd {
                             ctx[qb + i] += p * vc[vb + i];
@@ -2231,14 +2380,22 @@ impl DeepSeekModel {
             }
 
             if let Some(ref vrc) = self.vrc_autonomous {
-                let ctx_sums = versorc_core::gguf::block_sums(&ctx);
                 let out_bytes = vrc.layer_attn_out(l).ok_or("Missing layer attn_out in vrc")?;
-                versorc_core::gguf::matvec_asym64(out_bytes, d, nh * hd, &ctx, &ctx_sums, &mut proj);
+                let is_out_clifford3 = vrc.layer_descriptor(l).map_or(false, |desc| desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+                if is_out_clifford3 {
+                    let mut ctx_rot = ctx.clone();
+                    let versor_ctx = versorc_math::versor::DyadicWalshVersor::new(nh * hd, 0x5645_5253_4F52_4331);
+                    versor_ctx.apply_in_place(&mut ctx_rot);
+                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(out_bytes, d, nh * hd, &ctx_rot, &mut proj);
+                } else {
+                    let ctx_sums = versorc_core::gguf::block_sums(&ctx);
+                    versorc_core::gguf::matvec_asym64(out_bytes, d, nh * hd, &ctx, &ctx_sums, &mut proj);
+                }
             } else {
                 self.matvec(&format!("blk.{}.attn_output.weight", l), &ctx, &mut proj)?;
             }
             for i in 0..d {
-                x[i] += proj[i];
+                x[i] += proj[i] * self.cfg.residual_scale;
             }
 
             // ---- FFN
@@ -2290,7 +2447,7 @@ impl DeepSeekModel {
             if l < self.cfg.n_dense_layers {
                 self.dense_ffn(l, &normed, &mut ffn)?;
                 for i in 0..d {
-                    x[i] += ffn[i];
+                    x[i] += ffn[i] * self.cfg.residual_scale;
                 }
             } else {
                 let mut y_shared = vec![0.0f32; d];
@@ -2444,12 +2601,16 @@ impl DeepSeekModel {
                 }
 
                 for i in 0..d {
-                    x[i] += y_shared[i] + self.cfg.routed_scale * y_moe[i];
+                    x[i] += (y_shared[i] + self.cfg.routed_scale * y_moe[i]) * self.cfg.residual_scale;
                 }
 
                 self.expert_trace
                     .extend(selected.iter().map(|(e, _)| (l, *e)));
             }
+        }
+
+        if !compute_logits {
+            return Ok(());
         }
 
         // ---- final norm + lm head
@@ -2474,16 +2635,31 @@ impl DeepSeekModel {
             } else {
                 return Err("Unsupported output.weight format in autonomous vrc".into());
             }
+            if self.cfg.logit_scale != 1.0 {
+                for l in self.logits.iter_mut() {
+                    *l /= self.cfg.logit_scale;
+                }
+            }
             return Ok(());
         }
 
         let (_, on) = self.tensor("output_norm.weight")?;
         let on_w = self.dequant_norm(on, d)?;
         rms_norm(&x, &on_w, self.cfg.eps, &mut normed);
-        let (out_info, _) = self.tensor("output.weight")?;
+        let out_name = if self.reader.tensors.contains_key("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let (out_info, _) = self.tensor(out_name)?;
         let n_vocab = out_info.dims[1] as usize;
         let mut logits = vec![0.0f32; n_vocab];
-        self.matvec("output.weight", &normed, &mut logits)?;
+        self.matvec(out_name, &normed, &mut logits)?;
+        if self.cfg.logit_scale != 1.0 {
+            for l in logits.iter_mut() {
+                *l /= self.cfg.logit_scale;
+            }
+        }
         self.logits = logits;
         Ok(())
     }
@@ -2588,6 +2764,18 @@ impl DeepSeekModel {
     /// Skips re-computation of tokens already loaded in KV-cache (Radix/Prefix Caching).
     /// Returns `(next_pos, reused_prefix_count)`.
     pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(usize, usize), String> {
+        self.prefill_cached_with_progress(tokens, |_, _| true)
+    }
+
+    /// Prefills `tokens` reusing prefix cache, invoking `on_progress(processed, total)` periodically.
+    pub fn prefill_cached_with_progress<F>(
+        &mut self,
+        tokens: &[u32],
+        mut on_progress: F,
+    ) -> Result<(usize, usize), String>
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
         if tokens.is_empty() {
             return Ok((0, 0));
         }
@@ -2629,6 +2817,9 @@ impl DeepSeekModel {
             self.forward_with_logits(t, pos, false)?;
             self.recent_tokens.push(t);
             pos += 1;
+            if !on_progress(pos, target_prefill_len) {
+                return Err("Prefill cancelled".to_string());
+            }
         }
 
         if self.recent_tokens.len() > 256 {

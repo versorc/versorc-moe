@@ -58,7 +58,10 @@ fn create_synthetic_autonomous_vrc(path: &Path) {
         n_shared_experts,
         rope_freq_base: 10000.0,
         rms_norm_eps: 1e-5,
-        _reserved: [0u8; 16],
+        embedding_scale: 1.0,
+        residual_scale: 1.0,
+        attention_scale: 0.0,
+        logit_scale: 1.0,
     };
 
     let mut string_pool = Vec::new();

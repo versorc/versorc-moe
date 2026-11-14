@@ -26,10 +26,11 @@ homepage = "https://github.com/versorc/versorc-moe"
 [workspace.dependencies]
 llguidance = "1.9.1"
 toktrie = "1.9.1"
+versorc-math = { version = "0.1.2", default-features = false }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = "symbols"
