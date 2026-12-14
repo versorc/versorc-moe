@@ -12,8 +12,10 @@ use versorc_runtime::VrcRuntimeEngine;
 
 pub mod agent;
 pub mod chat;
+pub mod chat_template;
 pub mod dop_tui;
 pub mod hardware_telemetry;
+pub mod harness;
 pub mod model_meta;
 pub mod resolver;
 pub mod serve;
@@ -39,7 +41,10 @@ pub fn print_usage() {
     println!("             --input, -i <path.gguf>      Path to input GGUF model");
     println!("             --output, -o <path.vrc>     Path to output .vrc container");
     println!("             --autonomous, --v6          Compile into standalone GGUF-free .vrc v6 DOP container");
-    println!("             --clifford3, --3bit         Use Clifford 3-Bit geometric quantization (requires --autonomous)");
+    println!("             --codec <mode>              Autonomous codec: 'asym64' (4.50 bpw), 'clifford3' (4.00 bpw),");
+    println!("                                         'clifford3-g64' (3.25 bpw), or 'clifford4-dp4a' (4.25 bpw HW DP4A)");
+    println!("             --clifford3, --3bit         Shorthand for --codec clifford3 (requires --autonomous)");
+    println!("             --versor-seed <u64>         PRNG seed for Clifford dyadic Walsh-Hadamard versor (decimal or 0x...)");
     println!("             --hot-ratio <1.0>           FFN neurons stored in INT4, 0.0-1.0");
     println!("                                         1.0 = full-FFN INT4 (4.02 bpw, recommended: 3.38 ms/layer)");
     println!("                                         <1.0 keeps the archived 2-bit cold stratum (4.4x slower)");
@@ -71,6 +76,10 @@ pub fn print_usage() {
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
     println!("             --dram-budget, -d <size>    DRAM working arena budget (e.g. 6GB, 8GB, default: dynamic up to 6GB)");
+    println!("             --ctx-size, -c <N>          Maximum context length (default: 8192; use 2048/4096 on 2-4GB GPUs)");
+    println!("             --kv-cache <mode>           VRAM KV-cache precision: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
+    println!("             --max-tokens, -mt <N>       Maximum output tokens per turn (default: 2048, e.g. 500)");
+    println!("             --wide, -w                  Start in 100%-width response viewport mode (toggle with /wide)");
     println!("             --no-telemetry, -nt         Disable live hardware telemetry polling");
     println!("             --telemetry-interval, -ti   Sampling interval in seconds (default: 4.0s, range: 1.0-10.0s)");
     println!("             --bench, -b                 Run zero-alloc 64-byte differential render benchmark\n");
@@ -79,14 +88,20 @@ pub fn print_usage() {
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding\n");
     println!(
-        "  serve      Spawns high-throughput pure Rust OpenAI & Ollama compatible HTTP server"
+        "  serve      Spawns high-throughput pure Rust OpenAI, Anthropic & Ollama HTTP server"
     );
     println!("             --model, -m <path.vrc>      Path to .vrc model container");
     println!("             --shard-map <path|spec>     MoE shard map file or range spec");
     println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
     println!("             --port, -p <port>           Listening TCP port (default: 11434)");
+    println!("             --ctx-size, -c <N>          Maximum context length (default: 8192)");
+    println!("             --kv-cache <mode>           VRAM KV-cache precision: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
     println!("             --allow-implicit-tool-mutations\n\
                                                          Enable opt-in path deduplication & markdown-to-write_file recovery\n");
+    println!("  harness    Configure & verify external coding harnesses (Claude Code, OpenCode, Hermes, Cline, Aider, Continue)");
+    println!("             list                        Show supported harnesses and meta-architectural synergies");
+    println!("             config <target>             Print drop-in config (--port 11434 --model <name>)");
+    println!("             verify [--port 11434]       Run live 5-protocol verification against running server\n");
     println!("  session    Launches automated side-by-side contiguous split terminal workspace with hooks");
     println!("             --model, -m <path.vrc>      Model tag (default: qwen2.5-coder-1.5b)");
     println!("             --port, -p <port>           Server port (default: 11434)\n");
@@ -146,7 +161,7 @@ fn handle_discover() {
     println!("\n  * Execution Readiness:      AVX2 integer kernels (VPMADDUBSW/VPMADDWD) | Vulkan loader operational\n");
 }
 
-fn handle_compile(args: &[String]) {
+fn handle_compile(args: &[String]) -> Result<(), String> {
     let input = args
         .iter()
         .position(|a| a == "--input" || a == "-i")
@@ -169,11 +184,7 @@ fn handle_compile(args: &[String]) {
         .unwrap_or(1.0);
 
     if has_hot_ratio && !(0.0..=1.0).contains(&hot_ratio) {
-        eprintln!(
-            "\x1b[31m[ERROR] --hot-ratio {} must be within [0.0, 1.0]\x1b[0m",
-            hot_ratio
-        );
-        std::process::exit(1);
+        return Err(format!("--hot-ratio {} must be within [0.0, 1.0]", hot_ratio));
     }
 
     let profile_name = args
@@ -196,31 +207,91 @@ fn handle_compile(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok());
 
-    let input_path = match input {
-        Some(p) => p,
-        None => {
-            eprintln!("\x1b[31m[ERROR] Missing --input <model.gguf>\x1b[0m");
-            std::process::exit(1);
-        }
-    };
+    let input_path = input.ok_or_else(|| "Missing --input <model.gguf>".to_string())?;
 
     let default_output = input_path.replace(".gguf", ".vrc");
     let output_path = output.unwrap_or(&default_output);
 
     let autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
-    let is_clifford3 = args
+    let codec_arg = args
+        .iter()
+        .position(|a| a == "--codec")
+        .and_then(|idx| args.get(idx + 1))
+        .map(|s| s.to_ascii_lowercase());
+
+    let parsed_codec = if args.iter().any(|a| a == "--e8-dp4a" || a == "--e8")
+        || matches!(codec_arg.as_deref(), Some("e8-dp4a" | "e8"))
+    {
+        versorc_compiler::VrcCodecMode::E8Dp4a
+    } else if args.iter().any(|a| a == "--clifford4-dp4a" || a == "--c4-dp4a")
+        || matches!(
+            codec_arg.as_deref(),
+            Some("clifford4-dp4a" | "clifford4" | "c4-dp4a" | "dp4a")
+        )
+    {
+        versorc_compiler::VrcCodecMode::Clifford4Dp4a
+    } else if args.iter().any(|a| a == "--clifford3-g64" || a == "--c3-g64")
+        || matches!(
+            codec_arg.as_deref(),
+            Some("clifford3-g64" | "c3-g64" | "g64")
+        )
+    {
+        versorc_compiler::VrcCodecMode::Clifford3G64
+    } else if args
         .iter()
         .any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
-        || args
-            .iter()
-            .position(|a| a == "--codec")
-            .and_then(|idx| args.get(idx + 1))
-            .is_some_and(|s| s == "clifford3" || s == "3bit");
+        || matches!(codec_arg.as_deref(), Some("clifford3" | "3bit"))
+    {
+        versorc_compiler::VrcCodecMode::Clifford3
+    } else {
+        versorc_compiler::VrcCodecMode::Asym64
+    };
 
-    if is_clifford3 && !autonomous {
-        eprintln!("\x1b[31m[ERROR] --clifford3 / --3bit / --codec clifford3 requires --autonomous (--v6)\x1b[0m");
-        std::process::exit(1);
+    let cold_codec_arg = args
+        .iter()
+        .position(|a| a == "--cold-codec")
+        .and_then(|idx| args.get(idx + 1))
+        .map(|s| s.to_ascii_lowercase());
+    let cold_from_layer: usize = args
+        .iter()
+        .position(|a| a == "--cold-from-layer")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let cold_override = match cold_codec_arg.as_deref() {
+        Some("e8-dp4a" | "e8") => Some((cold_from_layer, versorc_compiler::VrcCodecMode::E8Dp4a)),
+        Some("clifford3-g64" | "c3-g64" | "g64") => {
+            Some((cold_from_layer, versorc_compiler::VrcCodecMode::Clifford3G64))
+        }
+        Some("clifford4-dp4a" | "clifford4") => {
+            Some((cold_from_layer, versorc_compiler::VrcCodecMode::Clifford4Dp4a))
+        }
+        _ => None,
+    };
+
+    if parsed_codec.is_clifford_rotated() && !autonomous {
+        return Err(
+            "Clifford/E8 codecs (--codec clifford3|clifford3-g64|clifford4-dp4a|e8-dp4a) require --autonomous (--v6)"
+                .to_string(),
+        );
     }
+
+    let versor_seed: u64 = args
+        .iter()
+        .position(|a| a == "--versor-seed")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        })
+        .unwrap_or(versorc_core::vrc::VRC_CLIFFORD3_DEFAULT_SEED);
 
     if autonomous
         && (has_hot_ratio
@@ -228,26 +299,36 @@ fn handle_compile(args: &[String]) {
             || vram_budget_str.is_some()
             || max_layers.is_some())
     {
-        eprintln!("\x1b[31m[ERROR] Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)\x1b[0m");
-        std::process::exit(1);
+        return Err("Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)".to_string());
     }
 
     if autonomous {
-        let codec = if is_clifford3 {
-            println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford 3-Bit AVX2 Codec (DOP Zero-Copy, GGUF-Free)...\x1b[0m");
-            versorc_compiler::VrcCodecMode::Clifford3
-        } else {
-            println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with VrcAsym64 Codec (DOP Zero-Copy, GGUF-Free)...\x1b[0m");
-            versorc_compiler::VrcCodecMode::Asym64
-        };
-        if let Err(e) = VrcCompiler::compile_autonomous_with_codec(input_path, output_path, codec) {
-            eprintln!(
-                "\x1b[31m[ERROR] Autonomous compilation failed: {}\x1b[0m",
-                e
-            );
-            std::process::exit(1);
+        match parsed_codec {
+            versorc_compiler::VrcCodecMode::E8Dp4a => {
+                println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Gosset E8-DP4A (2.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
+            }
+            versorc_compiler::VrcCodecMode::Clifford4Dp4a => {
+                println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford4-Sym-DP4A (4.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
+            }
+            versorc_compiler::VrcCodecMode::Clifford3G64 => {
+                println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford3-G64 (3.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
+            }
+            versorc_compiler::VrcCodecMode::Clifford3 => {
+                println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford 3-Bit Codec (4.00 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
+            }
+            versorc_compiler::VrcCodecMode::Asym64 => {
+                println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with VrcAsym64 Codec (4.50 bpw, DOP Zero-Copy)...\x1b[0m");
+            }
         }
-        return;
+        VrcCompiler::compile_autonomous_with_mixed_codecs(
+            input_path,
+            output_path,
+            parsed_codec,
+            cold_override,
+            Some(versor_seed),
+        )
+        .map_err(|e| format!("Autonomous compilation failed: {}", e))?;
+        return Ok(());
     }
 
     let mut opts = VrcCompilerOptions {
@@ -263,72 +344,112 @@ fn handle_compile(args: &[String]) {
         {
             opts.hardware_topology = Some(topo);
         } else {
-            eprintln!("\x1b[31m[ERROR] Unknown profile '{}'. Options: dgpu-laptop, unified-uma, datacenter-hbm\x1b[0m", prof);
-            std::process::exit(1);
+            return Err(format!(
+                "Unknown profile '{}'. Options: dgpu-laptop, unified-uma, datacenter-hbm",
+                prof
+            ));
         }
     } else if let Some(budget) = vram_budget_bytes {
         opts.hardware_topology =
             Some(versorc_compiler::HardwareMemoryTopology::dgpu_laptop_profile(budget));
     }
 
-    if let Err(e) = VrcCompiler::compile_from_gguf(input_path, output_path, &opts) {
-        eprintln!("\x1b[31m[ERROR] Compilation failed: {}\x1b[0m", e);
-        std::process::exit(1);
+    VrcCompiler::compile_from_gguf(input_path, output_path, &opts)
+        .map_err(|e| format!("Compilation failed: {}", e))?;
+    Ok(())
+}
+
+fn resolve_execution_target(
+    engine: &VrcRuntimeEngine,
+    requested: versorc_runtime::DeviceTarget,
+) -> versorc_sys::ExecutionTarget {
+    let on_gpu = engine.int4_gpu_active() || engine.vulkan_executor.is_some();
+    if !on_gpu {
+        return versorc_sys::ExecutionTarget::CpuAvx2;
+    }
+    if let Some(name) = engine.active_gpu_name() {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("amd")
+            || lower.contains("radeon")
+            || lower.contains("radv")
+            || lower.contains("rembrandt")
+            || lower.contains("intel")
+            || lower.contains("integrated")
+        {
+            return versorc_sys::ExecutionTarget::AmdIgpu;
+        }
+        if lower.contains("nvidia")
+            || lower.contains("geforce")
+            || lower.contains("rtx")
+            || lower.contains("gtx")
+        {
+            return versorc_sys::ExecutionTarget::NvidiaDgpu;
+        }
+    }
+    match requested {
+        versorc_runtime::DeviceTarget::Igpu => versorc_sys::ExecutionTarget::AmdIgpu,
+        versorc_runtime::DeviceTarget::Cpu => versorc_sys::ExecutionTarget::CpuAvx2,
+        _ => versorc_sys::ExecutionTarget::NvidiaDgpu,
     }
 }
 
-fn handle_inspect(args: &[String]) {
+fn handle_inspect(args: &[String]) -> Result<(), String> {
     let model_path = args
         .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
-        .map(|s| s.as_str());
+        .map(|s| s.as_str())
+        .or_else(|| {
+            args.iter()
+                .find(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+        });
 
-    let (path_buf, companion) = match resolver::ModelResolver::resolve_vrc_and_gguf(model_path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
+    let (path_buf, companion) = resolver::ModelResolver::resolve_vrc_and_gguf(model_path)?;
     let path = path_buf.to_string_lossy().to_string();
 
     if path.ends_with(".gguf") {
-        match versorc_core::gguf::GgufMmapTensorReader::open(&path) {
-            Ok(reader) => {
-                let arch = versorc_runtime::ModelArchitecture::from_gguf(&reader);
-                println!(
-                    "\x1b[32m[OK] Successfully mapped GGUF model:\x1b[0m {}",
-                    path
-                );
-                println!("  Architecture:          {:?}", arch);
-                println!("  Version:               {}", reader.version);
-                println!("  Alignment:             {} B", reader.alignment);
-                println!("  Total Tensors:         {}", reader.tensors.len());
-                if let Some(bc) = reader.get_block_count() {
-                    println!("  Block Count (Layers):  {}", bc);
-                }
-                if let Some(dim) = reader.get_embedding_length() {
-                    println!("  Embedding Dim (d_model): {}", dim);
-                }
-                if let Some(ffn) = reader.get_feed_forward_length() {
-                    println!("  FFN Hidden Dim (d_ff): {}", ffn);
-                }
-                if let Some(fai) = reader.get_u32_meta("qwen35.full_attention_interval") {
-                    println!("  Full Attention Interv: {}", fai);
-                }
-            }
-            Err(e) => {
-                eprintln!("\x1b[31m[ERROR] Failed to open GGUF model: {}\x1b[0m", e);
-                std::process::exit(1);
-            }
+        let reader = versorc_core::gguf::GgufMmapTensorReader::open(&path)
+            .map_err(|e| format!("Failed to open GGUF model: {}", e))?;
+        let arch = versorc_runtime::ModelArchitecture::from_gguf(&reader);
+        println!(
+            "\x1b[32m[OK] Successfully mapped GGUF model:\x1b[0m {}",
+            path
+        );
+        println!("  Architecture:          {:?}", arch);
+        println!("  Version:               {}", reader.version);
+        println!("  Alignment:             {} B", reader.alignment);
+        println!("  Total Tensors:         {}", reader.tensors.len());
+        if let Some(bc) = reader.get_block_count() {
+            println!("  Block Count (Layers):  {}", bc);
         }
-        return;
+        if let Some(dim) = reader.get_embedding_length() {
+            println!("  Embedding Dim (d_model): {}", dim);
+        }
+        if let Some(ffn) = reader.get_feed_forward_length() {
+            println!("  FFN Hidden Dim (d_ff): {}", ffn);
+        }
+        if let Some(fai) = reader.get_u32_meta("qwen35.full_attention_interval") {
+            println!("  Full Attention Interv: {}", fai);
+        }
+        return Ok(());
     }
 
     if let Ok(m6) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
         let h = &m6.header;
         let tok = &m6.tokenizer_header;
+        let gt = &m6.global_tensors;
+        let fmt_name = |f: u32| -> &'static str {
+            match f {
+                versorc_core::vrc::VRC_TENSOR_FORMAT_FP16 => "FP16 (16.0 bpw)",
+                versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64 => "VrcAsym64 (4.50 bpw)",
+                versorc_core::vrc::VRC_TENSOR_FORMAT_CLIFFORD3 => "Clifford3 (4.00 bpw)",
+                versorc_core::vrc::VRC_TENSOR_FORMAT_CLIFFORD3_G64 => "Clifford3-G64 (3.25 bpw)",
+                versorc_core::vrc::VRC_TENSOR_FORMAT_CLIFFORD4_DP4A => "Clifford4-Sym-DP4A (4.25 bpw)",
+                versorc_core::vrc::VRC_TENSOR_FORMAT_E8_DP4A => "Gosset E8-DP4A (2.25 bpw)",
+                _ => "Unknown",
+            }
+        };
         println!(
             "\x1b[32m[OK] Successfully mapped Autonomous .vrc v6 container:\x1b[0m {}",
             path
@@ -340,6 +461,19 @@ fn handle_inspect(args: &[String]) {
         println!(
             "  Version:               {} (Autonomous DOP Container)",
             h.version
+        );
+        println!("  Active Codec:          {}", h.codec_display_name());
+        if h.is_clifford_rotated() {
+            println!(
+                "  Versor Seed:           0x{:016X}",
+                gt.resolved_versor_seed()
+            );
+        }
+        println!(
+            "  Global Formats:        embd={}, output={} (tied={})",
+            fmt_name(gt.embd_format),
+            fmt_name(gt.output_format),
+            gt.output_weight_offset == gt.token_embd_offset
         );
         println!(
             "  Total File Size:       {:.2} MB ({:.2} GB)",
@@ -373,7 +507,7 @@ fn handle_inspect(args: &[String]) {
         println!(
             "  Container Autonomy:    100% Zero Companion GGUF Required (DMA 4096B Page-Aligned)"
         );
-        return;
+        return Ok(());
     }
 
     match VrcMmapModel::open(&path) {
@@ -450,15 +584,13 @@ fn handle_inspect(args: &[String]) {
                     }
                 }
             }
+            Ok(())
         }
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] Failed to open .vrc model: {}\x1b[0m", e);
-            std::process::exit(1);
-        }
+        Err(e) => Err(format!("Failed to open .vrc model: {}", e)),
     }
 }
 
-fn handle_bench(args: &[String]) {
+fn handle_bench(args: &[String]) -> Result<(), String> {
     let model_path = args
         .iter()
         .position(|a| a == "--model" || a == "-m")
@@ -482,13 +614,7 @@ fn handle_bench(args: &[String]) {
     let mut gov = versorc_sys::ThermalHardwareGovernor::new();
     let _initial_telemetry = gov.sample_telemetry();
 
-    let (path_buf, _) = match resolver::ModelResolver::resolve_vrc_and_gguf(model_path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
+    let (path_buf, _) = resolver::ModelResolver::resolve_vrc_and_gguf(model_path)?;
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
@@ -503,50 +629,30 @@ fn handle_bench(args: &[String]) {
                 let _ = model.forward(100 + pos as u32, pos);
                 latencies.push(t0.elapsed().as_secs_f64() * 1e3);
             }
-            latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            latencies.sort_by(f64::total_cmp);
             let median_ms = latencies[latencies.len() / 2];
             println!("  Tokens evaluated: {}", tokens);
             println!("  Median forward latency: {:.2} ms/tok", median_ms);
             println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
-            return;
+            return Ok(());
         }
     }
 
     if let Ok(m) = VrcMmapModel::open(&path) {
         if m.is_moe() {
             bench_moe_vrc(&m, tokens, gov);
-            return;
+            return Ok(());
         }
     }
 
-    let mut engine = match VrcRuntimeEngine::open(&path) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] Failed to open engine: {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
+    let mut engine = VrcRuntimeEngine::open(&path)
+        .map_err(|e| format!("Failed to open engine: {}", e))?;
 
-    let device_target = match versorc_runtime::DeviceTarget::from_str(device_arg) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = engine.set_device_target(device_target) {
-        eprintln!("\x1b[31m[ERROR] Failed to bind device target: {}\x1b[0m", e);
-        std::process::exit(1);
-    }
-    let on_gpu = engine.int4_gpu_active() || engine.vulkan_executor.is_some();
-    let target = if on_gpu {
-        match device_target {
-            versorc_runtime::DeviceTarget::Igpu => versorc_sys::ExecutionTarget::AmdIgpu,
-            _ => versorc_sys::ExecutionTarget::NvidiaDgpu,
-        }
-    } else {
-        versorc_sys::ExecutionTarget::CpuAvx2
-    };
+    let device_target = versorc_runtime::DeviceTarget::from_str(device_arg)?;
+    engine
+        .set_device_target(device_target)
+        .map_err(|e| format!("Failed to bind device target: {}", e))?;
+    let target = resolve_execution_target(&engine, device_target);
 
     match engine.active_gpu_name() {
         Some(name) => println!(
@@ -608,9 +714,10 @@ fn handle_bench(args: &[String]) {
         final_telemetry.thermal_headroom_c,
         final_telemetry.cross_throttling_risk
     );
+    Ok(())
 }
 
-fn handle_profile(args: &[String]) {
+fn handle_profile(args: &[String]) -> Result<(), String> {
     let model_path = args
         .iter()
         .position(|a| a == "--model" || a == "-m")
@@ -634,13 +741,7 @@ fn handle_profile(args: &[String]) {
     let mut gov = versorc_sys::ThermalHardwareGovernor::new();
     let _initial_telemetry = gov.sample_telemetry();
 
-    let (path_buf, _) = match resolver::ModelResolver::resolve_vrc_and_gguf(model_path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
+    let (path_buf, _) = resolver::ModelResolver::resolve_vrc_and_gguf(model_path)?;
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = versorc_core::vrc::VrcAutonomousModel::open(&path) {
@@ -655,29 +756,24 @@ fn handle_profile(args: &[String]) {
                 let _ = model.forward(100 + pos as u32, pos);
                 latencies.push(t0.elapsed().as_secs_f64() * 1e3);
             }
-            latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            latencies.sort_by(f64::total_cmp);
             let median_ms = latencies[latencies.len() / 2];
             println!("  Tokens evaluated: {}", tokens);
             println!("  Median forward latency: {:.2} ms/tok", median_ms);
             println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
-            return;
+            return Ok(());
         }
     }
 
     if let Ok(m) = VrcMmapModel::open(&path) {
         if m.is_moe() {
             profile_moe_vrc(&m, tokens, gov);
-            return;
+            return Ok(());
         }
     }
 
-    let mut engine = match VrcRuntimeEngine::open(&path) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("\x1b[31m[ERROR] Failed to open engine: {}\x1b[0m", e);
-            std::process::exit(1);
-        }
-    };
+    let mut engine = VrcRuntimeEngine::open(&path)
+        .map_err(|e| format!("Failed to open engine: {}", e))?;
 
     let target = match device_arg.to_lowercase().as_str() {
         "cpu" => {
@@ -685,35 +781,23 @@ fn handle_profile(args: &[String]) {
             versorc_sys::ExecutionTarget::CpuAvx2
         }
         "igpu" => {
-            if let Err(e) = engine.set_vulkan_preference(Some(false)) {
-                eprintln!(
-                    "\x1b[31m[ERROR] Failed to bind iGPU Vulkan pipeline: {}\x1b[0m",
-                    e
-                );
-                std::process::exit(1);
-            }
+            engine
+                .set_vulkan_preference(Some(false))
+                .map_err(|e| format!("Failed to bind iGPU Vulkan pipeline: {}", e))?;
             versorc_sys::ExecutionTarget::AmdIgpu
         }
         "dgpu" => {
-            if let Err(e) = engine.set_vulkan_preference(Some(true)) {
-                eprintln!(
-                    "\x1b[31m[ERROR] Failed to bind dGPU Vulkan pipeline: {}\x1b[0m",
-                    e
-                );
-                std::process::exit(1);
-            }
+            engine
+                .set_vulkan_preference(Some(true))
+                .map_err(|e| format!("Failed to bind dGPU Vulkan pipeline: {}", e))?;
             versorc_sys::ExecutionTarget::NvidiaDgpu
         }
-        "auto" => {
-            if engine.vulkan_executor.is_some() {
-                versorc_sys::ExecutionTarget::NvidiaDgpu
-            } else {
-                versorc_sys::ExecutionTarget::CpuAvx2
-            }
-        }
+        "auto" => resolve_execution_target(&engine, versorc_runtime::DeviceTarget::Auto),
         other => {
-            eprintln!("\x1b[31m[ERROR] Unknown device target '{}'. Valid options: cpu, igpu, dgpu, auto\x1b[0m", other);
-            std::process::exit(1);
+            return Err(format!(
+                "Unknown device target '{}'. Valid options: cpu, igpu, dgpu, auto",
+                other
+            ));
         }
     };
 
@@ -821,6 +905,7 @@ fn handle_profile(args: &[String]) {
         "  * Thermal Telemetry:               CPU {:.1} °C | Headroom: {:.1} °C | Target: {}\n",
         final_telemetry.cpu_temp_c, final_telemetry.thermal_headroom_c, target
     );
+    Ok(())
 }
 
 fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalHardwareGovernor) {
@@ -1388,7 +1473,7 @@ fn handle_session(args: &[String]) {
     }
 }
 
-fn handle_worker(args: &[String]) {
+fn handle_worker(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "moe")]
     {
         let model_path = args
@@ -1405,55 +1490,53 @@ fn handle_worker(args: &[String]) {
             .map(|s| s.as_str())
             .unwrap_or("0.0.0.0:8089");
 
-        let bind_addr: std::net::SocketAddr = match bind_str.parse() {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!(
-                    "\x1b[31m[ERROR] Invalid bind address '{}': {}\x1b[0m",
-                    bind_str, e
-                );
-                std::process::exit(1);
-            }
-        };
+        let bind_addr: std::net::SocketAddr = bind_str
+            .parse()
+            .map_err(|e| format!("Invalid bind address '{}': {}", bind_str, e))?;
 
         let path = std::path::Path::new(model_path);
         if !path.exists() {
-            eprintln!(
-                "\x1b[31m[ERROR] Model file not found at '{}'\x1b[0m",
-                model_path
-            );
-            std::process::exit(1);
+            return Err(format!("Model file not found at '{}'", model_path));
         }
 
         println!("\x1b[38;2;0;225;255m[Versorc MoE Worker Node]\x1b[0m");
         println!("  * Model:          {}", model_path);
         println!("  * Bind Address:   {}", bind_addr);
 
-        let reader = match versorc_core::gguf::GgufMmapTensorReader::open(model_path) {
-            Ok(r) => std::sync::Arc::new(r),
-            Err(e) => {
-                eprintln!("\x1b[31m[ERROR] Failed to open GGUF: {}\x1b[0m", e);
-                std::process::exit(1);
-            }
+        let (shutdown, handle) = if let Ok(vrc_auto) =
+            versorc_core::vrc::VrcAutonomousModel::open(model_path)
+        {
+            let h = vrc_auto.header;
+            let codec_name = h.codec_display_name();
+            println!("  * Container:      Autonomous .vrc v6 ({})", codec_name);
+            println!(
+                "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
+                h.n_layers, h.d_model, h.n_experts, h.n_experts_active, h.moe_expert_dim
+            );
+            let server = versorc_runtime::moe_distributed::MoeWorkerServer::new_autonomous(
+                std::sync::Arc::new(vrc_auto),
+                bind_addr,
+            );
+            let s = server.shutdown.clone();
+            (s, server.spawn_background())
+        } else {
+            let reader = versorc_core::gguf::GgufMmapTensorReader::open(model_path)
+                .map(std::sync::Arc::new)
+                .map_err(|e| format!("Failed to open model: {}", e))?;
+
+            let shape = versorc_runtime::moe::MoeShape::from_reader(&reader)
+                .ok_or_else(|| "MoE shape metadata not found in model".to_string())?;
+
+            println!(
+                "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
+                shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
+            );
+
+            let server =
+                versorc_runtime::moe_distributed::MoeWorkerServer::new(reader, shape, bind_addr);
+            let s = server.shutdown.clone();
+            (s, server.spawn_background())
         };
-
-        let shape = match versorc_runtime::moe::MoeShape::from_reader(&reader) {
-            Some(s) => s,
-            None => {
-                eprintln!("\x1b[31m[ERROR] MoE shape metadata not found in model\x1b[0m");
-                std::process::exit(1);
-            }
-        };
-
-        println!(
-            "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
-            shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
-        );
-
-        let server =
-            versorc_runtime::moe_distributed::MoeWorkerServer::new(reader, shape, bind_addr);
-        let shutdown = server.shutdown.clone();
-        let handle = server.spawn_background();
 
         println!("\x1b[32m[Worker] Daemon active. Serving MoE layer requests...\x1b[0m");
 
@@ -1472,17 +1555,16 @@ fn handle_worker(args: &[String]) {
         let _ = std::net::TcpStream::connect(bind_addr);
         let _ = handle.join();
         println!("[Worker] Clean exit.");
+        Ok(())
     }
     #[cfg(not(feature = "moe"))]
     {
         let _ = args;
-        eprintln!("\x1b[31m[ERROR] The 'worker' command requires the 'moe' feature.\x1b[0m");
-        eprintln!("Recompile with: cargo build --features moe");
-        std::process::exit(1);
+        Err("The 'worker' command requires the 'moe' feature (recompile with: cargo build --features moe)".to_string())
     }
 }
 
-fn handle_audit(args: &[String]) {
+fn handle_audit(args: &[String]) -> Result<(), String> {
     let current_exe = std::env::current_exe().ok();
     let audit_bin = current_exe
         .as_ref()
@@ -1497,63 +1579,73 @@ fn handle_audit(args: &[String]) {
     } else {
         cmd.args(args);
     }
-    match cmd.status() {
-        Ok(status) => {
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-        }
-        Err(e) => {
-            eprintln!(
-                "\x1b[31m[ERROR] Failed to execute versorc-audit: {}\x1b[0m",
-                e
-            );
-            std::process::exit(1);
-        }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Failed to execute versorc-audit: {}", e))?;
+    if !status.success() {
+        return Err(format!(
+            "versorc-audit exited with status {}",
+            status.code().unwrap_or(1)
+        ));
     }
+    Ok(())
 }
 
-pub fn run() {
+pub fn run() -> Result<(), String> {
     // Enforce hardware safety limits (max 8 threads, SCHED_BATCH, nice+10) to prevent thermal runaway
     let _safe_workers = versorc_tiering::init_hardware_safety_global_pool(None);
 
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
-        return;
+        return Ok(());
     }
 
     match args[1].as_str() {
         "worker" => handle_worker(&args[2..]),
-        "models" | "list" => handle_models(),
-        "discover" => handle_discover(),
+        "models" | "list" => {
+            handle_models();
+            Ok(())
+        }
+        "discover" => {
+            handle_discover();
+            Ok(())
+        }
         "compile" => handle_compile(&args[2..]),
         "inspect" => handle_inspect(&args[2..]),
         "bench" => handle_bench(&args[2..]),
         "profile" => handle_profile(&args[2..]),
         "agent" => agent::handle_agent(&args[2..]),
-        "tui" => dop_tui::handle_tui(&args[2..]),
-        "chat" => chat::handle_chat(&args[2..]),
-        "serve" => {
-            if let Err(e) = serve::handle_serve(&args[2..]) {
-                eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-                std::process::exit(1);
-            }
+        "tui" => {
+            dop_tui::handle_tui(&args[2..]);
+            Ok(())
         }
+        "chat" => chat::handle_chat(&args[2..]),
+        "serve" => serve::handle_serve(&args[2..]),
+        "harness" => harness::handle_harness(&args[2..]),
         "audit" => handle_audit(&args[2..]),
-        "session" => handle_session(&args[2..]),
-        "thermal" => handle_thermal(),
+        "session" => {
+            handle_session(&args[2..]);
+            Ok(())
+        }
+        "thermal" => {
+            handle_thermal();
+            Ok(())
+        }
         "version" => {
             println!(
                 "versorc-moe v0.0.1 (bridge C-ABI v{})",
                 versorc_bridge_ffi::versorc_bridge_version()
             );
+            Ok(())
         }
-        "help" | "--help" | "-h" => print_usage(),
-        other => {
-            eprintln!("\x1b[31m[ERROR] Unknown subcommand '{}'\x1b[0m", other);
+        "help" | "--help" | "-h" => {
             print_usage();
-            std::process::exit(1);
+            Ok(())
+        }
+        other => {
+            print_usage();
+            Err(format!("Unknown subcommand '{}'", other))
         }
     }
 }

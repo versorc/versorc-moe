@@ -19,10 +19,17 @@ pub struct SystemMemorySnapshot {
     pub process_virt_bytes: u64,
     pub dgpu_vram_total_mb: u64,
     pub dgpu_vram_used_mb: u64,
+    pub dgpu_power_mw: u64,
+    pub dgpu_gfx_mhz: u64,
+    pub dgpu_temp_c: u64,
     pub igpu_vram_total_mb: u64,
     pub igpu_vram_used_mb: u64,
     pub igpu_gtt_total_mb: u64,
     pub igpu_gtt_used_mb: u64,
+    pub igpu_sclk_mhz: u64,
+    pub apu_power_mw: u64,
+    pub apu_temp_c: u64,
+    pub process_majflt: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +150,9 @@ pub struct HardwareTelemetrySampler {
     // Async dGPU cache (updated by background thread without blocking render loop)
     dgpu_total_mb: Arc<AtomicU64>,
     dgpu_used_mb: Arc<AtomicU64>,
+    dgpu_power_mw: Arc<AtomicU64>,
+    dgpu_gfx_mhz: Arc<AtomicU64>,
+    dgpu_temp_c: Arc<AtomicU64>,
     pub enabled: Arc<AtomicBool>,
     pub interval_ms: Arc<AtomicU64>,
     cached_snapshot: (SystemMemorySnapshot, CpuTopologyAndLoad, ComputeEngines),
@@ -183,9 +193,15 @@ impl HardwareTelemetrySampler {
 
         let dgpu_total = Arc::new(AtomicU64::new(init_dgpu_total));
         let dgpu_used = Arc::new(AtomicU64::new(init_dgpu_used));
+        let dgpu_power = Arc::new(AtomicU64::new(0));
+        let dgpu_gfx = Arc::new(AtomicU64::new(0));
+        let dgpu_temp = Arc::new(AtomicU64::new(0));
 
         let dt = dgpu_total.clone();
         let du = dgpu_used.clone();
+        let dp = dgpu_power.clone();
+        let dg = dgpu_gfx.clone();
+        let dtmp = dgpu_temp.clone();
         let is_enabled = Arc::new(AtomicBool::new(enabled));
         let int_ms = Arc::new(AtomicU64::new((interval_secs.max(0.5) * 1000.0) as u64));
 
@@ -201,21 +217,34 @@ impl HardwareTelemetrySampler {
                     if en_clone.load(Ordering::Relaxed) {
                         if let Ok(output) = std::process::Command::new("nvidia-smi")
                             .args([
-                                "--query-gpu=memory.total,memory.used",
+                                "--query-gpu=memory.total,memory.used,power.draw,clocks.current.graphics,temperature.gpu",
                                 "--format=csv,noheader,nounits",
                             ])
                             .output()
                         {
                             if output.status.success() {
                                 let text = String::from_utf8_lossy(&output.stdout);
-                                let parts: Vec<&str> = text.trim().split(',').collect();
-                                if parts.len() == 2 {
-                                    if let (Ok(tot), Ok(used)) = (
-                                        parts[0].trim().parse::<u64>(),
-                                        parts[1].trim().parse::<u64>(),
-                                    ) {
-                                        dt.store(tot, Ordering::Relaxed);
-                                        du.store(used, Ordering::Relaxed);
+                                if let Some(first) = text.lines().next() {
+                                    let parts: Vec<&str> = first.trim().split(',').collect();
+                                    if parts.len() >= 2 {
+                                        if let (Ok(tot), Ok(used)) = (
+                                            parts[0].trim().parse::<u64>(),
+                                            parts[1].trim().parse::<u64>(),
+                                        ) {
+                                            dt.store(tot, Ordering::Relaxed);
+                                            du.store(used, Ordering::Relaxed);
+                                        }
+                                    }
+                                    if parts.len() >= 5 {
+                                        if let Ok(pw) = parts[2].trim().parse::<f64>() {
+                                            dp.store((pw * 1000.0).round() as u64, Ordering::Relaxed);
+                                        }
+                                        if let Ok(mhz) = parts[3].trim().parse::<f64>() {
+                                            dg.store(mhz.round() as u64, Ordering::Relaxed);
+                                        }
+                                        if let Ok(tc) = parts[4].trim().parse::<f64>() {
+                                            dtmp.store(tc.round() as u64, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
@@ -247,6 +276,9 @@ impl HardwareTelemetrySampler {
             cached_engines: engines.clone(),
             dgpu_total_mb: dgpu_total,
             dgpu_used_mb: dgpu_used,
+            dgpu_power_mw: dgpu_power,
+            dgpu_gfx_mhz: dgpu_gfx,
+            dgpu_temp_c: dgpu_temp,
             enabled: is_enabled,
             interval_ms: int_ms,
             cached_snapshot: (
@@ -441,6 +473,41 @@ impl HardwareTelemetrySampler {
                                 }
                             }
                         }
+                        if let Ok(sclk_raw) = fs::read_to_string(dev.join("pp_dpm_sclk")) {
+                            for line in sclk_raw.lines() {
+                                if line.contains('*') {
+                                    for tok in line.split_whitespace() {
+                                        let trimmed = tok.trim_end_matches("Mhz").trim_end_matches("MHz");
+                                        if trimmed.len() < tok.len() {
+                                            if let Ok(mhz) = trimmed.parse::<u64>() {
+                                                snap.igpu_sclk_mhz = mhz;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(hwmons) = fs::read_dir(dev.join("hwmon")) {
+                            for h in hwmons.flatten() {
+                                let hp = h.path();
+                                if snap.apu_power_mw == 0 {
+                                    let p_raw = fs::read_to_string(hp.join("power1_average"))
+                                        .or_else(|_| fs::read_to_string(hp.join("power1_input")));
+                                    if let Ok(v) = p_raw {
+                                        if let Ok(uw) = v.trim().parse::<u64>() {
+                                            snap.apu_power_mw = uw / 1000;
+                                        }
+                                    }
+                                }
+                                if snap.apu_temp_c == 0 {
+                                    if let Ok(v) = fs::read_to_string(hp.join("temp1_input")) {
+                                        if let Ok(mc) = v.trim().parse::<u64>() {
+                                            snap.apu_temp_c = mc / 1000;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if snap.igpu_gtt_total_mb > 0 || snap.igpu_vram_total_mb > 0 {
                             break;
                         }
@@ -449,9 +516,23 @@ impl HardwareTelemetrySampler {
             }
         }
 
-        // 4. NVIDIA dGPU from async atomic cache
+        // 4. Process major page faults from /proc/self/stat (field 12 -> index 9 after ')')
+        if let Ok(raw) = fs::read_to_string("/proc/self/stat") {
+            if let Some(rp) = raw.rfind(')') {
+                if let Some(mf) = raw[rp + 2..].split_whitespace().nth(9) {
+                    if let Ok(v) = mf.parse::<u64>() {
+                        snap.process_majflt = v;
+                    }
+                }
+            }
+        }
+
+        // 5. NVIDIA dGPU from async atomic cache
         snap.dgpu_vram_total_mb = self.dgpu_total_mb.load(Ordering::Relaxed);
         snap.dgpu_vram_used_mb = self.dgpu_used_mb.load(Ordering::Relaxed);
+        snap.dgpu_power_mw = self.dgpu_power_mw.load(Ordering::Relaxed);
+        snap.dgpu_gfx_mhz = self.dgpu_gfx_mhz.load(Ordering::Relaxed);
+        snap.dgpu_temp_c = self.dgpu_temp_c.load(Ordering::Relaxed);
 
         snap
     }

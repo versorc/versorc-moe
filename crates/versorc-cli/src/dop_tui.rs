@@ -237,8 +237,8 @@ impl DopTerminal {
     }
 
     fn enter_raw_terminal(&mut self) {
-        // Alt screen buffer + hide cursor
-        print!("\x1b[?1049h\x1b[?25l");
+        // Alt screen buffer + clear screen + hide cursor
+        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
         let _ = io::stdout().flush();
     }
 
@@ -430,11 +430,19 @@ impl Drop for RawModeGuard {
 // ============================================================================
 
 pub fn handle_tui(args: &[String]) {
-    let bench_mode = args.iter().any(|a| a == "--bench" || a == "-b");
+    let has_model = args.iter().any(|a| a == "-m" || a == "--model" || a == "-g" || a == "--gguf");
+    let has_bench_tokens = args.iter().any(|a| a == "--bench-tokens")
+        || args
+            .iter()
+            .position(|a| a == "--bench")
+            .and_then(|i| args.get(i + 1))
+            .is_some_and(|v| v.parse::<usize>().is_ok());
+    let render_bench_mode = args.iter().any(|a| a == "--render-bench")
+        || (args.iter().any(|a| a == "--bench" || a == "-b") && !has_model && !has_bench_tokens);
     let is_tty =
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
 
-    if bench_mode || !is_tty {
+    if render_bench_mode || !is_tty {
         run_tui_benchmark();
         return;
     }
@@ -563,18 +571,347 @@ impl<'a> TuiPanelWriter<'a> {
     }
 }
 
+/// Navigation actions decoded from ANSI terminal escape sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiNavAction {
+    Exit,
+    ScrollUp(usize),
+    ScrollDown(usize),
+    ScrollTop,
+    ScrollBottom,
+    Ignore,
+}
+
+/// Decodes raw terminal input bytes starting with ESC (`0x1B`) so arrow/PageUp/PageDown
+/// keys scroll the response viewport instead of abruptly terminating the TUI.
+fn parse_tui_escape(bytes: &[u8], page_step: usize) -> TuiNavAction {
+    let step = page_step.max(4);
+    match bytes {
+        [27] => TuiNavAction::Exit,
+        b"\x1b[A" | b"\x1bOA" => TuiNavAction::ScrollUp(2),
+        b"\x1b[B" | b"\x1bOB" => TuiNavAction::ScrollDown(2),
+        b"\x1b[5~" => TuiNavAction::ScrollUp(step),
+        b"\x1b[6~" => TuiNavAction::ScrollDown(step),
+        b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => TuiNavAction::ScrollTop,
+        b"\x1b[F" | b"\x1b[4~" | b"\x1bOF" => TuiNavAction::ScrollBottom,
+        _ => TuiNavAction::Ignore,
+    }
+}
+
+/// Computes the left/right pane layout giving the response viewport a generous ~68-74%
+/// width on wide terminals (capped telemetry sidebar <= 50 cols) or 100% in wide mode.
+fn compute_tui_body_panes(body: Rect, wide_mode: bool) -> (Option<Rect>, Rect) {
+    if wide_mode || body.width < 72 {
+        return (None, body);
+    }
+    let ideal_left = ((body.width as f32) * 0.30).round() as u16;
+    let left_w = ideal_left.clamp(38, 50).min(body.width.saturating_sub(34));
+    let left = Rect::new(body.x, body.y, left_w, body.height);
+    let right = Rect::new(body.x + left_w, body.y, body.width.saturating_sub(left_w), body.height);
+    (Some(left), right)
+}
+
+/// Real-time Hard Silicon Roofline HUD state (Audit 25 KPIs S1–S7 updated live at 10 FPS in TUI).
+struct LiveSiliconHud {
+    hud_mode_silicon: bool,
+    dgpu_peak_gbs: f64,
+    uma_peak_gbs: f64,
+    has_offload: bool,
+    vram_slots: usize,
+    total_experts: usize,
+    partial_layers_active: usize,
+    kv_bytes_per_tok: f64,
+    quota_tokens: usize,
+
+    // Accumulated per-turn hardware-clocked counters
+    itls_ms: Vec<f64>,
+    total_dgpu_bytes: u64,
+    total_dgpu_hw_ns: u64,
+    total_cold_bytes: u64,
+    total_igpu_hw_ns: u64,
+    total_active_silicon_ns: u64,
+    total_wall_ns: u64,
+    total_hot_moe_hw_ns: u64,
+    total_cold_host_ns: u64,
+    total_overlap_wall_ns: u64,
+    overlap_pct_sum: f64,
+    overlap_samples: usize,
+    total_pre_split_wall_ns: u64,
+    total_pre_split_hw_ns: u64,
+    total_partial_layers: u64,
+    max_cold_layer: u32,
+    last_kv_bytes: u64,
+    last_dgpu_bytes: u64,
+    vram_hits_first: u64,
+    cold_misses_first: u64,
+    vram_hits_recent: Vec<(u32, u32)>,
+    majflt_start: u64,
+    majflt_delta: u64,
+    zipf_swaps: u64,
+    zipf_thrash: u64,
+    total_joules: f64,
+    last_energy_tick: std::time::Instant,
+    inst_tok_s: f64,
+}
+
+impl LiveSiliconHud {
+    fn new(gpu_name: &str) -> Self {
+        let lower = gpu_name.to_lowercase();
+        let dgpu_peak_gbs = if lower.contains("4090") && !lower.contains("laptop") {
+            1008.0
+        } else if lower.contains("4080") && !lower.contains("laptop") {
+            716.8
+        } else if lower.contains("4070") && !lower.contains("laptop") {
+            504.0
+        } else if lower.contains("3060") && !lower.contains("laptop") {
+            360.0
+        } else if lower.contains("4060") {
+            272.0
+        } else {
+            192.0
+        };
+        Self {
+            hud_mode_silicon: true,
+            dgpu_peak_gbs,
+            uma_peak_gbs: 48.0,
+            has_offload: false,
+            vram_slots: 0,
+            total_experts: 0,
+            partial_layers_active: 0,
+            kv_bytes_per_tok: 0.0,
+            quota_tokens: 1024,
+            itls_ms: Vec::with_capacity(2048),
+            total_dgpu_bytes: 0,
+            total_dgpu_hw_ns: 0,
+            total_cold_bytes: 0,
+            total_igpu_hw_ns: 0,
+            total_active_silicon_ns: 0,
+            total_wall_ns: 0,
+            total_hot_moe_hw_ns: 0,
+            total_cold_host_ns: 0,
+            total_overlap_wall_ns: 0,
+            overlap_pct_sum: 0.0,
+            overlap_samples: 0,
+            total_pre_split_wall_ns: 0,
+            total_pre_split_hw_ns: 0,
+            total_partial_layers: 0,
+            max_cold_layer: 0,
+            last_kv_bytes: 0,
+            last_dgpu_bytes: 0,
+            vram_hits_first: 0,
+            cold_misses_first: 0,
+            vram_hits_recent: Vec::with_capacity(2048),
+            majflt_start: 0,
+            majflt_delta: 0,
+            zipf_swaps: 0,
+            zipf_thrash: 0,
+            total_joules: 0.0,
+            last_energy_tick: std::time::Instant::now(),
+            inst_tok_s: 0.0,
+        }
+    }
+
+    fn read_live_majflt() -> u64 {
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(rp) = raw.rfind(')') {
+                if let Some(mf) = raw[rp + 2..].split_whitespace().nth(9) {
+                    if let Ok(v) = mf.parse::<u64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn reset_turn(&mut self, quota_tokens: usize) {
+        self.quota_tokens = quota_tokens;
+        self.itls_ms.clear();
+        self.total_dgpu_bytes = 0;
+        self.total_dgpu_hw_ns = 0;
+        self.total_cold_bytes = 0;
+        self.total_igpu_hw_ns = 0;
+        self.total_active_silicon_ns = 0;
+        self.total_wall_ns = 0;
+        self.total_hot_moe_hw_ns = 0;
+        self.total_cold_host_ns = 0;
+        self.total_overlap_wall_ns = 0;
+        self.overlap_pct_sum = 0.0;
+        self.overlap_samples = 0;
+        self.total_pre_split_wall_ns = 0;
+        self.total_pre_split_hw_ns = 0;
+        self.total_partial_layers = 0;
+        self.max_cold_layer = 0;
+        self.last_kv_bytes = 0;
+        self.last_dgpu_bytes = 0;
+        self.vram_hits_first = 0;
+        self.cold_misses_first = 0;
+        self.vram_hits_recent.clear();
+        self.majflt_start = Self::read_live_majflt();
+        self.majflt_delta = 0;
+        self.total_joules = 0.0;
+        self.last_energy_tick = std::time::Instant::now();
+        self.inst_tok_s = 0.0;
+    }
+
+    fn sync_hw_summary(&mut self, backend: &crate::serve::InferenceBackend) {
+        #[cfg(feature = "moe")]
+        if let Some(hw) = backend.silicon_hardware_summary() {
+            self.has_offload = hw.has_offloaded_experts;
+            self.vram_slots = hw.vram_slots;
+            self.total_experts = hw.total_experts;
+            self.partial_layers_active = hw.partial_layers;
+            self.kv_bytes_per_tok = if hw.kv_bytes_per_tok > 0 {
+                hw.kv_bytes_per_tok as f64
+            } else {
+                (hw.n_layers * 2 * hw.n_kv_heads * hw.head_dim * 2) as f64
+            };
+            self.zipf_swaps = hw.zipf_swaps_total;
+            self.zipf_thrash = hw.zipf_thrash_evictions;
+        }
+        #[cfg(not(feature = "moe"))]
+        let _ = backend;
+    }
+
+    fn ingest(
+        &mut self,
+        samples: Vec<versorc_tiering::vram_full_model::SiliconTokenSample>,
+        mem: &crate::hardware_telemetry::SystemMemorySnapshot,
+    ) {
+        let dt_s = self.last_energy_tick.elapsed().as_secs_f64().clamp(0.0, 2.0);
+        self.last_energy_tick = std::time::Instant::now();
+        let total_w = (mem.dgpu_power_mw as f64 + mem.apu_power_mw as f64) * 1e-3;
+        if total_w > 0.0 && !samples.is_empty() {
+            self.total_joules += total_w * dt_s;
+        }
+        self.majflt_delta = Self::read_live_majflt().saturating_sub(self.majflt_start);
+
+        for s in samples {
+            self.itls_ms.push(s.wall_total_ns as f64 * 1e-6);
+            self.total_dgpu_bytes += s.active_bytes_dgpu;
+            self.total_dgpu_hw_ns += s.dgpu_shader_ns;
+            self.total_cold_bytes += if s.igpu_shader_ns > 0 {
+                s.active_bytes_uma
+            } else {
+                s.active_bytes_cold
+            };
+            self.total_igpu_hw_ns += s.igpu_shader_ns;
+            let extra_igpu = s.igpu_shader_ns.saturating_sub(s.dgpu_hot_moe_hw_ns);
+            self.total_active_silicon_ns += (s.dgpu_shader_ns + extra_igpu).min(s.wall_total_ns);
+            self.total_wall_ns += s.wall_total_ns;
+            self.total_pre_split_wall_ns += s.dgpu_pre_split_wall_ns;
+            self.total_pre_split_hw_ns += s.dgpu_pre_split_hw_ns;
+            self.total_partial_layers += s.partial_layers as u64;
+            self.max_cold_layer = self.max_cold_layer.max(s.max_cold_misses_in_layer);
+            self.last_kv_bytes = s.kv_read_bytes;
+            self.last_dgpu_bytes = s.active_bytes_dgpu;
+            if self.vram_hits_recent.len() < 32 {
+                self.vram_hits_first += s.vram_hits as u64;
+                self.cold_misses_first += s.cold_misses as u64;
+            }
+            self.vram_hits_recent.push((s.vram_hits, s.cold_misses));
+            if s.partial_layers > 0 && s.dgpu_hot_moe_hw_ns > 0 && s.overlap_cold_wall_ns > 0 {
+                self.total_hot_moe_hw_ns += s.dgpu_hot_moe_hw_ns;
+                self.total_cold_host_ns += s.overlap_cold_wall_ns;
+                self.total_overlap_wall_ns += s.overlap_wall_ns;
+                let hot = s.dgpu_hot_moe_hw_ns as f64;
+                let cold = s.overlap_cold_wall_ns as f64;
+                let wall = s.overlap_wall_ns as f64;
+                let ov = ((hot + cold - wall) / hot.min(cold).max(1.0)).clamp(0.0, 1.0) * 100.0;
+                self.overlap_pct_sum += ov;
+                self.overlap_samples += 1;
+            }
+        }
+        // Rolling instantaneous decode throughput over the last 16 tokens
+        let n = self.itls_ms.len();
+        if n > 0 {
+            let win = n.min(16);
+            let sum_ms: f64 = self.itls_ms[n - win..].iter().sum();
+            if sum_ms > 0.0 {
+                self.inst_tok_s = (win as f64) * 1000.0 / sum_ms;
+            }
+        }
+    }
+
+    fn percentiles(&self) -> (f64, f64, f64) {
+        if self.itls_ms.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        let mut sorted = self.itls_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let pct = |p: f64| -> f64 {
+            let idx = ((p / 100.0) * (sorted.len().saturating_sub(1) as f64)).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        };
+        (pct(50.0), pct(95.0), pct(99.0))
+    }
+
+    fn sustained_to_burst(&self) -> f64 {
+        let n = self.itls_ms.len();
+        if n < 16 {
+            return 1.0;
+        }
+        let q = (n / 4).max(4);
+        let q1_ms: f64 = self.itls_ms[..q].iter().sum();
+        let q4_ms: f64 = self.itls_ms[n - q..].iter().sum();
+        if q1_ms > 0.0 && q4_ms > 0.0 {
+            q1_ms / q4_ms
+        } else {
+            1.0
+        }
+    }
+
+    fn zipf_delta_pp(&self) -> f64 {
+        let tot_first = self.vram_hits_first + self.cold_misses_first;
+        if tot_first == 0 || self.vram_hits_recent.len() < 16 {
+            return 0.0;
+        }
+        let n = self.vram_hits_recent.len();
+        let q = (n / 4).max(8);
+        let mut rh = 0u64;
+        let mut rm = 0u64;
+        for &(h, m) in &self.vram_hits_recent[n - q..] {
+            rh += h as u64;
+            rm += m as u64;
+        }
+        let tot_rec = rh + rm;
+        if tot_rec == 0 {
+            return 0.0;
+        }
+        let p_first = 100.0 * (self.vram_hits_first as f64) / (tot_first as f64);
+        let p_rec = 100.0 * (rh as f64) / (tot_rec as f64);
+        p_rec - p_first
+    }
+}
+
 /// Interactive Fullscreen Live Agentic DOP-TUI Workspace
 pub fn run_interactive_tui(args: &[String]) {
     use crate::agent::{DopSessionBuffer, DopTokenWord, NativeToolRegistry};
     use versorc_runtime::sampler::SamplingParams;
 
     let no_telemetry = args.iter().any(|a| a == "--no-telemetry" || a == "-nt");
+    let mut max_tokens_override: Option<usize> = args
+        .iter()
+        .position(|a| a == "--max-tokens" || a == "-mt" || a == "--tokens")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(16, 8192));
+    let mut wide_mode = args.iter().any(|a| a == "--wide" || a == "-w");
     let telemetry_interval_secs: f32 = args
         .iter()
         .position(|a| a == "--telemetry-interval" || a == "--telemetry" || a == "-ti")
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse::<f32>().ok())
-        .unwrap_or(4.0);
+        .unwrap_or(1.0);
+    let mut initial_bench_tokens: Option<usize> = args
+        .iter()
+        .position(|a| a == "--bench" || a == "--bench-tokens")
+        .map(|idx| {
+            args.get(idx + 1)
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1000)
+                .clamp(64, 4096)
+        });
 
     let dram_pct: Option<f64> = args
         .iter()
@@ -611,12 +948,35 @@ pub fn run_interactive_tui(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
+    let ctx_size: usize = args
+        .iter()
+        .position(|a| {
+            a == "--ctx-size"
+                || a == "--ctx"
+                || a == "-c"
+                || a == "--context-size"
+                || a == "--max-ctx"
+        })
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|n| n.clamp(512, 32768))
+        .unwrap_or(8192);
+
+    if let Some(kv_mode) = args
+        .iter()
+        .position(|a| a == "--kv-cache")
+        .and_then(|idx| args.get(idx + 1))
+    {
+        std::env::set_var("VERSORC_KV_CACHE", kv_mode);
+    }
+
     let (mut backend, mut tokenizer, mut model_filename) =
-        match crate::serve::load_configured_backend_with_dram(
+        match crate::serve::load_configured_backend_with_dram_and_ctx(
             model_tag,
             gguf_path,
             cluster_spec,
             dram_budget_bytes,
+            ctx_size,
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -625,7 +985,7 @@ pub fn run_interactive_tui(args: &[String]) {
             }
         };
 
-    let mut dop_buffer = DopSessionBuffer::with_capacity(8192);
+    let mut dop_buffer = DopSessionBuffer::with_capacity(ctx_size);
     let mut system_tokens = Vec::new();
     let mut kv_cache_pos = 0;
     if !backend.is_moe() {
@@ -661,11 +1021,26 @@ pub fn run_interactive_tui(args: &[String]) {
     let (mut latest_mem, mut latest_cpu, mut latest_engines) = hw_sampler.sample();
     let mut last_temp = 42.0f32;
     let mut last_headroom = 45.0f32;
-    let mut last_tok_s = 0.0f64;
+    #[derive(Clone, Copy, Default)]
+    struct TurnPerfMetrics {
+        prefill_tokens: usize,
+        prefill_ms: f64,
+        prefill_tok_s: f64,
+        ttft_ms: f64,
+        decode_tokens: usize,
+        decode_tok_s: f64,
+        itl_ms: f64,
+        e2e_tok_s: f64,
+    }
+    let mut last_perf = TurnPerfMetrics::default();
     let mut frame_count = 0u64;
 
     let mut gpu_name = backend.gpu_info();
     let mut latest_telem = backend.telemetry();
+    backend.set_silicon_profiling(!no_telemetry);
+    let mut silicon_hud = LiveSiliconHud::new(&gpu_name);
+    silicon_hud.sync_hw_summary(&backend);
+    let mut last_hw_poll_t = std::time::Instant::now();
 
     let mut chat_log: Vec<(u8, String)> = vec![
         (
@@ -698,11 +1073,14 @@ pub fn run_interactive_tui(args: &[String]) {
         ),
         (
             244,
-            "[TIP] Type prompt or command: /model <name> | /models | /reset | /exit".to_string(),
+            "[TIP] Cmds: /bench 1000 | /silicon (HUD) | /max-tokens <N> | /wide | /model <name> | /reset | /exit".to_string(),
         ),
     ];
     let mut input_buf = String::new();
-    let mut status_msg = "IDLE | Type your request and press [Enter] | [Esc] to Exit".to_string();
+    let mut pending_utf8: Vec<u8> = Vec::new();
+    let mut scroll_offset: usize = 0; // Lines scrolled UP from the bottom of the response viewport
+    let mut status_msg =
+        "IDLE | /bench 1000 | /silicon HUD | /wide | [PgUp/PgDn] Scroll | [Esc] Exit".to_string();
 
     let render_workspace = |term: &mut DopTerminal,
                             chat_log: &[(u8, String)],
@@ -712,14 +1090,17 @@ pub fn run_interactive_tui(args: &[String]) {
                             turns: u16,
                             temp: f32,
                             headroom: f32,
-                            tok_s: f64,
+                            perf: TurnPerfMetrics,
                             model_name: &str,
                             gpu_str: &str,
                             telem: &crate::serve::BackendTelemetry,
                             mem: &crate::hardware_telemetry::SystemMemorySnapshot,
                             cpu: &crate::hardware_telemetry::CpuTopologyAndLoad,
                             engines: &crate::hardware_telemetry::ComputeEngines,
-                            telemetry_enabled: bool| {
+                            telemetry_enabled: bool,
+                            scroll_up_lines: &mut usize,
+                            is_wide_mode: bool,
+                            silicon: &LiveSiliconHud| {
         let (width, height) = DopTerminal::query_terminal_size();
         if width != term.width || height != term.height {
             term.width = width;
@@ -730,26 +1111,21 @@ pub fn run_interactive_tui(args: &[String]) {
 
         term.back_buffer.clear();
 
-        let footer_h = 4u16.min(term.height / 3);
+        let footer_h = 3u16.min(term.height.saturating_sub(4)).max(1);
         let body_h = term.height.saturating_sub(footer_h);
         let body = Rect::new(0, 0, term.width, body_h);
         let footer = Rect::new(0, body_h, term.width, footer_h);
 
-        // Dynamically scale left telemetry width based on terminal width
-        let split_ratio = if term.width >= 150 {
-            0.42
-        } else if term.width >= 115 {
-            0.38
-        } else {
-            0.34
-        };
-        let (left, right) = body.split_horizontal(split_ratio);
+        let (left_opt, right) = compute_tui_body_panes(body, is_wide_mode);
 
+        if let Some(left) = left_opt {
         let inner_w = left.width.saturating_sub(4);
         let max_y = left.y + left.height.saturating_sub(1);
 
         let panel_title = if !telemetry_enabled {
-            " Silicon, Cores & Memory Strata [Telemetry: OFF] "
+            " Silicon Roofline [Telemetry: OFF] "
+        } else if silicon.hud_mode_silicon && telem.is_moe {
+            " Hard Silicon Roofline HUD (Live) "
         } else if telem.is_moe {
             " Silicon, Cores & Memory Strata "
         } else {
@@ -767,6 +1143,288 @@ pub fn run_interactive_tui(args: &[String]) {
 
         // Header info
         writer.print_line(&format!("Model: {}", model_name), 255, ATTR_BOLD);
+
+        if silicon.hud_mode_silicon && telem.is_moe {
+            let gate_col = |pass: bool, warn: bool| -> (u8, &'static str) {
+                if pass {
+                    (46, "PASS")
+                } else if warn {
+                    (220, "WARN")
+                } else {
+                    (196, "FAIL")
+                }
+            };
+
+            // Live Speedometer
+            writer.print_line("── Live Speedometer ──", 250, ATTR_BOLD);
+            if perf.decode_tokens > 0 {
+                writer.print_line(
+                    &format!(
+                        "Dec: {:.1} t/s ({:.1}) [{}/{}]",
+                        perf.decode_tok_s,
+                        if silicon.inst_tok_s > 0.0 {
+                            silicon.inst_tok_s
+                        } else {
+                            perf.decode_tok_s
+                        },
+                        perf.decode_tokens,
+                        silicon.quota_tokens
+                    ),
+                    46,
+                    ATTR_BOLD,
+                );
+            } else {
+                writer.print_line(
+                    &format!("Dec: awaiting turn (quota {})", silicon.quota_tokens),
+                    46,
+                    ATTR_BOLD,
+                );
+            }
+            if perf.prefill_tokens > 0 {
+                writer.print_line(
+                    &format!(
+                        "PF: {:.1} t/s ({:.0}ms,{}t) T:{:.0}ms",
+                        perf.prefill_tok_s, perf.prefill_ms, perf.prefill_tokens, perf.ttft_ms
+                    ),
+                    45,
+                    0,
+                );
+            }
+            writer.print_line(
+                &format!(
+                    "KV: {}t (T#{}) | E2E: {:.1} t/s",
+                    dop_words, turns, perf.e2e_tok_s
+                ),
+                244,
+                0,
+            );
+
+            // Hard Silicon Roofline (Audit 25 KPIs S1–S7 live!)
+            writer.print_line("── Hard Silicon Roofline (S1-S7) ──", 250, ATTR_BOLD);
+            let n_s = silicon.itls_ms.len();
+            if n_s > 0 {
+                let dgpu_s = if silicon.total_dgpu_hw_ns > 0 {
+                    silicon.total_dgpu_hw_ns as f64 * 1e-9
+                } else {
+                    silicon.total_wall_ns as f64 * 1e-9
+                };
+                let gddr_gbs = (silicon.total_dgpu_bytes as f64) / (dgpu_s.max(1e-9) * 1e9);
+                let gddr_pct = (gddr_gbs / silicon.dgpu_peak_gbs.max(1.0)) * 100.0;
+                let (s1a_p, s1a_w) = if silicon.has_offload { (45.0, 30.0) } else { (55.0, 40.0) };
+                let (c1a, g1a) = gate_col(gddr_pct >= s1a_p, gddr_pct >= s1a_w);
+                writer.print_line(
+                    &format!("S1a GDDR6: {:5.1} GB/s ({:4.1}%) [{}]", gddr_gbs, gddr_pct, g1a),
+                    c1a,
+                    ATTR_BOLD,
+                );
+
+                if silicon.total_cold_bytes > 0 {
+                    let uma_ns = if silicon.total_igpu_hw_ns > 0 {
+                        silicon.total_igpu_hw_ns
+                    } else {
+                        silicon.total_cold_host_ns
+                    };
+                    let uma_gbs = (silicon.total_cold_bytes as f64)
+                        / ((uma_ns as f64 * 1e-9).max(1e-9) * 1e9);
+                    let uma_pct = (uma_gbs / silicon.uma_peak_gbs.max(1.0)) * 100.0;
+                    let (c1b, g1b) = gate_col(uma_pct >= 55.0, uma_pct >= 40.0);
+                    writer.print_line(
+                        &format!("S1b UMA:   {:5.1} GB/s ({:4.1}%) [{}]", uma_gbs, uma_pct, g1b),
+                        c1b,
+                        0,
+                    );
+                } else {
+                    writer.print_line("S1b UMA:   Full VRAM (0 cold) [N/A]", 244, 0);
+                }
+
+                let dgpu_hw_ms = (silicon.total_dgpu_hw_ns as f64 * 1e-6) / (n_s as f64);
+                let wall_ms = (silicon.total_wall_ns as f64 * 1e-6) / (n_s as f64);
+                let bubble_pct = if silicon.total_wall_ns > 0 && silicon.total_dgpu_hw_ns > 0 {
+                    (1.0 - (silicon.total_active_silicon_ns as f64)
+                        / (silicon.total_wall_ns as f64))
+                        * 100.0
+                } else {
+                    0.0
+                };
+                let (s2_p, s2_w) = if silicon.has_offload { (25.0, 38.0) } else { (15.0, 25.0) };
+                let (c2, g2) = gate_col(bubble_pct <= s2_p, bubble_pct <= s2_w);
+                writer.print_line(
+                    &format!(
+                        "S2  Bubbl: {:4.1}% ({:.1}/{:.1}ms) [{}]",
+                        bubble_pct, dgpu_hw_ms, wall_ms, g2
+                    ),
+                    c2,
+                    0,
+                );
+
+                if silicon.overlap_samples > 0 {
+                    let ov = silicon.overlap_pct_sum / (silicon.overlap_samples as f64);
+                    let rtt_us = if silicon.total_partial_layers > 0 {
+                        (silicon
+                            .total_pre_split_wall_ns
+                            .saturating_sub(silicon.total_pre_split_hw_ns)
+                            as f64
+                            * 1e-3)
+                            / (silicon.total_partial_layers as f64)
+                    } else {
+                        0.0
+                    };
+                    let (c3, g3) = gate_col(ov >= 65.0, ov >= 45.0);
+                    writer.print_line(
+                        &format!("S3  Ovrlp: {:4.1}% | RTT {:3.0}us [{}]", ov, rtt_us, g3),
+                        c3,
+                        0,
+                    );
+                } else {
+                    writer.print_line("S3  Ovrlp: Full VRAM (0 splits)[N/A]", 244, 0);
+                }
+
+                let (p50, p95, p99) = silicon.percentiles();
+                let ratio = p99 / p50.max(1e-6);
+                let (r_p, r_w, abs_p, abs_w) = if silicon.has_offload {
+                    (1.50, 2.00, 18.0, 28.0)
+                } else {
+                    (1.25, 1.50, 10.0, 15.0)
+                };
+                let (c4, g4) = gate_col(ratio <= r_p && p99 <= abs_p, ratio <= r_w && p99 <= abs_w);
+                writer.print_line(
+                    &format!("S4  p50/95/99: {:.1}/{:.1}/{:.1}ms [{}]", p50, p95, p99, g4),
+                    c4,
+                    0,
+                );
+                writer.print_line(
+                    &format!(
+                        "S4r Jitter: {:.2}x | maxCold: {}",
+                        ratio, silicon.max_cold_layer
+                    ),
+                    39,
+                    0,
+                );
+
+                let kv_now_pct = (silicon.last_kv_bytes as f64)
+                    / (silicon.last_dgpu_bytes.max(1) as f64)
+                    * 100.0;
+                let non_kv = silicon.last_dgpu_bytes.saturating_sub(silicon.last_kv_bytes).max(1) as f64;
+                let kv_2k = silicon.kv_bytes_per_tok * 2048.0;
+                let kv_2k_pct = (kv_2k / (non_kv + kv_2k)) * 100.0;
+                let (kv_p, kv_w) = if silicon.has_offload { (30.0, 45.0) } else { (25.0, 40.0) };
+                let (c5b, g5b) = gate_col(kv_2k_pct <= kv_p, kv_2k_pct <= kv_w);
+                writer.print_line(
+                    &format!("S5b KV BW: {:4.1}% (@2K {:4.1}%) [{}]", kv_now_pct, kv_2k_pct, g5b),
+                    c5b,
+                    0,
+                );
+
+                if silicon.has_offload {
+                    let zpp = silicon.zipf_delta_pp();
+                    let (c5c, g5c) = gate_col(
+                        zpp >= 5.0 && silicon.zipf_thrash == 0,
+                        zpp >= 0.0 && silicon.zipf_thrash <= 2,
+                    );
+                    writer.print_line(
+                        &format!(
+                            "S5c Zipf: {:+4.1}pp ({}sw/{}thr) [{}]",
+                            zpp, silicon.zipf_swaps, silicon.zipf_thrash, g5c
+                        ),
+                        c5c,
+                        0,
+                    );
+                }
+
+                let rss_gb = mem.process_rss_bytes as f64 / 1_073_741_824.0;
+                let (c6, g6) = gate_col(silicon.majflt_delta == 0, false);
+                writer.print_line(
+                    &format!("S6a Faults: maj={} | RSS {:.2}G [{}]", silicon.majflt_delta, rss_gb, g6),
+                    c6,
+                    0,
+                );
+
+                let sust = silicon.sustained_to_burst();
+                let (s7a_p, s7a_w) = if silicon.has_offload { (0.88, 0.80) } else { (0.92, 0.85) };
+                let (c7a, g7a) = gate_col(sust >= s7a_p, sust >= s7a_w);
+                writer.print_line(
+                    &format!("S7a Sust/Burst: {:.2}x (N={}) [{}]", sust, n_s, g7a),
+                    c7a,
+                    0,
+                );
+
+                let total_w = (mem.dgpu_power_mw + mem.apu_power_mw) as f64 * 1e-3;
+                let tok_j = if silicon.total_joules > 0.01 {
+                    (n_s as f64) / silicon.total_joules
+                } else if total_w > 0.1 && perf.decode_tok_s > 0.0 {
+                    perf.decode_tok_s / total_w
+                } else {
+                    0.0
+                };
+                let (s7b_p, s7b_w) = if silicon.has_offload { (2.0, 1.2) } else { (4.0, 2.5) };
+                let (c7b, g7b) = gate_col(tok_j >= s7b_p, tok_j >= s7b_w);
+                writer.print_line(
+                    &format!(
+                        "S7b Energy: {:.2} tok/J ({:.0}W) [{}]",
+                        tok_j, total_w, g7b
+                    ),
+                    c7b,
+                    0,
+                );
+            } else {
+                writer.print_line("Run a prompt or `/bench 1000` to stream", 244, 0);
+                writer.print_line("live VkQueryPool & Roofline KPIs.", 244, 0);
+            }
+
+            // Live Physical Clocks, Power, VRAM & UMA Residency
+            writer.print_line("── Physical Clocks, Power & Strata ──", 250, ATTR_BOLD);
+            writer.print_line(
+                &format!(
+                    "dGPU: {}MHz {:.0}W {}C | {}/{}M",
+                    mem.dgpu_gfx_mhz,
+                    mem.dgpu_power_mw as f64 * 1e-3,
+                    mem.dgpu_temp_c,
+                    mem.dgpu_vram_used_mb,
+                    mem.dgpu_vram_total_mb
+                ),
+                45,
+                0,
+            );
+            writer.print_line(
+                &format!(
+                    "iGPU: {}MHz {:.0}W {}C | GTT {}/{}M",
+                    mem.igpu_sclk_mhz,
+                    mem.apu_power_mw as f64 * 1e-3,
+                    mem.apu_temp_c,
+                    mem.igpu_gtt_used_mb,
+                    mem.igpu_gtt_total_mb
+                ),
+                42,
+                0,
+            );
+            if silicon.total_experts > 0 {
+                let pct = 100.0 * (silicon.vram_slots as f64) / (silicon.total_experts as f64);
+                writer.print_line(
+                    &format!(
+                        "VRAM Exp: {}/{} ({:.1}%) | {} part",
+                        silicon.vram_slots,
+                        silicon.total_experts,
+                        pct,
+                        silicon.partial_layers_active
+                    ),
+                    39,
+                    0,
+                );
+            }
+            writer.print_line(
+                &format!(
+                    "CPU: {:.1}% | Hits V:{} D:{}",
+                    cpu.overall_cpu_pct, telem.hits_vram_hot, telem.hits_dram_warm
+                ),
+                246,
+                0,
+            );
+            writer.print_line(
+                "Cmds: /bench 1000 | /silicon | /wide",
+                246,
+                0,
+            );
+        } else {
         let engine_str =
             if !gpu_str.is_empty() && !gpu_str.starts_with("None") && !gpu_str.contains("CPU") {
                 format!("Engine: Hardware MoE Engine ({})", gpu_str)
@@ -813,8 +1471,8 @@ pub fn run_interactive_tui(args: &[String]) {
         let n_cores = cpu.core_loads_pct.len();
         if n_cores >= 16 && inner_w >= 36 {
             let mut row1 = String::from("C0-7:  [");
-            for i in 0..8 {
-                row1.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
+            for (i, &load) in cpu.core_loads_pct.iter().enumerate().take(8) {
+                row1.push_str(&format!("{:>2}%", load as u32));
                 if i < 7 {
                     row1.push('|');
                 }
@@ -823,8 +1481,8 @@ pub fn run_interactive_tui(args: &[String]) {
             writer.print_line(&row1, 43, 0);
 
             let mut row2 = String::from("C8-15: [");
-            for i in 8..16 {
-                row2.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
+            for (i, &load) in cpu.core_loads_pct.iter().enumerate().take(16).skip(8) {
+                row2.push_str(&format!("{:>2}%", load as u32));
                 if i < 15 {
                     row2.push('|');
                 }
@@ -833,8 +1491,8 @@ pub fn run_interactive_tui(args: &[String]) {
             writer.print_line(&row2, 43, 0);
         } else if n_cores >= 8 && inner_w >= 36 {
             let mut row1 = String::from("Cores: [");
-            for i in 0..8 {
-                row1.push_str(&format!("{:>2}%", cpu.core_loads_pct[i] as u32));
+            for (i, &load) in cpu.core_loads_pct.iter().enumerate().take(8) {
+                row1.push_str(&format!("{:>2}%", load as u32));
                 if i < 7 {
                     row1.push('|');
                 }
@@ -1054,11 +1712,36 @@ pub fn run_interactive_tui(args: &[String]) {
 
         // SECTION 3: INFERENCE PERFORMANCE & STATUS
         writer.print_line("── Inference Performance & Latencies ──", 250, ATTR_BOLD);
-        writer.print_line(
-            &format!("Throughput:   {:.1} tokens/sec", tok_s),
-            46,
-            ATTR_BOLD,
-        );
+        if perf.decode_tokens > 0 {
+            writer.print_line(
+                &format!(
+                    "Decode:  {:.1} t/s ({:.1} ms, N={})",
+                    perf.decode_tok_s, perf.itl_ms, perf.decode_tokens
+                ),
+                46,
+                ATTR_BOLD,
+            );
+        } else {
+            writer.print_line("Decode:  0.0 t/s (awaiting turn)", 46, ATTR_BOLD);
+        }
+        if perf.prefill_tokens > 0 {
+            writer.print_line(
+                &format!(
+                    "Prefill: {:.1} t/s ({:.0} ms, {}t)",
+                    perf.prefill_tok_s, perf.prefill_ms, perf.prefill_tokens
+                ),
+                45,
+                0,
+            );
+            writer.print_line(
+                &format!(
+                    "TTFT/E2E: {:.0} ms | {:.1} t/s",
+                    perf.ttft_ms, perf.e2e_tok_s
+                ),
+                220,
+                0,
+            );
+        }
         writer.print_line(
             &format!("KV Context:   {} tokens (Turn #{})", dop_words, turns),
             244,
@@ -1108,37 +1791,25 @@ pub fn run_interactive_tui(args: &[String]) {
         }
 
         writer.print_line(
-            "Commands: /telemetry [on|off] | /reset | /models | /exit",
+            "Cmds: /silicon | /bench 1000 | /wide | /exit",
             246,
             0,
         );
+        } // end silicon_hud_mode else
+        }
 
-        // Right Panel: Live Agent Conversation & Tool Stream
-        term.draw_box(right, " VersorC Native Agent Stream (64-Byte DOP-TUI) ", 49);
+        // Right Panel: Live Agent Conversation & Tool Stream (full scrollable viewport)
         let max_line_w = right.width.saturating_sub(4) as usize;
         let max_lines = right.height.saturating_sub(2) as usize;
+        let mut wrapped: Vec<(u8, String)> = Vec::new();
 
         if max_line_w > 4 && max_lines > 0 {
-            let mut wrapped: Vec<(u8, String)> = Vec::new();
-            // DOP zero-waste history scan: collect entries from the end backwards to fit max_lines
-            let mut rev_entries: Vec<(u8, &str)> = Vec::new();
-            let mut line_budget = max_lines + 10;
-            for (col, entry) in chat_log.iter().rev() {
-                rev_entries.push((*col, entry.as_str()));
-                let est_lines = (entry.len() / max_line_w.max(1)) + entry.matches('\n').count() + 1;
-                if est_lines >= line_budget {
-                    break;
-                }
-                line_budget -= est_lines;
-            }
-            rev_entries.reverse();
-
             let mut prev_was_empty = false;
-            for (col, entry) in rev_entries {
+            for (col, entry) in chat_log.iter() {
                 for raw_line in entry.split('\n') {
                     if raw_line.trim().is_empty() {
                         if !prev_was_empty {
-                            wrapped.push((col, String::new()));
+                            wrapped.push((*col, String::new()));
                             prev_was_empty = true;
                         }
                         continue;
@@ -1146,13 +1817,46 @@ pub fn run_interactive_tui(args: &[String]) {
                     prev_was_empty = false;
                     let chars: Vec<char> = raw_line.chars().collect();
                     for chunk in chars.chunks(max_line_w) {
-                        wrapped.push((col, chunk.iter().collect()));
+                        wrapped.push((*col, chunk.iter().collect()));
                     }
                 }
             }
+        }
 
-            let start_idx = wrapped.len().saturating_sub(max_lines);
-            for (row_offset, (col, text)) in wrapped[start_idx..].iter().enumerate() {
+        let max_scroll = wrapped.len().saturating_sub(max_lines);
+        if *scroll_up_lines > max_scroll {
+            *scroll_up_lines = max_scroll;
+        }
+        let end_idx = wrapped.len().saturating_sub(*scroll_up_lines);
+        let start_idx = end_idx.saturating_sub(max_lines);
+
+        let right_title = if *scroll_up_lines > 0 {
+            format!(
+                " VersorC Response Stream [SCROLL +{} lines | PgUp/PgDn/End] ",
+                *scroll_up_lines
+            )
+        } else if is_wide_mode && perf.decode_tokens > 0 {
+            let gddr_gbs = if silicon.total_dgpu_hw_ns > 0 {
+                (silicon.total_dgpu_bytes as f64) / (silicon.total_dgpu_hw_ns as f64)
+            } else {
+                0.0
+            };
+            format!(
+                " VersorC Wide | Dec: {:.1} t/s (Inst {:.1}, {}/{}) | GDDR6: {:.0} GB/s | PF: {:.1} t/s ",
+                perf.decode_tok_s,
+                silicon.inst_tok_s.max(perf.decode_tok_s),
+                perf.decode_tokens,
+                silicon.quota_tokens,
+                gddr_gbs,
+                perf.prefill_tok_s
+            )
+        } else {
+            " VersorC Native Agent Stream (64-Byte DOP-TUI) ".to_string()
+        };
+        term.draw_box(right, &right_title, 49);
+
+        if max_line_w > 4 && max_lines > 0 {
+            for (row_offset, (col, text)) in wrapped[start_idx..end_idx].iter().enumerate() {
                 term.back_buffer.print_str(
                     right.x + 2,
                     right.y + 1 + row_offset as u16,
@@ -1209,7 +1913,7 @@ pub fn run_interactive_tui(args: &[String]) {
             dop_buffer.curr_turn,
             last_temp,
             last_headroom,
-            last_tok_s,
+            last_perf,
             &model_filename,
             &gpu_name,
             &latest_telem,
@@ -1217,8 +1921,17 @@ pub fn run_interactive_tui(args: &[String]) {
             &latest_cpu,
             &latest_engines,
             hw_sampler.is_enabled(),
+            &mut scroll_offset,
+            wide_mode,
+            &silicon_hud,
         );
 
+        let mut should_exit = false;
+        let mut should_submit = false;
+        if let Some(bench_n) = initial_bench_tokens.take() {
+            input_buf = format!("/bench {}", bench_n);
+            should_submit = true;
+        } else {
         let mut pfd = libc::pollfd {
             fd: libc::STDIN_FILENO,
             events: libc::POLLIN,
@@ -1226,7 +1939,7 @@ pub fn run_interactive_tui(args: &[String]) {
         };
         let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut buf = [0u8; 32];
+            let mut buf = [0u8; 256];
             let n = unsafe {
                 libc::read(
                     libc::STDIN_FILENO,
@@ -1235,15 +1948,102 @@ pub fn run_interactive_tui(args: &[String]) {
                 )
             };
             if n > 0 {
-                let b0 = buf[0];
-                if b0 == 27 || b0 == 3 {
-                    // Esc or Ctrl-C
+                let slice = &buf[..n as usize];
+                if pending_utf8.is_empty() && slice[0] == 27 {
+                    let page_step = (term.height.saturating_sub(6) / 2).max(6) as usize;
+                    match parse_tui_escape(slice, page_step) {
+                        TuiNavAction::Exit => should_exit = true,
+                        TuiNavAction::ScrollUp(lines) => {
+                            scroll_offset = scroll_offset.saturating_add(lines);
+                        }
+                        TuiNavAction::ScrollDown(lines) => {
+                            scroll_offset = scroll_offset.saturating_sub(lines);
+                        }
+                        TuiNavAction::ScrollTop => {
+                            scroll_offset = usize::MAX / 2;
+                        }
+                        TuiNavAction::ScrollBottom => {
+                            scroll_offset = 0;
+                        }
+                        TuiNavAction::Ignore => {}
+                    }
+                } else {
+                    pending_utf8.extend_from_slice(slice);
+                    loop {
+                        match std::str::from_utf8(&pending_utf8) {
+                            Ok(valid) => {
+                                let owned = valid.to_string();
+                                pending_utf8.clear();
+                                for ch in owned.chars() {
+                                    match ch {
+                                        '\x03' => {
+                                            should_exit = true;
+                                            break;
+                                        }
+                                        '\x7f' | '\x08' => {
+                                            input_buf.pop();
+                                        }
+                                        '\r' | '\n' => {
+                                            should_submit = true;
+                                            break;
+                                        }
+                                        c if !c.is_control() => {
+                                            scroll_offset = 0;
+                                            input_buf.push(c);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                let valid_up_to = e.valid_up_to();
+                                if valid_up_to > 0 {
+                                    if let Ok(prefix) =
+                                        std::str::from_utf8(&pending_utf8[..valid_up_to])
+                                    {
+                                        for ch in prefix.chars() {
+                                            match ch {
+                                                '\x03' => {
+                                                    should_exit = true;
+                                                    break;
+                                                }
+                                                '\x7f' | '\x08' => {
+                                                    input_buf.pop();
+                                                }
+                                                '\r' | '\n' => {
+                                                    should_submit = true;
+                                                    break;
+                                                }
+                                                c if !c.is_control() => {
+                                                    scroll_offset = 0;
+                                                    input_buf.push(c);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    pending_utf8.drain(..valid_up_to);
+                                }
+                                if let Some(err_len) = e.error_len() {
+                                    pending_utf8.drain(..err_len);
+                                } else {
+                                    // Incomplete trailing UTF-8 sequence: wait for next read()
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        } // end else (normal poll vs initial_bench_tokens)
+                if should_exit {
                     break;
-                } else if b0 == 127 || b0 == 8 {
-                    // Backspace
-                    input_buf.pop();
-                } else if b0 == b'\r' || b0 == b'\n' {
-                    let trimmed = input_buf.trim().to_string();
+                }
+                if should_submit {
+                    scroll_offset = 0;
+                    let mut trimmed = input_buf.trim().to_string();
                     input_buf.clear();
                     if trimmed.is_empty() {
                         continue;
@@ -1254,6 +2054,82 @@ pub fn run_interactive_tui(args: &[String]) {
                         || trimmed == "quit"
                     {
                         break;
+                    }
+                    if trimmed == "/silicon" || trimmed == "/hud" {
+                        silicon_hud.hud_mode_silicon = !silicon_hud.hud_mode_silicon;
+                        chat_log.push((
+                            45,
+                            format!(
+                                "[UI] Sidebar mode: {}",
+                                if silicon_hud.hud_mode_silicon {
+                                    "HARD SILICON ROOFLINE HUD (S1–S7 live)"
+                                } else {
+                                    "CLASSIC CORES & MEMORY STRATA"
+                                }
+                            ),
+                        ));
+                        continue;
+                    }
+                    let mut bench_target_tokens: Option<usize> = None;
+                    if trimmed == "/bench" || trimmed.starts_with("/bench ") {
+                        let n_req = trimmed
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(1000)
+                            .clamp(64, 4096);
+                        bench_target_tokens = Some(n_req);
+                        silicon_hud.hud_mode_silicon = true;
+                        chat_log.push((
+                            46,
+                            format!(
+                                "[BENCH] Launching live {}-token sustained silicon stream (VkQueryPool + Roofline HUD)...",
+                                n_req
+                            ),
+                        ));
+                        trimmed = "Write a comprehensive, deeply technical systems-engineering monograph covering: (1) Mixture-of-Experts routing dynamics and Zipf locality, (2) heterogeneous GDDR6 + DDR5 UMA + NVMe Gen4 tiering without PCIe weight paging, (3) Clifford4-DP4A geometric quantization and grouped TILE_M=8 prefill, and (4) KV-cache prefix pooling and grammar-locked tool calling inside modern coding harnesses. Include concrete algorithms, memory layout formulas, and trade-offs across all four sections.".to_string();
+                    }
+                    if trimmed == "/wide" {
+                        wide_mode = !wide_mode;
+                        chat_log.push((
+                            45,
+                            format!(
+                                "[UI] Response viewport mode: {}",
+                                if wide_mode {
+                                    "WIDE (100% width; metrics in header)"
+                                } else {
+                                    "SPLIT (70% response + 30% silicon telemetry)"
+                                }
+                            ),
+                        ));
+                        continue;
+                    }
+                    if trimmed.starts_with("/max-tokens") {
+                        let arg = trimmed.split_whitespace().nth(1);
+                        if let Some(n_str) = arg {
+                            if let Ok(n_val) = n_str.parse::<usize>() {
+                                let clamped = n_val.clamp(16, 8192);
+                                max_tokens_override = Some(clamped);
+                                chat_log.push((
+                                    46,
+                                    format!("[CONFIG] Max output tokens set to {}", clamped),
+                                ));
+                            } else {
+                                chat_log.push((
+                                    196,
+                                    "[ERROR] Usage: /max-tokens <16..8192>".to_string(),
+                                ));
+                            }
+                        } else {
+                            chat_log.push((
+                                45,
+                                format!(
+                                    "[CONFIG] Active max output tokens: {}",
+                                    max_tokens_override.unwrap_or(2048)
+                                ),
+                            ));
+                        }
+                        continue;
                     }
                     if trimmed == "/reset" || trimmed == "reset" {
                         dop_buffer.clear_session();
@@ -1285,11 +2161,13 @@ pub fn run_interactive_tui(args: &[String]) {
                             match parts[1] {
                                 "off" | "disable" | "false" | "0" => {
                                     hw_sampler.set_enabled(false);
-                                    chat_log.push((214, "[TELEMETRY] Live hardware telemetry DISABLED. Zero polling overhead.".to_string()));
+                                    backend.set_silicon_profiling(false);
+                                    chat_log.push((214, "[TELEMETRY] Live hardware telemetry & VkQueryPool DISABLED. Zero polling overhead.".to_string()));
                                 }
                                 "on" | "enable" | "true" | "1" => {
                                     hw_sampler.set_enabled(true);
-                                    chat_log.push((46, format!("[TELEMETRY] Live hardware telemetry ENABLED (Interval: {:.1}s).", hw_sampler.interval_secs())));
+                                    backend.set_silicon_profiling(true);
+                                    chat_log.push((46, format!("[TELEMETRY] Live hardware telemetry & VkQueryPool ENABLED (Interval: {:.1}s).", hw_sampler.interval_secs())));
                                 }
                                 other => {
                                     if let Ok(secs) = other.parse::<f32>() {
@@ -1349,7 +2227,7 @@ pub fn run_interactive_tui(args: &[String]) {
                         continue;
                     }
                     if trimmed == "/help" {
-                        chat_log.push((45, "[HELP] Commands: /model <n> | /models | /telemetry [on|off|<secs>] | /reset | /tools | /exit".to_string()));
+                        chat_log.push((45, "[HELP] Cmds: /bench [1000] | /silicon | /wide | /max-tokens <N> | /model <n> | /telemetry [on|off|<secs>] | /reset | /exit".to_string()));
                         continue;
                     }
                     if trimmed.starts_with("/model ") || trimmed.starts_with("/load ") {
@@ -1358,7 +2236,7 @@ pub fn run_interactive_tui(args: &[String]) {
                             chat_log.push((196, "[ERROR] Usage: /model <name_or_tag> (e.g. /model full or /model fp16)".to_string()));
                             continue;
                         }
-                        status_msg = format!("⚡ Loading model '{}'...", query);
+                        status_msg = format!("Loading model '{}'...", query);
                         render_workspace(
                             &mut term,
                             &chat_log,
@@ -1368,7 +2246,7 @@ pub fn run_interactive_tui(args: &[String]) {
                             dop_buffer.curr_turn,
                             last_temp,
                             last_headroom,
-                            last_tok_s,
+                            last_perf,
                             &model_filename,
                             &gpu_name,
                             &latest_telem,
@@ -1376,14 +2254,26 @@ pub fn run_interactive_tui(args: &[String]) {
                             &latest_cpu,
                             &latest_engines,
                             hw_sampler.is_enabled(),
+                            &mut scroll_offset,
+                            wide_mode,
+                            &silicon_hud,
                         );
 
-                        match crate::serve::load_configured_backend(Some(query), None, None) {
+                        match crate::serve::load_configured_backend_with_dram_and_ctx(
+                            Some(query),
+                            None,
+                            None,
+                            dram_budget_bytes,
+                            ctx_size,
+                        ) {
                             Ok((new_backend, new_tok, new_fn)) => {
                                 backend = new_backend;
+                                backend.set_silicon_profiling(hw_sampler.is_enabled());
                                 tokenizer = new_tok;
                                 model_filename = new_fn;
                                 gpu_name = backend.gpu_info();
+                                silicon_hud = LiveSiliconHud::new(&gpu_name);
+                                silicon_hud.sync_hw_summary(&backend);
                                 dop_buffer.clear_session();
                                 if !backend.is_moe() {
                                     system_tokens =
@@ -1415,10 +2305,15 @@ pub fn run_interactive_tui(args: &[String]) {
                     chat_log.push((39, format!("You: {}", trimmed)));
                     dop_buffer.curr_turn = dop_buffer.curr_turn.wrapping_add(1);
 
-                    let is_base = model_filename.contains("-base")
-                        || (!model_filename.contains("-instruct")
-                            && !model_filename.contains("-chat"));
-                    let is_olmoe = model_filename.to_lowercase().contains("olmoe");
+                    let lower_model = model_filename.to_lowercase();
+                    let is_granite = lower_model.contains("granite")
+                        || tokenizer.token_to_id.contains_key("<|start_of_role|>");
+                    let is_olmoe = lower_model.contains("olmoe") || tokenizer.bos_id == Some(50279);
+                    let is_base = lower_model.contains("-base")
+                        || (!is_granite
+                            && !is_olmoe
+                            && !lower_model.contains("-instruct")
+                            && !lower_model.contains("-chat"));
                     let user_turn_str = if is_base {
                         if trimmed.starts_with("def ")
                             || trimmed.starts_with("class ")
@@ -1434,6 +2329,11 @@ pub fn run_interactive_tui(args: &[String]) {
                         } else {
                             format!("User: {}\nAssistant: ", trimmed)
                         }
+                    } else if is_granite {
+                        format!(
+                            "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+                            trimmed
+                        )
                     } else if is_olmoe {
                         format!("<|user|>\n{}\n<|assistant|>\n", trimmed)
                     } else {
@@ -1466,7 +2366,7 @@ pub fn run_interactive_tui(args: &[String]) {
                     while !turn_completed && loop_count < 5 {
                         loop_count += 1;
                         status_msg =
-                            "⚡ Prefilling prompt tokens in Silicon / Strata...".to_string();
+                            "Prefilling prompt tokens in Silicon / Strata...".to_string();
                         render_workspace(
                             &mut term,
                             &chat_log,
@@ -1476,7 +2376,7 @@ pub fn run_interactive_tui(args: &[String]) {
                             dop_buffer.curr_turn,
                             last_temp,
                             last_headroom,
-                            last_tok_s,
+                            last_perf,
                             &model_filename,
                             &gpu_name,
                             &latest_telem,
@@ -1484,13 +2384,27 @@ pub fn run_interactive_tui(args: &[String]) {
                             &latest_cpu,
                             &latest_engines,
                             hw_sampler.is_enabled(),
+                            &mut scroll_offset,
+                            wide_mode,
+                            &silicon_hud,
                         );
 
                         let active_tokens = dop_buffer.as_token_slice();
+                        let t_turn_start = std::time::Instant::now();
+                        let mut turn_prefill_tokens = 0usize;
+                        let mut turn_prefill_ms = 0.0f64;
+                        let mut turn_prefill_tok_s = 0.0f64;
                         // Incremental Prefill: compute newly appended tokens starting at kv_cache_pos up to active_tokens.len() - 1
                         if active_tokens.len() > 1 && kv_cache_pos < active_tokens.len() - 1 {
                             let new_slice = &active_tokens[kv_cache_pos..active_tokens.len() - 1];
+                            turn_prefill_tokens = new_slice.len();
+                            let t_pf = std::time::Instant::now();
                             let _ = backend.prefill_slice_exact(new_slice, kv_cache_pos);
+                            let pf_sec = t_pf.elapsed().as_secs_f64();
+                            turn_prefill_ms = pf_sec * 1000.0;
+                            if pf_sec > 0.0 {
+                                turn_prefill_tok_s = new_slice.len() as f64 / pf_sec;
+                            }
                             kv_cache_pos = active_tokens.len() - 1;
                         }
                         let mut curr_tok = *active_tokens.last().unwrap_or(&1);
@@ -1499,11 +2413,31 @@ pub fn run_interactive_tui(args: &[String]) {
                         let mut generated_text = String::new();
                         let mut gen_tokens = 0usize;
 
-                        status_msg =
-                            "⚡ Autoregressive Decoding in Silicon / Strata...".to_string();
+                        let max_gen_steps = bench_target_tokens
+                            .or(max_tokens_override)
+                            .unwrap_or(if is_base { 1024 } else { 2048 });
+                        let newline_tok = tokenizer
+                            .encode("\n")
+                            .into_iter()
+                            .last()
+                            .unwrap_or(13);
+                        // Reset per-turn Silicon Roofline HUD & drain any prefill samples
+                        if hw_sampler.is_enabled() {
+                            let (m, c, e) = hw_sampler.sample();
+                            latest_mem = m;
+                            latest_cpu = c;
+                            latest_engines = e;
+                            last_hw_poll_t = std::time::Instant::now();
+                        }
+                        let _ = backend.drain_silicon_samples();
+                        silicon_hud.reset_turn(max_gen_steps);
+                        silicon_hud.sync_hw_summary(&backend);
+
                         let t_decode_start = std::time::Instant::now();
+                        let mut first_tok_t: Option<std::time::Instant> = None;
+                        let mut turn_ttft_ms = turn_prefill_ms;
                         let mut last_render_t = std::time::Instant::now();
-                        let max_gen_steps = if is_base { 256 } else { 2048 };
+                        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
                         let mut rng_state =
                             0x853c49e6748fea9b_u64.wrapping_add(dop_buffer.words.len() as u64);
 
@@ -1513,7 +2447,7 @@ pub fn run_interactive_tui(args: &[String]) {
                                 .wrapping_add(1442695040888963407);
                             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
-                            let next_tok = match backend.step_generate(
+                            let sampled_tok = match backend.step_generate(
                                 curr_tok,
                                 kv_cache_pos,
                                 &turn_params,
@@ -1522,39 +2456,63 @@ pub fn run_interactive_tui(args: &[String]) {
                                 Ok(t) => t,
                                 Err(_) => break,
                             };
+                            let tok_now = std::time::Instant::now();
                             kv_cache_pos += 1;
 
-                            let piece = tokenizer.decode(&[next_tok]);
-                            let is_eos = tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
-                                || piece.contains("<|im_end|>")
-                                || piece.contains("<|endoftext|>")
-                                || piece.contains("<|user|>")
-                                || piece.contains("<|system|>");
+                            let raw_piece = tokenizer.decode(&[sampled_tok]);
+                            let is_eos = tokenizer.eos_id.map(|e| e == sampled_tok).unwrap_or(false)
+                                || raw_piece.contains("<|im_end|>")
+                                || raw_piece.contains("<|endoftext|>")
+                                || raw_piece.contains("<|end_of_text|>")
+                                || raw_piece.contains("<|start_of_role|>")
+                                || raw_piece.contains("<|user|>")
+                                || raw_piece.contains("<|system|>");
+
+                            // In `/bench N` mode, seamlessly continue across early EOS with a newline
+                            // so the full N-token sustained silicon stream runs uninterrupted.
+                            let next_tok = if is_eos
+                                && bench_target_tokens.is_some_and(|n| gen_tokens + 1 < n)
+                            {
+                                newline_tok
+                            } else {
+                                sampled_tok
+                            };
 
                             // Strictly maintain 1:1 KV-Cache <-> dop_buffer alignment on every token!
                             dop_buffer.push_token(next_tok, DopTokenWord::FLAG_ASSISTANT);
                             curr_tok = next_tok;
 
-                            if is_eos {
+                            if is_eos && bench_target_tokens.is_none() {
+                                let tail = utf8_dec.flush_lossy();
+                                if !tail.is_empty() {
+                                    generated_text.push_str(&tail);
+                                    if let Some(last_entry) = chat_log.last_mut() {
+                                        last_entry.1.push_str(&tail);
+                                    }
+                                }
                                 break;
                             }
 
+                            if first_tok_t.is_none() {
+                                first_tok_t = Some(tok_now);
+                                turn_ttft_ms = t_turn_start.elapsed().as_secs_f64() * 1000.0;
+                            }
                             gen_tokens += 1;
 
-                            // Visual-only filter: do not render leading blank lines into chat_log,
-                            // while keeping KV-cache and token history 100% synchronized.
-                            if generated_text.is_empty() && piece.trim().is_empty() {
-                                continue;
+                            let piece = utf8_dec.push_token(&tokenizer, next_tok);
+                            if !piece.is_empty()
+                                && !(generated_text.is_empty() && piece.trim().is_empty())
+                            {
+                                generated_text.push_str(&piece);
+                                if let Some(last_entry) = chat_log.last_mut() {
+                                    last_entry.1.push_str(&piece);
+                                }
                             }
 
-                            generated_text.push_str(&piece);
-                            if let Some(last_entry) = chat_log.last_mut() {
-                                last_entry.1.push_str(&piece);
-                            }
-
-                            if generated_text.ends_with("<|user|>")
-                                || generated_text.ends_with("<|endoftext|>")
-                                || generated_text.ends_with("<|assistant|>")
+                            if bench_target_tokens.is_none()
+                                && (generated_text.ends_with("<|user|>")
+                                    || generated_text.ends_with("<|endoftext|>")
+                                    || generated_text.ends_with("<|assistant|>"))
                             {
                                 for tag in ["<|user|>", "<|endoftext|>", "<|assistant|>"] {
                                     if generated_text.ends_with(tag) {
@@ -1572,6 +2530,7 @@ pub fn run_interactive_tui(args: &[String]) {
                             }
 
                             if is_base
+                                && bench_target_tokens.is_none()
                                 && gen_tokens > 4
                                 && (piece.contains("\nUser:")
                                     || piece.contains("\n\n\n")
@@ -1580,10 +2539,33 @@ pub fn run_interactive_tui(args: &[String]) {
                                 break;
                             }
 
-                            let elapsed = t_decode_start.elapsed().as_secs_f64();
-                            if elapsed > 0.0 {
-                                last_tok_s = gen_tokens as f64 / elapsed;
-                            }
+                            let (decode_tok_s, itl_ms) = if let Some(t0) = first_tok_t {
+                                let dt = tok_now.duration_since(t0).as_secs_f64();
+                                if gen_tokens > 1 && dt > 0.0005 {
+                                    let tps = (gen_tokens - 1) as f64 / dt;
+                                    (tps, (dt * 1000.0) / (gen_tokens - 1) as f64)
+                                } else {
+                                    let d = t_decode_start.elapsed().as_secs_f64().max(0.0001);
+                                    (gen_tokens as f64 / d, (d * 1000.0) / gen_tokens as f64)
+                                }
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let total_turn_s = t_turn_start.elapsed().as_secs_f64();
+                            last_perf = TurnPerfMetrics {
+                                prefill_tokens: turn_prefill_tokens,
+                                prefill_ms: turn_prefill_ms,
+                                prefill_tok_s: turn_prefill_tok_s,
+                                ttft_ms: turn_ttft_ms,
+                                decode_tokens: gen_tokens,
+                                decode_tok_s,
+                                itl_ms,
+                                e2e_tok_s: if total_turn_s > 0.0 {
+                                    gen_tokens as f64 / total_turn_s
+                                } else {
+                                    0.0
+                                },
+                            };
 
                             let now = std::time::Instant::now();
                             // Decoupled 10 FPS terminal rendering (every 100ms): eliminates PTY I/O bottleneck
@@ -1591,7 +2573,27 @@ pub fn run_interactive_tui(args: &[String]) {
                                 || now.duration_since(last_render_t)
                                     >= std::time::Duration::from_millis(100)
                             {
+                                if hw_sampler.is_enabled()
+                                    && now.duration_since(last_hw_poll_t)
+                                        >= std::time::Duration::from_millis(500)
+                                {
+                                    let (m, c, e) = hw_sampler.sample();
+                                    latest_mem = m;
+                                    latest_cpu = c;
+                                    latest_engines = e;
+                                    last_hw_poll_t = now;
+                                }
+                                let new_samples = backend.drain_silicon_samples();
+                                silicon_hud.sync_hw_summary(&backend);
+                                silicon_hud.ingest(new_samples, &latest_mem);
                                 latest_telem = backend.telemetry();
+                                status_msg = format!(
+                                    "LIVE: {:.1} t/s (Inst {:.1}) | {}/{} tok | GDDR6/UMA Roofline Active",
+                                    last_perf.decode_tok_s,
+                                    silicon_hud.inst_tok_s.max(last_perf.decode_tok_s),
+                                    gen_tokens,
+                                    max_gen_steps
+                                );
                                 render_workspace(
                                     &mut term,
                                     &chat_log,
@@ -1601,7 +2603,7 @@ pub fn run_interactive_tui(args: &[String]) {
                                     dop_buffer.curr_turn,
                                     last_temp,
                                     last_headroom,
-                                    last_tok_s,
+                                    last_perf,
                                     &model_filename,
                                     &gpu_name,
                                     &latest_telem,
@@ -1609,11 +2611,15 @@ pub fn run_interactive_tui(args: &[String]) {
                                     &latest_cpu,
                                     &latest_engines,
                                     hw_sampler.is_enabled(),
+                                    &mut scroll_offset,
+                                    wide_mode,
+                                    &silicon_hud,
                                 );
                                 last_render_t = now;
                             }
 
                             if is_base
+                                && bench_target_tokens.is_none()
                                 && gen_tokens > 6
                                 && (piece.contains("\ndef ")
                                     || piece.contains("\nclass ")
@@ -1627,8 +2633,29 @@ pub fn run_interactive_tui(args: &[String]) {
                             }
                         }
 
-                        // Final paint to ensure complete response and exact final throughput are painted
+                        let utf8_tail = utf8_dec.flush_lossy();
+                        if !utf8_tail.is_empty() {
+                            generated_text.push_str(&utf8_tail);
+                            if let Some(last_entry) = chat_log.last_mut() {
+                                last_entry.1.push_str(&utf8_tail);
+                            }
+                        }
+
+                        // Final drain & paint so every last token sample, Zipf swap, and final tok/s is shown
+                        if hw_sampler.is_enabled() {
+                            let (m, c, e) = hw_sampler.sample();
+                            latest_mem = m;
+                            latest_cpu = c;
+                            latest_engines = e;
+                        }
+                        let final_samples = backend.drain_silicon_samples();
+                        silicon_hud.sync_hw_summary(&backend);
+                        silicon_hud.ingest(final_samples, &latest_mem);
                         latest_telem = backend.telemetry();
+                        status_msg = format!(
+                            "DONE: {:.1} t/s ({} tok) | PF: {:.1} t/s | /bench 1000 | /silicon | [Esc] Exit",
+                            last_perf.decode_tok_s, gen_tokens, last_perf.prefill_tok_s
+                        );
                         render_workspace(
                             &mut term,
                             &chat_log,
@@ -1638,7 +2665,7 @@ pub fn run_interactive_tui(args: &[String]) {
                             dop_buffer.curr_turn,
                             last_temp,
                             last_headroom,
-                            last_tok_s,
+                            last_perf,
                             &model_filename,
                             &gpu_name,
                             &latest_telem,
@@ -1646,6 +2673,9 @@ pub fn run_interactive_tui(args: &[String]) {
                             &latest_cpu,
                             &latest_engines,
                             hw_sampler.is_enabled(),
+                            &mut scroll_offset,
+                            wide_mode,
+                            &silicon_hud,
                         );
 
                         if !backend.is_moe() {
@@ -1654,10 +2684,10 @@ pub fn run_interactive_tui(args: &[String]) {
                             {
                                 chat_log.push((
                                     213,
-                                    format!("⚡ [Tool Call] {}({})", tool_name, tool_args),
+                                    format!("[Tool Call] {}({})", tool_name, tool_args),
                                 ));
                                 status_msg =
-                                    format!("⚡ Executing In-Process Tool: {}...", tool_name);
+                                    format!("Executing In-Process Tool: {}...", tool_name);
                                 render_workspace(
                                     &mut term,
                                     &chat_log,
@@ -1667,7 +2697,7 @@ pub fn run_interactive_tui(args: &[String]) {
                                     dop_buffer.curr_turn,
                                     last_temp,
                                     last_headroom,
-                                    last_tok_s,
+                                    last_perf,
                                     &model_filename,
                                     &gpu_name,
                                     &latest_telem,
@@ -1675,6 +2705,9 @@ pub fn run_interactive_tui(args: &[String]) {
                                     &latest_cpu,
                                     &latest_engines,
                                     hw_sampler.is_enabled(),
+                                    &mut scroll_offset,
+                                    wide_mode,
+                                    &silicon_hud,
                                 );
 
                                 let tool_output =
@@ -1706,17 +2739,20 @@ pub fn run_interactive_tui(args: &[String]) {
                         }
                     }
 
-                    status_msg =
-                        "IDLE | Type your request and press [Enter] | [Esc] to Exit".to_string();
-                } else if let Ok(s) = std::str::from_utf8(&buf[..n as usize]) {
-                    for ch in s.chars() {
-                        if !ch.is_control() {
-                            input_buf.push(ch);
-                        }
-                    }
+                    status_msg = if last_perf.decode_tokens > 0 {
+                        format!(
+                            "IDLE | Last: {:.1} tok/s dec ({:.1} ms/tok, N={}) · PF {:.1} tok/s · TTFT {:.0}ms | [PgUp/PgDn] Scroll",
+                            last_perf.decode_tok_s,
+                            last_perf.itl_ms,
+                            last_perf.decode_tokens,
+                            last_perf.prefill_tok_s,
+                            last_perf.ttft_ms
+                        )
+                    } else {
+                        "IDLE | /bench 1000 | /silicon HUD | /wide | [PgUp/PgDn] Scroll | [Esc] Exit"
+                            .to_string()
+                    };
                 }
-            }
-        }
     }
 }
 
@@ -1775,5 +2811,29 @@ mod tests {
         assert_eq!(top.height, 10);
         assert_eq!(bottom.height, 30);
         assert_eq!(bottom.y, 10);
+    }
+
+    #[test]
+    fn test_tui_escape_navigation_and_wide_pane_layout() {
+        assert_eq!(parse_tui_escape(&[27], 12), TuiNavAction::Exit);
+        assert_eq!(parse_tui_escape(b"\x1b[A", 12), TuiNavAction::ScrollUp(2));
+        assert_eq!(parse_tui_escape(b"\x1b[B", 12), TuiNavAction::ScrollDown(2));
+        assert_eq!(parse_tui_escape(b"\x1b[5~", 12), TuiNavAction::ScrollUp(12));
+        assert_eq!(parse_tui_escape(b"\x1b[6~", 12), TuiNavAction::ScrollDown(12));
+        assert_eq!(parse_tui_escape(b"\x1b[H", 12), TuiNavAction::ScrollTop);
+        assert_eq!(parse_tui_escape(b"\x1b[F", 12), TuiNavAction::ScrollBottom);
+
+        // On a 160-col terminal, sidebar is capped at <= 50 cols so response viewport gets >= 110 cols (~69%)
+        let body = Rect::new(0, 0, 160, 42);
+        let (left_opt, right) = compute_tui_body_panes(body, false);
+        let left = left_opt.expect("split mode shows sidebar");
+        assert!(left.width <= 50 && left.width >= 38);
+        assert_eq!(left.width + right.width, 160);
+        assert!(right.width >= 110);
+
+        // Wide mode gives 100% width to the response viewport
+        let (left_wide, right_wide) = compute_tui_body_panes(body, true);
+        assert!(left_wide.is_none());
+        assert_eq!(right_wide.width, 160);
     }
 }

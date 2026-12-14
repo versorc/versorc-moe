@@ -53,8 +53,8 @@ impl ChatMessage {
         }
     }
 
-    pub fn get_content_text(&self) -> String {
-        let base = match &self.content {
+    pub fn get_raw_content_string(&self) -> String {
+        match &self.content {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Array(arr)) => {
                 let mut out = String::new();
@@ -69,13 +69,14 @@ impl ChatMessage {
             }
             Some(serde_json::Value::Null) | None => String::new(),
             Some(v) => v.to_string(),
-        };
-
-        if !base.trim().is_empty() {
-            return base;
         }
+    }
 
-        // Reconstruct assistant tool_calls when content is null
+    pub fn get_content_text(&self) -> String {
+        let base = self.get_raw_content_string();
+
+        // Preserve assistant `tool_calls` whether `content` is empty OR contains leading prose
+        let mut serialized_calls = Vec::new();
         if let Some(serde_json::Value::Array(calls)) = &self.tool_calls {
             for call in calls {
                 if let Some(func) = call.get("function") {
@@ -85,15 +86,21 @@ impl ChatMessage {
                         .and_then(|a| a.as_str())
                         .unwrap_or("{}");
                     if !fn_name.is_empty() {
-                        return format!(
+                        serialized_calls.push(format!(
                             "{{\"name\": \"{}\", \"arguments\": {}}}",
                             fn_name, fn_args
-                        );
+                        ));
                     }
                 }
             }
         }
-        base
+        if serialized_calls.is_empty() {
+            base
+        } else if base.trim().is_empty() {
+            serialized_calls.join("\n")
+        } else {
+            format!("{}\n{}", base.trim_end(), serialized_calls.join("\n"))
+        }
     }
 }
 
@@ -101,10 +108,12 @@ impl ChatMessage {
 #[derive(Debug, Deserialize)]
 pub struct OpenAIChatRequest {
     pub model: Option<String>,
-    /// OpenAI tool definitions (`tools`), forwarded into the prompt as a schema.
+    /// OpenAI tool definitions (`tools`), rendered via native `tokenizer.chat_template`.
     pub tools: Option<Vec<ToolDef>>,
-    /// `tool_choice`: "none" disables the tool preamble, anything else keeps it.
+    /// `tool_choice`: "none" disables tools, "required" / object enforces `llguidance` tool schema.
     pub tool_choice: Option<serde_json::Value>,
+    /// Optional structured output constraint (`{"type": "json_object"}` or `{"type": "json_schema", ...}`).
+    pub response_format: Option<serde_json::Value>,
     pub messages: Option<Vec<ChatMessage>>,
     pub prompt: Option<serde_json::Value>,
     pub stream: Option<bool>,
@@ -134,6 +143,7 @@ pub struct FunctionDef {
 
 /// Strips verbose nested prose (`description`, `title`, `examples`, `$schema`) inside
 /// JSON Schema property definitions while preserving `type`, `properties`, `required`, and `enum`.
+#[allow(dead_code)]
 fn compact_tool_schema(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(map) => {
@@ -161,6 +171,7 @@ fn compact_tool_schema(v: &serde_json::Value) -> serde_json::Value {
 /// Converts a JSON Schema `parameters` object into a flat, example-shaped JSON object
 /// without nested `"properties"` or `"type"` schema keys (preventing 1B/7B models from
 /// copying JSON Schema definitions into tool `"arguments"`).
+#[allow(dead_code)]
 fn schema_to_flat_args(schema: &serde_json::Value) -> String {
     if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
         let req_list: Vec<&str> = schema
@@ -195,6 +206,7 @@ fn schema_to_flat_args(schema: &serde_json::Value) -> String {
     compact_tool_schema(schema).to_string()
 }
 
+#[allow(dead_code)]
 fn tool_priority_rank(name: &str) -> usize {
     match name {
         "terminal" | "bash" | "exec" => 0,
@@ -208,9 +220,9 @@ fn tool_priority_rank(name: &str) -> usize {
     }
 }
 
-/// Renders the tool schemas into a system-prompt preamble plus the exact wire
-/// format the model must emit. Prioritizes core execution tools when a large
-/// toolset (e.g. Hermes's 21 tools) is supplied.
+/// Legacy plain-text tool schema preamble retained only for backward-compatibility unit tests.
+/// Production `/v1/chat/completions` renders tools via `minijinja` + `tokenizer.chat_template`.
+#[allow(dead_code)]
 fn build_tool_preamble(tools: &[ToolDef]) -> String {
     let mut out = String::from(
         "You can call functions to inspect the system, run commands, or create files. \
@@ -577,8 +589,14 @@ fn infer_tool_from_args_and_name_with_options(
 }
 
 /// Returns true if the parsed arguments object is actually a regurgitated JSON Schema
-/// (e.g. `{"code": {"type": "string"}}` or placeholder `"// some code here"`).
-fn is_schema_echo_or_dummy(args: &serde_json::Value) -> bool {
+/// or a leaked prompt template placeholder (`<function_name>`, `Available functions:`, `example_args=`).
+fn is_schema_echo_or_dummy(raw_name_opt: Option<&str>, args: &serde_json::Value) -> bool {
+    if let Some(rn) = raw_name_opt {
+        let r = rn.trim();
+        if r.starts_with('<') || r.ends_with('>') || r.eq_ignore_ascii_case("function_name") {
+            return true;
+        }
+    }
     if let Some(obj) = args.as_object() {
         if obj.is_empty() {
             return false;
@@ -596,7 +614,13 @@ fn is_schema_echo_or_dummy(args: &serde_json::Value) -> bool {
             }
             if let Some(s) = val.as_str() {
                 let st = s.trim();
-                if st == "// some code here" || st == "<string>" || st == "<function_name>" {
+                if st == "// some code here"
+                    || st == "<string>"
+                    || st == "<function_name>"
+                    || st.contains("example_args=")
+                    || st.contains("Available functions:")
+                    || st.contains("<actual_key_value_pairs>")
+                {
                     return true;
                 }
             }
@@ -698,7 +722,7 @@ pub fn extract_tool_call_validated_with_options(
                 }
             }
 
-            if is_schema_echo_or_dummy(&args) {
+            if is_schema_echo_or_dummy(raw_name_opt, &args) {
                 record_agent_pathology(
                     "SchemaEchoRejected",
                     "unknown",
@@ -905,18 +929,93 @@ pub fn extract_tool_call_validated_with_options(
     None
 }
 
+/// Wall-clock inference telemetry shared across OpenAI, Ollama, and JSONL audit outputs.
+///
+/// Uses the strict `(N - 1) / (t_last - t_first)` inter-token formula for pure decode
+/// throughput so Token #1 (already accounted for in `ttft_ms`) is never double-counted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InferenceTimings {
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub inter_token_ms: f64,
+    pub ttft_ms: f64,
+}
+
+impl InferenceTimings {
+    pub fn newly_prefilled(&self) -> usize {
+        self.prompt_tokens.saturating_sub(self.cached_prompt_tokens)
+    }
+
+    pub fn prefill_tok_s(&self) -> f64 {
+        let newly = self.newly_prefilled();
+        if self.prefill_ms > 0.0 && newly > 0 {
+            newly as f64 / (self.prefill_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn decode_tok_s(&self) -> f64 {
+        if self.completion_tokens > 1 && self.inter_token_ms > 0.5 {
+            (self.completion_tokens - 1) as f64 / (self.inter_token_ms / 1000.0)
+        } else if self.completion_tokens > 0 && self.decode_ms > 0.5 {
+            self.completion_tokens as f64 / (self.decode_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn e2e_tok_s(&self) -> f64 {
+        let total_ms = self.prefill_ms + self.decode_ms;
+        if self.completion_tokens > 0 && total_ms > 0.5 {
+            self.completion_tokens as f64 / (total_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Standard OpenAI `usage` object including `prompt_tokens_details.cached_tokens`
+    /// so clients like Hermes Agent natively compute and render `◎ cache_hit%`.
+    pub fn to_openai_usage_json(&self) -> serde_json::Value {
+        json!({
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.prompt_tokens + self.completion_tokens,
+            "prompt_tokens_details": {
+                "cached_tokens": self.cached_prompt_tokens
+            }
+        })
+    }
+
+    /// Standard llama.cpp-compatible `timings` telemetry block for TUIs, curl, and benchmarks.
+    pub fn to_timings_json(&self) -> serde_json::Value {
+        let r1 = |v: f64| (v * 10.0).round() / 10.0;
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        json!({
+            "prompt_n": self.prompt_tokens,
+            "prompt_cached_n": self.cached_prompt_tokens,
+            "prompt_eval_n": self.newly_prefilled(),
+            "prompt_ms": r2(self.prefill_ms),
+            "prompt_per_second": r1(self.prefill_tok_s()),
+            "predicted_n": self.completion_tokens,
+            "predicted_ms": r2(self.decode_ms),
+            "predicted_per_second": r1(self.decode_tok_s()),
+            "ttft_ms": r2(self.ttft_ms),
+            "e2e_tok_s": r1(self.e2e_tok_s())
+        })
+    }
+}
+
 /// Records an immutable post-inference audit log entry into `audit/inference_audit.jsonl`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_inference_audit(
     model: &str,
     endpoint: &str,
     stream: bool,
-    prompt_tokens: usize,
-    cached_prefix_tokens: usize,
-    completion_tokens: usize,
-    prefill_ms: f64,
-    decode_ms: f64,
-    ttft_ms: f64,
+    timings: InferenceTimings,
     max_gen_budget: usize,
     finish_reason: &str,
     tools_count: usize,
@@ -928,25 +1027,18 @@ pub fn record_inference_audit(
 ) {
     let now_iso = crate::model_meta::now_utc_iso8601();
 
-    let newly_prefilled = prompt_tokens.saturating_sub(cached_prefix_tokens);
-    let prefill_tok_s = if prefill_ms > 0.0 {
-        (newly_prefilled as f64 / (prefill_ms / 1000.0)).round()
-    } else {
-        0.0
-    };
-    let decode_tok_s = if decode_ms > 0.0 {
-        (completion_tokens as f64 / (decode_ms / 1000.0)).round()
-    } else {
-        0.0
-    };
+    let prefill_tok_s = (timings.prefill_tok_s() * 10.0).round() / 10.0;
+    let decode_tok_s = (timings.decode_tok_s() * 10.0).round() / 10.0;
+    let e2e_tok_s = (timings.e2e_tok_s() * 10.0).round() / 10.0;
 
     let sample_snippet = sample_text
         .chars()
         .take(120)
         .collect::<String>()
         .replace('\n', " ");
-    let cache_hit_pct = if prompt_tokens > 0 {
-        ((cached_prefix_tokens as f64 / prompt_tokens as f64) * 100.0).round()
+    let cache_hit_pct = if timings.prompt_tokens > 0 {
+        ((timings.cached_prompt_tokens as f64 / timings.prompt_tokens as f64) * 1000.0).round()
+            / 10.0
     } else {
         0.0
     };
@@ -956,16 +1048,17 @@ pub fn record_inference_audit(
         "endpoint": endpoint,
         "model": model,
         "stream": stream,
-        "prompt_tokens": prompt_tokens,
-        "cached_prompt_tokens": cached_prefix_tokens,
+        "prompt_tokens": timings.prompt_tokens,
+        "cached_prompt_tokens": timings.cached_prompt_tokens,
         "cache_hit_pct": cache_hit_pct,
-        "completion_tokens": completion_tokens,
-        "total_tokens": prompt_tokens + completion_tokens,
-        "prefill_duration_ms": prefill_ms.round(),
+        "completion_tokens": timings.completion_tokens,
+        "total_tokens": timings.prompt_tokens + timings.completion_tokens,
+        "prefill_duration_ms": (timings.prefill_ms * 10.0).round() / 10.0,
         "prefill_tok_s": prefill_tok_s,
-        "decode_duration_ms": decode_ms.round(),
+        "decode_duration_ms": (timings.decode_ms * 10.0).round() / 10.0,
         "decode_tok_s": decode_tok_s,
-        "ttft_ms": ttft_ms.round(),
+        "e2e_tok_s": e2e_tok_s,
+        "ttft_ms": (timings.ttft_ms * 10.0).round() / 10.0,
         "max_gen_budget": max_gen_budget,
         "finish_reason": finish_reason,
         "is_truncated": finish_reason == "length",
@@ -1026,6 +1119,7 @@ pub struct OllamaRequest {
     pub name: Option<String>,
     pub prompt: Option<String>,
     pub messages: Option<Vec<ChatMessage>>,
+    pub tools: Option<Vec<ToolDef>>,
     pub stream: Option<bool>,
     pub options: Option<serde_json::Value>,
 }
@@ -1398,6 +1492,42 @@ impl InferenceBackend {
         }
     }
 
+    /// Enables or disables hardware `VkQueryPool` silicon timestamping on MoE pipelines.
+    pub fn set_silicon_profiling(&self, enabled: bool) {
+        #[cfg(feature = "moe")]
+        if let InferenceBackend::MoE(m) = self {
+            if let Ok(mut guard) = m.lock() {
+                guard.set_silicon_profiling(enabled);
+            }
+        }
+        #[cfg(not(feature = "moe"))]
+        let _ = enabled;
+    }
+
+    /// Drains hardware-clocked per-token `SiliconTokenSample` records captured during decode.
+    pub fn drain_silicon_samples(&self) -> Vec<versorc_tiering::vram_full_model::SiliconTokenSample> {
+        #[cfg(feature = "moe")]
+        if let InferenceBackend::MoE(m) = self {
+            if let Ok(mut guard) = m.lock() {
+                return guard.drain_silicon_samples();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns physical hardware & tiering geometry for real-time Silicon Roofline calculations.
+    #[cfg(feature = "moe")]
+    pub fn silicon_hardware_summary(
+        &self,
+    ) -> Option<versorc_runtime::deepseek::SiliconHardwareSummary> {
+        if let InferenceBackend::MoE(m) = self {
+            if let Ok(guard) = m.lock() {
+                return Some(guard.silicon_hardware_summary());
+            }
+        }
+        None
+    }
+
     pub fn configure_device_target(
         &self,
         target: versorc_runtime::DeviceTarget,
@@ -1540,13 +1670,13 @@ pub fn load_configured_transformer(
     }
 
     // ------------------------------------------------------------------------
-    // STRICT ZERO-MOCK MODEL BINDING PIPELINE
+    // STRICT PHYSICAL MODEL BINDING PIPELINE
     // ------------------------------------------------------------------------
     let gguf_path_buf = effective_gguf.ok_or_else(|| {
         format!(
             "[PHYSICAL INTEGRITY ERROR] No companion GGUF model could be resolved for container '{}'.\n\
             Real dequantized embeddings, normalization layers, and vocabulary tables are strictly required.\n\
-            Simulated fallbacks and mock 0.02f32 weights are strictly prohibited by VersorC Zero-Mock Directives.\n\
+            Simulated fallbacks and placeholder 0.02f32 weights are not permitted.\n\
             Please pass `--gguf <path.gguf>` or place the matching GGUF in ./models/.",
             path_str
         )
@@ -1555,7 +1685,7 @@ pub fn load_configured_transformer(
     if !gguf_path_buf.exists() {
         return Err(format!(
             "[PHYSICAL INTEGRITY ERROR] Resolved GGUF file does not exist on disk: {}\n\
-            Zero mock data policy: cannot proceed without real physical model weights.",
+            Strict physical integrity policy: cannot proceed without real model weights on disk.",
             gguf_path_buf.display()
         ));
     }
@@ -1967,9 +2097,40 @@ pub fn load_configured_backend_with_dram_and_ctx(
                 Some(pb)
             } else {
                 let all = crate::resolver::ModelResolver::scan_all_models();
-                all.into_iter()
-                    .find(|m| m.name.to_lowercase().contains(&p.to_lowercase()))
-                    .map(|m| m.path)
+                let query = p.to_lowercase();
+                let base_query = query
+                    .trim_end_matches("-q4_k_m")
+                    .trim_end_matches("-q4_0")
+                    .trim_end_matches("-q8_0")
+                    .trim_end_matches(".gguf")
+                    .trim_end_matches(".vrc");
+                let mut matches: Vec<_> = all
+                    .into_iter()
+                    .filter(|m| {
+                        let name_l = m.name.to_lowercase();
+                        name_l.contains(&query) || (!base_query.is_empty() && name_l.contains(base_query))
+                    })
+                    .collect();
+                matches.sort_by_key(|m| {
+                    let path_s = m.path.to_string_lossy();
+                    let is_vrc6 = m.format == crate::resolver::ModelFormat::Vrc
+                        && versorc_core::vrc::VrcAutonomousModel::open(&m.path).is_ok();
+                    let is_c3 = path_s.to_lowercase().contains("clifford3");
+                    let exact = m.name.to_lowercase().contains(&query);
+                    (
+                        if is_vrc6 && !is_c3 {
+                            0
+                        } else if is_vrc6 {
+                            1
+                        } else if m.format == crate::resolver::ModelFormat::Vrc {
+                            2
+                        } else {
+                            3
+                        },
+                        if exact { 0 } else { 1 },
+                    )
+                });
+                matches.first().map(|m| m.path.clone())
             }
         } else if let Some(gp) = gguf_path {
             Some(PathBuf::from(gp))
@@ -2033,7 +2194,25 @@ pub fn load_configured_backend_with_dram_and_ctx(
                     );
                     match ds_res {
                         Ok(model) => {
-                            let tokenizer = model.tokenizer.clone();
+                            let mut tokenizer = model.tokenizer.clone();
+                            if tokenizer.chat_template.is_none() {
+                                let companion = gguf_path.map(PathBuf::from).or_else(|| {
+                                    crate::resolver::ModelResolver::resolve_vrc_and_gguf(Some(
+                                        &vrc_str,
+                                    ))
+                                    .ok()
+                                    .and_then(|(_, g)| g)
+                                });
+                                if let Some(gp) = companion {
+                                    if let Ok(r) = versorc_core::gguf::GgufMmapTensorReader::open(
+                                        &gp.to_string_lossy(),
+                                    ) {
+                                        tokenizer.chat_template = r
+                                            .get_string("tokenizer.chat_template")
+                                            .map(str::to_owned);
+                                    }
+                                }
+                            }
                             let model_filename = cp
                                 .file_stem()
                                 .and_then(|s| s.to_str())
@@ -2050,7 +2229,22 @@ pub fn load_configured_backend_with_dram_and_ctx(
                         Err(e) => {
                             let qwen_model = versorc_runtime::qwen3next::Qwen3NextModel::open_autonomous(&vrc_str, explicit_ctx)
                                 .map_err(|e2| format!("Failed to open autonomous container as DeepSeek ({}) or Qwen3Next ({})", e, e2))?;
-                            let tokenizer = qwen_model.tokenizer.clone();
+                            let mut tokenizer = qwen_model.tokenizer.clone();
+                            if tokenizer.chat_template.is_none() {
+                                if let Ok((_, Some(gp))) =
+                                    crate::resolver::ModelResolver::resolve_vrc_and_gguf(Some(
+                                        &vrc_str,
+                                    ))
+                                {
+                                    if let Ok(r) = versorc_core::gguf::GgufMmapTensorReader::open(
+                                        &gp.to_string_lossy(),
+                                    ) {
+                                        tokenizer.chat_template = r
+                                            .get_string("tokenizer.chat_template")
+                                            .map(str::to_owned);
+                                    }
+                                }
+                            }
                             let model_filename = cp
                                 .file_stem()
                                 .and_then(|s| s.to_str())
@@ -2267,6 +2461,13 @@ pub fn load_configured_backend_with_dram_and_ctx(
 }
 
 pub fn handle_serve(args: &[String]) -> Result<(), String> {
+    let host = args
+        .iter()
+        .position(|a| a == "--host" || a == "-H")
+        .and_then(|idx| args.get(idx + 1))
+        .map(|s| s.as_str())
+        .unwrap_or("127.0.0.1");
+
     let port: u16 = args
         .iter()
         .position(|a| a == "--port" || a == "-p")
@@ -2294,10 +2495,24 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
 
     let ctx_size: usize = args
         .iter()
-        .position(|a| a == "--ctx" || a == "-c" || a == "--context-size" || a == "--max-ctx")
+        .position(|a| {
+            a == "--ctx"
+                || a == "--ctx-size"
+                || a == "-c"
+                || a == "--context-size"
+                || a == "--max-ctx"
+        })
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192);
+
+    if let Some(kv_mode) = args
+        .iter()
+        .position(|a| a == "--kv-cache")
+        .and_then(|idx| args.get(idx + 1))
+    {
+        std::env::set_var("VERSORC_KV_CACHE", kv_mode);
+    }
 
     let allow_implicit_tool_mutations = args.iter().any(|a| a == "--allow-implicit-tool-mutations")
         || implicit_tool_mutations_env_enabled();
@@ -2305,7 +2520,7 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     let (backend, tokenizer, model_filename) = load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, None, ctx_size)
         .map_err(|e| {
             format!(
-                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port 11434] [--allow-implicit-tool-mutations]\n\
+                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--host 127.0.0.1] [--port 11434] [--allow-implicit-tool-mutations]\n\
                  Tip: Run 'versorc-moe models' to see all available models in local and system stores.",
                 e
             )
@@ -2324,12 +2539,12 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         allow_implicit_tool_mutations,
     });
 
-    let addr = format!("0.0.0.0:{}", port);
+    let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr)
         .map_err(|e| format!("failed to bind TCP listener on {}: {}", addr, e))?;
 
     println!("\n\x1b[32m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
-    println!("\x1b[32m║  VERSORC-MOE AGENT SERVER READY — Listening on http://0.0.0.0:{:<5}          ║\x1b[0m", port);
+    println!("\x1b[32m║  VERSORC-MOE AGENT SERVER READY — Listening on http://{:<21} ║\x1b[0m", addr);
     println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
     println!("Supported Wire Protocols & Endpoints:");
     println!(
@@ -2338,6 +2553,10 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     );
     println!(
         "  * Ollama Version Probe:    GET  http://localhost:{}/api/version",
+        port
+    );
+    println!(
+        "  * Anthropic Messages API:  POST http://localhost:{}/v1/messages (+ /v1/messages/count_tokens)",
         port
     );
     println!("  * Model Discovery:         GET  http://localhost:{}/v1/models (OpenAI) | /api/tags (Ollama)", port);
@@ -2362,22 +2581,73 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Spawns a non-blocking server listener thread with ISO 25010 fault tolerance.
+/// Maximum simultaneous client worker threads permitted by `spawn_server_daemon`.
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+struct ConnectionSlotGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ConnectionSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Spawns a non-blocking server listener thread with ISO 25010 fault tolerance
+/// and bounded worker concurrency (CWE-400 / CWE-770 mitigation).
 pub fn spawn_server_daemon(
     state: Arc<ServerState>,
     listener: TcpListener,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
-    listener
-        .set_nonblocking(true)
-        .expect("set_nonblocking on server listener");
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!(
+            "[SERVER ERROR] Failed to configure non-blocking listener: {}",
+            e
+        );
+        return thread::spawn(|| {});
+    }
+
+    let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     thread::spawn(move || {
         while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    let mut acquired = false;
+                    let mut curr = active_connections.load(std::sync::atomic::Ordering::Acquire);
+                    while curr < MAX_CONCURRENT_CONNECTIONS {
+                        match active_connections.compare_exchange_weak(
+                            curr,
+                            curr + 1,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        ) {
+                            Ok(_) => {
+                                acquired = true;
+                                break;
+                            }
+                            Err(observed) => curr = observed,
+                        }
+                    }
+                    if !acquired {
+                        send_json_response(
+                            &mut stream,
+                            503,
+                            &json!({
+                                "error": {
+                                    "message": "Server busy: maximum concurrent connections reached",
+                                    "type": "server_overloaded",
+                                    "code": 503
+                                }
+                            }),
+                            false,
+                        );
+                        continue;
+                    }
                     let state_clone = Arc::clone(&state);
+                    let slot_guard = ConnectionSlotGuard(Arc::clone(&active_connections));
                     thread::spawn(move || {
+                        let _slot = slot_guard;
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             handle_connection(stream, state_clone);
                         }));
@@ -2428,7 +2698,10 @@ fn send_json_response(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Status",
     };
     let headers = format!(
@@ -2603,183 +2876,93 @@ pub fn format_chat_prompt(
     msgs: &[ChatMessage],
     tool_preamble: Option<&str>,
 ) -> String {
-    let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
-    let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>")
-        || model_name.to_lowercase().contains("granite");
-    let is_olmoe = !has_chatml
-        && !is_granite
-        && (model_name.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
-    let mut formatted = String::new();
+    format_chat_prompt_with_tools(tokenizer, model_name, msgs, None, tool_preamble)
+}
 
-    if is_granite {
-        let mut sys_acc = String::new();
-        for msg in msgs {
-            if msg.role == "system" {
-                let content = msg.get_content_text();
-                sys_acc.push_str(&content);
-                break;
-            }
-        }
-        if sys_acc.is_empty() {
-            sys_acc = "Knowledge Cutoff Date: April 2024. You are Granite, developed by IBM. You are a helpful AI assistant.".to_string();
-        }
-        formatted.push_str("<|start_of_role|>system<|end_of_role|>");
-        formatted.push_str(sys_acc.trim());
-        formatted.push_str("<|end_of_text|>\n");
-        if let Some(preamble) = tool_preamble {
-            formatted.push_str("<|start_of_role|>tools<|end_of_role|>");
-            formatted.push_str(preamble.trim());
-            formatted.push_str("<|end_of_text|>\n");
-        }
-
-        for msg in msgs {
-            let content = msg.get_content_text();
-            if msg.role == "system" {
-                continue;
-            } else if msg.role == "assistant" {
-                formatted.push_str("<|start_of_role|>assistant<|end_of_role|>");
-                formatted.push_str(&content);
-                formatted.push_str("<|end_of_text|>\n");
-            } else if msg.role == "tool" {
-                let truncated: String = if content.chars().count() > 1500 {
-                    content.chars().take(1500).collect::<String>() + "\n...[truncated]"
-                } else {
-                    content
-                };
-                formatted.push_str("<|start_of_role|>tool_response<|end_of_role|>");
-                formatted.push_str(&truncated);
-                formatted.push_str("<|end_of_text|>\n");
+pub fn format_chat_prompt_with_tools(
+    tokenizer: &VersorCTokenizer,
+    model_name: &str,
+    msgs: &[ChatMessage],
+    tools: Option<&[ToolDef]>,
+    legacy_tool_preamble: Option<&str>,
+) -> String {
+    if tools.is_some() || legacy_tool_preamble.is_none() {
+        return crate::chat_template::render_chat_prompt_minijinja(
+            tokenizer,
+            model_name,
+            msgs,
+            tools,
+        );
+    }
+    // Legacy compatibility fallback only when a caller explicitly passes `tool_preamble: Some(...)`
+    let mut augmented = Vec::with_capacity(msgs.len() + 1);
+    if let Some(preamble) = legacy_tool_preamble {
+        if let Some(first) = msgs.first() {
+            if first.role == "system" {
+                let merged = format!("{}\n\n{}", first.get_raw_content_string().trim(), preamble.trim());
+                augmented.push(ChatMessage::text("system", merged));
+                augmented.extend_from_slice(&msgs[1..]);
             } else {
-                formatted.push_str("<|start_of_role|>user<|end_of_role|>");
-                formatted.push_str(&content);
-                formatted.push_str("<|end_of_text|>\n");
+                augmented.push(ChatMessage::text("system", preamble.trim()));
+                augmented.extend_from_slice(msgs);
             }
-        }
-        formatted.push_str("<|start_of_role|>assistant<|end_of_role|>");
-    } else if has_chatml {
-        if let Some(preamble) = tool_preamble {
-            formatted.push_str("<|im_start|>system\n");
-            formatted.push_str(preamble);
-            formatted.push_str("<|im_end|>\n");
-        }
-        for msg in msgs {
-            let content = msg.get_content_text();
-            formatted.push_str("<|im_start|>");
-            formatted.push_str(&msg.role);
-            formatted.push('\n');
-            if msg.role == "system" && content.len() > 800 && tool_preamble.is_some() {
-                formatted.push_str(
-                    "You are an autonomous AI software engineering assistant on Linux. \
-                     When asked to inspect the system, create files, or run commands, \
-                     call `terminal` or `write_file` with real arguments.",
-                );
-            } else if msg.role == "tool" && content.chars().count() > 1500 {
-                let truncated: String =
-                    content.chars().take(1500).collect::<String>() + "\n...[truncated]";
-                formatted.push_str(&truncated);
-            } else {
-                formatted.push_str(&content);
-            }
-            formatted.push_str("<|im_end|>\n");
-        }
-        formatted.push_str("<|im_start|>assistant\n");
-    } else if is_olmoe {
-        let mut sys_acc = String::new();
-        if let Some(preamble) = tool_preamble {
-            sys_acc.push_str(preamble);
-            sys_acc.push_str("\n\n");
-        }
-        let mut first_user = true;
-        for msg in msgs {
-            let content = msg.get_content_text();
-            if msg.role == "system" {
-                if content.len() > 500 {
-                    sys_acc.push_str(
-                        "You are an autonomous AI software engineering assistant on Linux. \
-                         When asked to inspect the system, check installed tools, create folders/files, \
-                         or execute code, call `terminal` or `write_file` with real arguments, or write complete code.\n\n",
-                    );
-                } else {
-                    sys_acc.push_str(&content);
-                    sys_acc.push_str("\n\n");
-                }
-            } else if msg.role == "assistant" {
-                formatted.push_str("<|assistant|>\n");
-                formatted.push_str(&content);
-                formatted.push_str("<|endoftext|>\n");
-            } else if msg.role == "tool" {
-                let truncated: String = if content.chars().count() > 1500 {
-                    content.chars().take(1500).collect::<String>() + "\n...[truncated]"
-                } else {
-                    content
-                };
-                formatted.push_str("<|user|>\n[Tool Execution Result]\n");
-                formatted.push_str(&truncated);
-                formatted.push_str("\nUse this result to continue or give the final answer.\n");
-            } else {
-                formatted.push_str("<|user|>\n");
-                if first_user && !sys_acc.is_empty() {
-                    formatted.push_str(&sys_acc);
-                    first_user = false;
-                }
-                formatted.push_str(&content);
-                formatted.push('\n');
-            }
-        }
-        if first_user && !sys_acc.is_empty() {
-            formatted.insert_str(0, &format!("<|user|>\n{}\n<|assistant|>\n", sys_acc.trim()));
         } else {
-            formatted.push_str("<|assistant|>\n");
+            augmented.push(ChatMessage::text("system", preamble.trim()));
         }
     } else {
-        for msg in msgs {
-            let content = msg.get_content_text();
-            if !formatted.is_empty() {
-                formatted.push('\n');
-            }
-            formatted.push_str(&content);
-        }
+        augmented.extend_from_slice(msgs);
     }
-    formatted
+    crate::chat_template::render_chat_prompt_minijinja(tokenizer, model_name, &augmented, None)
 }
 
 /// Prunes messages so that the resulting prompt fits strictly within `max_safe_budget` tokens.
 /// Guarantees:
 /// 1. System prompts and tools (positions 0..K) are ALWAYS preserved (maintaining prefix cache hit).
 /// 2. The latest user message is ALWAYS preserved.
-/// 3. Repetitive historical assistant loops are sanitized.
+/// 3. Repetitive historical assistant loops are sanitized while preserving `tool_calls`.
 /// 4. Intermediate turns are pruned from oldest to newest.
 fn prune_messages_to_budget(
     messages: &[ChatMessage],
     tokenizer: &VersorCTokenizer,
     model_name: &str,
-    tool_preamble: Option<&str>,
+    tools: Option<&[ToolDef]>,
     max_safe_budget: usize,
 ) -> Vec<ChatMessage> {
     if messages.is_empty() {
         return Vec::new();
     }
 
-    // 1. Sanitize past assistant messages
+    // 1. Sanitize past assistant messages without losing `tool_calls`, and normalize OpenAI
+    //    `developer` role to `system` for newer coding harnesses (Codex / OpenCode / LiteLLM).
     let sanitized: Vec<ChatMessage> = messages
         .iter()
         .map(|m| {
             if m.role == "assistant" {
-                let clean = sanitize_assistant_history(&m.get_content_text());
+                let raw_c = m.get_raw_content_string();
+                let clean = sanitize_assistant_history(&raw_c);
                 ChatMessage {
                     role: m.role.clone(),
-                    content: Some(serde_json::Value::String(clean)),
+                    content: if clean.is_empty() && m.content.is_none() {
+                        None
+                    } else {
+                        Some(serde_json::Value::String(clean))
+                    },
                     tool_calls: m.tool_calls.clone(),
                     tool_call_id: m.tool_call_id.clone(),
                     name: m.name.clone(),
                 }
+            } else if m.role.eq_ignore_ascii_case("developer") {
+                let mut cloned = m.clone();
+                cloned.role = "system".to_string();
+                cloned
             } else {
                 m.clone()
             }
         })
         .collect();
 
-    let full_formatted = format_chat_prompt(tokenizer, model_name, &sanitized, tool_preamble);
+    let full_formatted =
+        format_chat_prompt_with_tools(tokenizer, model_name, &sanitized, tools, None);
     let full_tokens = tokenizer.encode(&full_formatted);
     if full_tokens.len() <= max_safe_budget {
         return sanitized;
@@ -2802,7 +2985,9 @@ fn prune_messages_to_budget(
         return out;
     }
 
-    let last_turn = conv_turns.pop().unwrap();
+    let Some(last_turn) = conv_turns.pop() else {
+        return system_msgs;
+    };
     let mut kept_intermediate = Vec::new();
 
     for msg in conv_turns.into_iter().rev() {
@@ -2811,7 +2996,8 @@ fn prune_messages_to_budget(
         candidate.push(msg.clone());
         candidate.push(last_turn.clone());
 
-        let test_formatted = format_chat_prompt(tokenizer, model_name, &candidate, tool_preamble);
+        let test_formatted =
+            format_chat_prompt_with_tools(tokenizer, model_name, &candidate, tools, None);
         let test_len = tokenizer.encode(&test_formatted).len();
         if test_len <= max_safe_budget {
             kept_intermediate.push(msg);
@@ -2828,14 +3014,32 @@ fn prune_messages_to_budget(
     result
 }
 
-fn extract_chat_tokens(
+/// Returned when a single irreducible request exceeds the model's physical context window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextLengthExceeded {
+    pub prompt_tokens: usize,
+    pub max_ctx: usize,
+}
+
+/// Validates and budgets `(prompt_tokens, effective_max_gen)` according to industry-standard
+/// OpenAI / vLLM / Ollama context-window semantics:
+/// 1. Multi-turn conversations prune oldest intermediate turns at message boundaries first.
+/// 2. Never slices the middle of a prompt (which corrupts system instructions or tool JSON).
+/// 3. If the minimal irreducible prompt still meets or exceeds `max_ctx`, returns
+///    `Err(ContextLengthExceeded)` so the client harness (Hermes, Cline, Aider, Goose, etc.)
+///    receives HTTP 400 `context_length_exceeded` and performs structured compaction.
+/// 4. If `prompt_tokens < max_ctx` but `prompt_tokens + requested_max_gen > max_ctx`, clamps
+///    completion budget cleanly to `max_ctx - prompt_tokens`.
+fn extract_chat_tokens_checked(
     tokenizer: &VersorCTokenizer,
     model_name: &str,
     messages: Option<&[ChatMessage]>,
     fallback_prompt: Option<&str>,
-    tool_preamble: Option<&str>,
-    max_safe_budget: usize,
-) -> Vec<u32> {
+    tools: Option<&[ToolDef]>,
+    max_ctx: usize,
+    requested_max_gen: usize,
+) -> Result<(Vec<u32>, usize), ContextLengthExceeded> {
+    let prune_budget = max_ctx.saturating_sub(requested_max_gen.min(max_ctx / 2)).max(1);
     let has_chatml = tokenizer.token_to_id.contains_key("<|im_start|>");
     let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>")
         || model_name.to_lowercase().contains("granite");
@@ -2845,38 +3049,22 @@ fn extract_chat_tokens(
     let mut tokens = Vec::new();
     if let Some(msgs) = messages {
         let pruned_msgs =
-            prune_messages_to_budget(msgs, tokenizer, model_name, tool_preamble, max_safe_budget);
-        let formatted = format_chat_prompt(tokenizer, model_name, &pruned_msgs, tool_preamble);
+            prune_messages_to_budget(msgs, tokenizer, model_name, tools, prune_budget);
+        let formatted =
+            format_chat_prompt_with_tools(tokenizer, model_name, &pruned_msgs, tools, None);
         tokens = tokenizer.encode(&formatted);
     } else if let Some(p) = fallback_prompt {
         let trimmed = p.trim();
-        if is_granite {
-            let formatted = if !trimmed.contains("<|start_of_role|>") {
-                format!("<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>", trimmed)
-            } else {
-                trimmed.to_string()
-            };
-            tokens = tokenizer.encode(&formatted);
-        } else if has_chatml {
-            let sys = match tool_preamble {
-                Some(p) => format!("You are a helpful programming assistant.\n{}", p),
-                None => "You are a helpful programming assistant.".to_string(),
-            };
-            let formatted = if !trimmed.contains("<|im_start|>") {
-                format!("<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", sys, trimmed)
-            } else {
-                trimmed.to_string()
-            };
-            tokens = tokenizer.encode(&formatted);
-        } else if is_olmoe {
-            let formatted = if !trimmed.contains("<|user|>") {
-                format!("<|user|>\n{}\n<|assistant|>\n", trimmed)
-            } else {
-                trimmed.to_string()
-            };
-            tokens = tokenizer.encode(&formatted);
-        } else {
+        let already_templated = (is_granite && trimmed.contains("<|start_of_role|>"))
+            || (has_chatml && trimmed.contains("<|im_start|>"))
+            || (is_olmoe && trimmed.contains("<|user|>"));
+        if already_templated {
             tokens = tokenizer.encode(trimmed);
+        } else {
+            let synthetic = [ChatMessage::text("user", trimmed)];
+            let formatted =
+                format_chat_prompt_with_tools(tokenizer, model_name, &synthetic, tools, None);
+            tokens = tokenizer.encode(&formatted);
         }
     }
 
@@ -2888,22 +3076,162 @@ fn extract_chat_tokens(
         tokens.push(1); // Standard BOS fallback
     }
 
-    // Hard RoPE safety clamp: guarantee prompt never exceeds `max_safe_budget` even if a single
-    // system/user message or tool preamble was oversized. Preserves prefix (BOS + system/tools)
-    // and suffix (active user turn + assistant prompt trigger).
-    if tokens.len() > max_safe_budget {
-        let head_keep = max_safe_budget / 2;
-        let tail_keep = max_safe_budget - head_keep;
-        let mut clamped = Vec::with_capacity(max_safe_budget);
-        clamped.extend_from_slice(&tokens[..head_keep]);
-        clamped.extend_from_slice(&tokens[tokens.len() - tail_keep..]);
-        tokens = clamped;
+    if tokens.len() >= max_ctx {
+        return Err(ContextLengthExceeded {
+            prompt_tokens: tokens.len(),
+            max_ctx,
+        });
     }
 
-    tokens
+    let available_completion = max_ctx.saturating_sub(tokens.len());
+    let effective_max_gen = requested_max_gen.min(available_completion).max(1);
+    Ok((tokens, effective_max_gen))
+}
+
+fn send_context_length_exceeded_openai(
+    stream: &mut TcpStream,
+    err: &ContextLengthExceeded,
+    param: &str,
+) {
+    send_json_response(
+        stream,
+        400,
+        &json!({
+            "error": {
+                "message": format!(
+                    "This model's maximum context length is {} tokens. However, your {} resulted in {} tokens. Please reduce the length of the {} or tools.",
+                    err.max_ctx, param, err.prompt_tokens, param
+                ),
+                "type": "invalid_request_error",
+                "param": param,
+                "code": "context_length_exceeded"
+            }
+        }),
+        false,
+    );
 }
 
 pub const MAX_HTTP_PAYLOAD_SIZE: usize = 16 * 1024 * 1024; // 16 MiB (ISO/IEC 5055 / CWE-770)
+pub const MAX_HTTP_HEADERS: usize = 128;
+pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024; // 64 KiB total request-line + headers cap
+
+enum BoundedLineRead {
+    Eof,
+    Line(usize),
+    TooLong,
+    IoErr,
+}
+
+fn read_bounded_http_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> BoundedLineRead {
+    buf.clear();
+    let mut limited = reader.by_ref().take((max_bytes.saturating_add(1)) as u64);
+    match limited.read_line(buf) {
+        Ok(0) => BoundedLineRead::Eof,
+        Ok(n) if n > max_bytes => BoundedLineRead::TooLong,
+        Ok(n) => BoundedLineRead::Line(n),
+        Err(_) => BoundedLineRead::IoErr,
+    }
+}
+
+#[derive(Debug)]
+enum HttpHeadError {
+    EofOrIo,
+    BadRequestLine,
+    HeadersTooLarge(String),
+}
+
+struct ParsedHttpHead {
+    method: String,
+    clean_path: String,
+    content_length: usize,
+}
+
+fn parse_http_request_head<R: BufRead>(reader: &mut R) -> Result<ParsedHttpHead, HttpHeadError> {
+    let mut request_line = String::new();
+    match read_bounded_http_line(reader, &mut request_line, MAX_HTTP_HEADER_BYTES) {
+        BoundedLineRead::Eof | BoundedLineRead::IoErr => return Err(HttpHeadError::EofOrIo),
+        BoundedLineRead::TooLong => {
+            return Err(HttpHeadError::HeadersTooLarge(format!(
+                "Request line exceeds maximum {} byte limit (CWE-770)",
+                MAX_HTTP_HEADER_BYTES
+            )));
+        }
+        BoundedLineRead::Line(_) => {}
+    }
+
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return Err(HttpHeadError::BadRequestLine);
+    }
+
+    let method = parts[0].to_string();
+    let raw_path = parts[1];
+    let trimmed_path = raw_path
+        .split('?')
+        .next()
+        .unwrap_or(raw_path)
+        .trim_end_matches('/');
+    let clean_path = if trimmed_path.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed_path.to_string()
+    };
+
+    let mut content_length = 0usize;
+    let mut line = String::new();
+    let mut header_count = 0usize;
+    let mut total_header_bytes = request_line.len();
+
+    loop {
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
+            return Err(HttpHeadError::HeadersTooLarge(format!(
+                "HTTP headers exceed maximum {} byte limit (CWE-770)",
+                MAX_HTTP_HEADER_BYTES
+            )));
+        }
+        match read_bounded_http_line(reader, &mut line, remaining) {
+            // Premature client disconnect / EOF must terminate immediately (prevents 100% CPU loop).
+            BoundedLineRead::Eof | BoundedLineRead::IoErr => return Err(HttpHeadError::EofOrIo),
+            BoundedLineRead::TooLong => {
+                return Err(HttpHeadError::HeadersTooLarge(format!(
+                    "HTTP header exceeds maximum {} byte limit (CWE-770)",
+                    MAX_HTTP_HEADER_BYTES
+                )));
+            }
+            BoundedLineRead::Line(n) => {
+                total_header_bytes += n;
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                header_count += 1;
+                if header_count > MAX_HTTP_HEADERS {
+                    return Err(HttpHeadError::HeadersTooLarge(format!(
+                        "HTTP header count exceeds maximum {} limit (CWE-770)",
+                        MAX_HTTP_HEADERS
+                    )));
+                }
+                if let Some((hdr_name, hdr_val)) = line.split_once(':') {
+                    if hdr_name.trim().eq_ignore_ascii_case("content-length") {
+                        if let Ok(parsed) = hdr_val.trim().parse::<usize>() {
+                            content_length = parsed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ParsedHttpHead {
+        method,
+        clean_path,
+        content_length,
+    })
+}
 
 pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     // 1. ISO 25010 / CWE-400 Security: Set strict timeouts to mitigate Slowloris attacks
@@ -2912,45 +3240,29 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_nodelay(true);
 
     let mut reader = BufReader::new(&stream);
-    let mut request_line = String::new();
-
-    if reader.read_line(&mut request_line).is_err() || request_line.is_empty() {
-        return;
-    }
-
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return;
-    }
-
-    let method = parts[0];
-    let raw_path = parts[1];
-    let clean_path = raw_path
-        .split('?')
-        .next()
-        .unwrap_or(raw_path)
-        .trim_end_matches('/');
-    let clean_path = if clean_path.is_empty() {
-        "/"
-    } else {
-        clean_path
+    let head = match parse_http_request_head(&mut reader) {
+        Ok(h) => h,
+        Err(HttpHeadError::EofOrIo | HttpHeadError::BadRequestLine) => return,
+        Err(HttpHeadError::HeadersTooLarge(msg)) => {
+            send_json_response(
+                &mut stream,
+                431,
+                &json!({
+                    "error": {
+                        "message": msg,
+                        "type": "invalid_request_error",
+                        "code": 431
+                    }
+                }),
+                false,
+            );
+            return;
+        }
     };
 
-    let mut content_length = 0usize;
-    let mut line = String::new();
-
-    while reader.read_line(&mut line).is_ok() {
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        let lower = line.to_lowercase();
-        if lower.starts_with("content-length:") {
-            if let Some(val_str) = line.split(':').nth(1) {
-                content_length = val_str.trim().parse().unwrap_or(0);
-            }
-        }
-        line.clear();
-    }
+    let method = head.method.as_str();
+    let clean_path = head.clean_path.as_str();
+    let content_length = head.content_length;
 
     // 2. ISO 5055 / CWE-770: Bounded payload buffer to prevent heap exhaustion attacks
     if content_length > MAX_HTTP_PAYLOAD_SIZE {
@@ -3087,6 +3399,50 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         }
     }
 
+    // Anthropic Messages API (Claude Code, Cline Anthropic mode, Roo Code, OpenCode, Anthropic SDKs)
+    if method == "POST" && clean_path == "/v1/messages" {
+        if let Ok(req) = serde_json::from_slice::<AnthropicMessagesRequest>(&body_bytes) {
+            handle_anthropic_messages(stream, state, req);
+            return;
+        } else {
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Malformed JSON payload for /v1/messages"
+                    }
+                }),
+                false,
+            );
+            return;
+        }
+    }
+
+    // Anthropic Token Counting API (Claude Code context budget estimator)
+    if method == "POST" && clean_path == "/v1/messages/count_tokens" {
+        if let Ok(req) = serde_json::from_slice::<AnthropicMessagesRequest>(&body_bytes) {
+            handle_anthropic_count_tokens(stream, state, req);
+            return;
+        } else {
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Malformed JSON payload for /v1/messages/count_tokens"
+                    }
+                }),
+                false,
+            );
+            return;
+        }
+    }
+
     // Ollama Chat & Generate Endpoints (Cline/Continue in Ollama mode, Ollama CLI)
     if method == "POST" && (clean_path == "/api/chat" || clean_path == "/api/generate") {
         if let Ok(req) = serde_json::from_slice::<OllamaRequest>(&body_bytes) {
@@ -3120,22 +3476,131 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     );
 }
 
+fn extract_stop_sequences(stop: &Option<serde_json::Value>) -> Vec<String> {
+    match stop {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_special_stop_piece(raw_piece: &str) -> bool {
+    raw_piece.contains("<|im_end|>")
+        || raw_piece.contains("<|endoftext|>")
+        || raw_piece.contains("<|user|>")
+        || raw_piece.contains("<|end_of_text|>")
+        || raw_piece.contains("<|start_of_role|>")
+        || raw_piece.contains("<|eot_id|>")
+}
+
+fn truncate_at_stop_sequence(text: &mut String, stops: &[String]) -> bool {
+    let mut earliest: Option<usize> = None;
+    for s in stops {
+        if let Some(idx) = text.find(s.as_str()) {
+            earliest = Some(earliest.map_or(idx, |cur| cur.min(idx)));
+        }
+    }
+    if let Some(cut) = earliest {
+        text.truncate(cut);
+        true
+    } else {
+        false
+    }
+}
+
+/// Builds a grammar constraint ONLY when the client explicitly requests structured output
+/// (`response_format`: `json_schema` / `json_object`) or forces a tool call
+/// (`tool_choice`: `"required"` or named function).
+///
+/// Leaving `tool_choice: "auto"` unconstrained avoids CPU logit-masking overhead across the
+/// full vocabulary on every decode step and allows native `<|tool_call|>` / `<tool_call>` tags.
+fn build_grammar_constraint(
+    engine: &versorc_runtime::GrammarEngine,
+    req: &OpenAIChatRequest,
+    tools_disabled: bool,
+) -> Option<versorc_runtime::GrammarConstraint> {
+    if let Some(ref rf) = req.response_format {
+        let rf_type = rf.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if rf_type.eq_ignore_ascii_case("json_schema") {
+            if let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
+                .cloned()
+            {
+                return versorc_runtime::GrammarConstraint::from_json_schema(engine, schema).ok();
+            }
+        } else if rf_type.eq_ignore_ascii_case("json_object") {
+            return versorc_runtime::GrammarConstraint::from_json_schema(
+                engine,
+                json!({"type": "object"}),
+            )
+            .ok();
+        }
+    }
+
+    if !tools_disabled {
+        if let Some(ref all_tools) = req.tools {
+            if !all_tools.is_empty() {
+                let named_tool = req.tool_choice.as_ref().and_then(|v| {
+                    v.get("function")
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| v.get("name"))
+                        .and_then(|n| n.as_str())
+                });
+                let tool_choice_required = req
+                    .tool_choice
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("required"))
+                    .unwrap_or(false);
+
+                if tool_choice_required || named_tool.is_some() {
+                    let tool_vals: Vec<serde_json::Value> = all_tools
+                        .iter()
+                        .filter(|t| named_tool.map(|n| t.function.name == n).unwrap_or(true))
+                        .map(|t| {
+                            json!({
+                                "name": t.function.name,
+                                "parameters": t.function.parameters
+                            })
+                        })
+                        .collect();
+                    if !tool_vals.is_empty() {
+                        return versorc_runtime::GrammarConstraint::from_tools_schema(
+                            engine, &tool_vals,
+                        )
+                        .ok();
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenAIChatRequest) {
     let stream_mode = req.stream.unwrap_or(false);
-    // `tool_choice: "none"` explicitly disables tool use; anything else keeps the
-    // schema preamble active when `tools` is present.
+    // `tool_choice: "none"` explicitly disables tool definitions for this turn.
     let tools_disabled = req
         .tool_choice
         .as_ref()
         .and_then(|v| v.as_str())
         .map(|s| s.eq_ignore_ascii_case("none"))
         .unwrap_or(false);
-    let tool_preamble: Option<String> = req
+    let active_tools: Option<&[ToolDef]> = req
         .tools
-        .as_ref()
-        .filter(|t| !t.is_empty() && !tools_disabled)
-        .map(|t| build_tool_preamble(t));
-    let tools_active = tool_preamble.is_some();
+        .as_deref()
+        .filter(|t| !t.is_empty() && !tools_disabled);
+    let tools_active = active_tools.is_some();
+    let stop_sequences = extract_stop_sequences(&req.stop);
+
     let is_granite = state.model_name.to_lowercase().contains("granite")
         || state
             .tokenizer
@@ -3144,20 +3609,27 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
     let is_olmoe =
         state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
-    let max_gen = req
+    let requested_max_gen = req
         .max_completion_tokens
         .or(req.max_tokens)
         .unwrap_or(2048)
         .min(4096);
-    let max_safe_budget = state.backend.max_ctx().saturating_sub(max_gen).max(512);
-    let prompt_tokens = extract_chat_tokens(
+    let max_ctx = state.backend.max_ctx();
+    let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
         &state.tokenizer,
         &state.model_name,
         req.messages.as_deref(),
         req.prompt.as_ref().and_then(|p| p.as_str()),
-        tool_preamble.as_deref(),
-        max_safe_budget,
-    );
+        active_tools,
+        max_ctx,
+        requested_max_gen,
+    ) {
+        Ok(res) => res,
+        Err(ctx_err) => {
+            send_context_length_exceeded_openai(&mut stream, &ctx_err, "messages");
+            return;
+        }
+    };
 
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(default_temp),
@@ -3169,48 +3641,15 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
     let created_ts = crate::model_meta::now_unix_secs();
 
-    let mut grammar_constraint = if let Some(ref engine) = state.grammar_engine {
-        if !tools_disabled && req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false) {
-            let all_tools = req.tools.as_ref().unwrap();
-            let named_tool = req.tool_choice.as_ref().and_then(|v| {
-                v.get("function")
-                    .and_then(|f| f.get("name"))
-                    .or_else(|| v.get("name"))
-                    .and_then(|n| n.as_str())
-            });
-            let tool_choice_required = req
-                .tool_choice
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("required"))
-                .unwrap_or(false);
+    let mut grammar_constraint = state
+        .grammar_engine
+        .as_ref()
+        .and_then(|engine| build_grammar_constraint(engine, &req, tools_disabled));
 
-            let tool_vals: Vec<serde_json::Value> = all_tools
-                .iter()
-                .filter(|t| named_tool.map(|n| t.function.name == n).unwrap_or(true))
-                .map(|t| {
-                    json!({
-                        "name": t.function.name,
-                        "parameters": t.function.parameters
-                    })
-                })
-                .collect();
-
-            if !tool_vals.is_empty() && (tool_choice_required || named_tool.is_some()) {
-                versorc_runtime::GrammarConstraint::from_tools_schema(engine, &tool_vals).ok()
-            } else if !tool_vals.is_empty() {
-                versorc_runtime::GrammarConstraint::from_tools_schema_auto(engine, &tool_vals).ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let _infer_guard = state.infer_lock.lock().unwrap();
+    let _infer_guard = state
+        .infer_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if stream_mode {
         println!(
@@ -3245,6 +3684,8 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         let _ = stream.flush();
 
         let mut stream_text = String::new();
+        let mut emitted_len = 0usize;
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
         let t_prefill = Instant::now();
         let mut last_progress_send = Instant::now();
         let (mut pos, cached_prefix_len) = match state.backend.prefill_cached_with_progress(
@@ -3267,8 +3708,13 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                             "finish_reason": serde_json::Value::Null
                         }]
                     });
-                    let _ = stream.write_all(format!("data: {}\n\n", progress_payload).as_bytes());
-                    let _ = stream.flush();
+                    if stream
+                        .write_all(format!("data: {}\n\n", progress_payload).as_bytes())
+                        .is_err()
+                        || stream.flush().is_err()
+                    {
+                        return false;
+                    }
                 }
                 true
             },
@@ -3294,11 +3740,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
         let t_decode = Instant::now();
-        let mut ttft_ms = 0.0;
+        let mut ttft_ms = prefill_dur_ms;
+        let mut first_tok_instant: Option<Instant> = None;
+        let mut last_tok_instant: Option<Instant> = None;
         let mut gen_count = 0usize;
         let mut hit_eos = false;
-        let mut tool_mode_active = false;
-        let mut tool_buffer = String::new();
         let mut last_chunk_time = Instant::now();
 
         for step in 0..max_gen {
@@ -3318,89 +3764,62 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     return;
                 }
             };
+            let tok_now = Instant::now();
             if step == 0 {
-                ttft_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+                ttft_ms = prefill_dur_ms + tok_now.duration_since(t_decode).as_secs_f64() * 1000.0;
             }
             pos += 1;
 
-            let piece = state.tokenizer.decode(&[next_tok]);
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = should_stop
                 || state
                     .tokenizer
                     .eos_id
                     .map(|e| e == next_tok)
                     .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>")
-                || piece.contains("<|user|>")
-                || piece.contains("<|end_of_text|>")
-                || piece.contains("<|start_of_role|>");
+                || is_special_stop_piece(&raw_piece);
 
             if is_eos {
                 hit_eos = true;
                 break;
             }
 
+            if first_tok_instant.is_none() {
+                first_tok_instant = Some(tok_now);
+            }
+            last_tok_instant = Some(tok_now);
             gen_count += 1;
-            stream_text.push_str(&piece);
             curr_token = next_tok;
 
-            // Stop immediately if model starts regurgitating tool preamble
-            if let Some(cut_idx) = stream_text
-                .find("\nAvailable functions:")
-                .or_else(|| stream_text.find("Available functions:"))
+            let piece = utf8_dec.push_token(&state.tokenizer, next_tok);
+            if !piece.is_empty() {
+                stream_text.push_str(&piece);
+            }
+
+            if !stop_sequences.is_empty()
+                && truncate_at_stop_sequence(&mut stream_text, &stop_sequences)
             {
-                stream_text.truncate(cut_idx);
+                emitted_len = emitted_len.min(stream_text.len());
                 hit_eos = true;
                 break;
             }
 
-            // Stop immediately once a JSON tool call or bash block closes
-            if tools_active && crate::agent::has_complete_tool_call(&stream_text) {
+            // Stop immediately once a native tool call payload closes
+            if tools_active && crate::chat_template::has_complete_native_tool_call(&stream_text) {
                 hit_eos = true;
                 break;
             }
 
-            // Detection of tool call initiation in the stream
-            if tools_active
-                && !tool_mode_active
-                && (stream_text.contains('{')
-                    || stream_text.contains("```")
-                    || stream_text.contains("<tool_call>")
-                    || stream_text.contains("<|tool_call|>"))
-            {
-                tool_mode_active = true;
-            }
-
-            if tool_mode_active {
-                // Buffer tool call tokens; DO NOT leak them into conversational content
-                tool_buffer.push_str(&piece);
-
-                // Periodic SSE keepalive ping every 1000ms so client stream monitor never flags stream as stale/idle
-                if last_chunk_time.elapsed() >= Duration::from_millis(1000) {
-                    last_chunk_time = Instant::now();
-                    let keepalive_payload = json!({
-                        "id": "chatcmpl-versorc-stream",
-                        "object": "chat.completion.chunk",
-                        "created": created_ts,
-                        "model": state.model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": serde_json::Value::Null
-                        }]
-                    });
-                    if stream
-                        .write_all(format!("data: {}\n\n", keepalive_payload).as_bytes())
-                        .is_err()
-                    {
-                        break;
-                    }
-                    let _ = stream.flush();
-                }
+            let safe_end = if tools_active {
+                crate::chat_template::safe_stream_prefix_len(&stream_text, emitted_len)
             } else {
+                stream_text.len()
+            };
+
+            if safe_end > emitted_len {
+                let delta_slice = &stream_text[emitted_len..safe_end];
+                emitted_len = safe_end;
                 last_chunk_time = Instant::now();
-                // Conversational prose: stream chunk to client
                 let sse_payload = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
@@ -3408,7 +3827,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     "model": state.model_name,
                     "choices": [{
                         "index": 0,
-                        "delta": { "content": piece },
+                        "delta": { "content": delta_slice },
                         "finish_reason": serde_json::Value::Null
                     }]
                 });
@@ -3418,22 +3837,57 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     break;
                 }
                 let _ = stream.flush();
+            } else if last_chunk_time.elapsed() >= Duration::from_millis(1000) {
+                // Periodic SSE keepalive ping while buffering a structured tool call
+                last_chunk_time = Instant::now();
+                let keepalive_payload = json!({
+                    "id": "chatcmpl-versorc-stream",
+                    "object": "chat.completion.chunk",
+                    "created": created_ts,
+                    "model": state.model_name,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": serde_json::Value::Null
+                    }]
+                });
+                if stream
+                    .write_all(format!("data: {}\n\n", keepalive_payload).as_bytes())
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = stream.flush();
             }
+        }
+
+        let utf8_tail = utf8_dec.flush_lossy();
+        if !utf8_tail.is_empty() {
+            stream_text.push_str(&utf8_tail);
+        }
+        if !stop_sequences.is_empty() {
+            let _ = truncate_at_stop_sequence(&mut stream_text, &stop_sequences);
+            emitted_len = emitted_len.min(stream_text.len());
         }
 
         let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
-        // Final chunk: report a validated tool call when the model produced one
-        let tool_call = if tools_active {
-            extract_tool_call_validated_with_options(
-                &stream_text,
-                req.tools.as_deref(),
-                state.allow_implicit_tool_mutations,
-            )
+        let mut tool_calls = if tools_active {
+            let (_clean_prose, parsed) =
+                crate::chat_template::parse_native_assistant_tool_calls(&stream_text, active_tools);
+            parsed
         } else {
-            None
+            Vec::new()
         };
-        let finish_reason = if tool_call.is_some() {
+        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
+            if let Some(legacy_call) =
+                extract_tool_call_validated_with_options(&stream_text, active_tools, true)
+            {
+                tool_calls.push(legacy_call);
+            }
+        }
+
+        let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
         } else if hit_eos {
             "stop"
@@ -3441,8 +3895,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             "length"
         };
 
-        if let Some(call) = tool_call.as_ref() {
-            // 1. Emit the tool_calls delta chunk with finish_reason: null (required by OpenAI / Hermes accumulator)
+        if !tool_calls.is_empty() {
             let tc_chunk = json!({
                 "id": "chatcmpl-versorc-stream",
                 "object": "chat.completion.chunk",
@@ -3450,26 +3903,15 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 "model": state.model_name,
                 "choices": [{
                     "index": 0,
-                    "delta": { "tool_calls": [call] },
+                    "delta": { "tool_calls": tool_calls },
                     "finish_reason": serde_json::Value::Null
                 }]
             });
             let _ = stream.write_all(format!("data: {}\n\n", tc_chunk).as_bytes());
-        } else if tool_mode_active && !tool_buffer.is_empty() {
-            // Flush buffered text if not parsed as tool call:
-            // CRITICAL: NEVER DROP buffered text, even if it started with {"name" !
-            // If tool extraction failed, the model produced prose or unmapped structure.
-            // Swallowing it causes empty responses and client retries/timeout!
-            let rem = tool_buffer.trim();
+        } else if stream_text.len() > emitted_len {
+            // Flush any buffered remainder that was not a valid tool call so zero characters are lost
+            let rem = &stream_text[emitted_len..];
             if !rem.is_empty() {
-                record_agent_pathology(
-                    "EmptyStreamSuppressionAverted",
-                    &state.model_name,
-                    None,
-                    None,
-                    "FlushedAsContent",
-                    rem,
-                );
                 let flush_chunk = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
@@ -3485,6 +3927,20 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             }
         }
 
+        let inter_token_ms = match (first_tok_instant, last_tok_instant) {
+            (Some(t0), Some(t1)) if t1 > t0 => t1.duration_since(t0).as_secs_f64() * 1000.0,
+            _ => 0.0,
+        };
+        let timings = InferenceTimings {
+            prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            completion_tokens: gen_count,
+            prefill_ms: prefill_dur_ms,
+            decode_ms: decode_dur_ms,
+            inter_token_ms,
+            ttft_ms,
+        };
+
         let stop_chunk = json!({
             "id": "chatcmpl-versorc-stream",
             "object": "chat.completion.chunk",
@@ -3495,32 +3951,36 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 "delta": {},
                 "finish_reason": finish_reason
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens.len(),
-                "completion_tokens": gen_count,
-                "total_tokens": prompt_tokens.len() + gen_count
-            }
+            "usage": timings.to_openai_usage_json(),
+            "timings": timings.to_timings_json()
         });
         let _ = stream.write_all(format!("data: {}\n\n", stop_chunk).as_bytes());
         let _ = stream.write_all(b"data: [DONE]\n\n");
         let _ = stream.flush();
 
+        println!(
+            "[SERVER] Turn complete: in={} (cached={}) | prefill={:.1}ms ({:.1} tok/s) | TTFT={:.1}ms | out={} | decode={:.1} tok/s | e2e={:.1} tok/s",
+            timings.prompt_tokens,
+            timings.cached_prompt_tokens,
+            timings.prefill_ms,
+            timings.prefill_tok_s(),
+            timings.ttft_ms,
+            timings.completion_tokens,
+            timings.decode_tok_s(),
+            timings.e2e_tok_s()
+        );
+
         record_inference_audit(
             &state.model_name,
             "/v1/chat/completions",
             true,
-            prompt_tokens.len(),
-            cached_prefix_len,
-            gen_count,
-            prefill_dur_ms,
-            decode_dur_ms,
-            ttft_ms,
+            timings,
             max_gen,
             finish_reason,
             req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
-            tool_call.is_some(),
-            tool_call
-                .as_ref()
+            !tool_calls.is_empty(),
+            tool_calls
+                .first()
                 .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
             params.temperature,
             params.repetition_penalty,
@@ -3532,7 +3992,9 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             prompt_tokens.len(),
             max_gen
         );
-        let mut gen_tokens = Vec::new();
+        let mut gen_count = 0usize;
+        let mut running_text = String::new();
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
         let t_prefill = Instant::now();
         let (mut pos, cached_prefix_len) = match state.backend.prefill_cached(&prompt_tokens) {
             Ok(p) => p,
@@ -3557,11 +4019,12 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
         let t_decode = Instant::now();
-        let mut ttft_ms = 0.0;
+        let mut ttft_ms = prefill_dur_ms;
+        let mut first_tok_instant: Option<Instant> = None;
+        let mut last_tok_instant: Option<Instant> = None;
         let mut hit_eos = false;
 
         for step in 0..max_gen {
-            let t_step = Instant::now();
             let (next_tok, should_stop) = match state.backend.step_generate_constrained(
                 curr_token,
                 pos,
@@ -3574,64 +4037,64 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     send_error_500(
                         &mut stream,
                         "inference_failed",
-                        &format!("decoding failed after {} tokens: {}", gen_tokens.len(), e),
+                        &format!("decoding failed after {} tokens: {}", gen_count, e),
                     );
                     return;
                 }
             };
+            let tok_now = Instant::now();
             if step == 0 {
-                ttft_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+                ttft_ms = prefill_dur_ms + tok_now.duration_since(t_decode).as_secs_f64() * 1000.0;
             }
-            println!(
-                "[SERVER] Step {} generated token {} in {:.2?}",
-                step,
-                next_tok,
-                t_step.elapsed()
-            );
             pos += 1;
-            let piece = state.tokenizer.decode(&[next_tok]);
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = should_stop
                 || state
                     .tokenizer
                     .eos_id
                     .map(|e| e == next_tok)
                     .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>")
-                || piece.contains("<|user|>")
-                || piece.contains("<|end_of_text|>")
-                || piece.contains("<|start_of_role|>");
+                || is_special_stop_piece(&raw_piece);
 
             if is_eos {
                 hit_eos = true;
                 break;
             }
 
-            gen_tokens.push(next_tok);
+            if first_tok_instant.is_none() {
+                first_tok_instant = Some(tok_now);
+            }
+            last_tok_instant = Some(tok_now);
+            gen_count += 1;
             curr_token = next_tok;
 
-            let running_text = state.tokenizer.decode(&gen_tokens);
-            if running_text.contains("\nAvailable functions:")
-                || running_text.contains("Available functions:")
+            let piece = utf8_dec.push_token(&state.tokenizer, next_tok);
+            if !piece.is_empty() {
+                running_text.push_str(&piece);
+            }
+
+            if !stop_sequences.is_empty()
+                && truncate_at_stop_sequence(&mut running_text, &stop_sequences)
             {
                 hit_eos = true;
                 break;
             }
-            if tools_active && crate::agent::has_complete_tool_call(&running_text) {
+            if tools_active && crate::chat_template::has_complete_native_tool_call(&running_text) {
                 hit_eos = true;
                 break;
             }
         }
 
-        let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
-        let mut full_text = state.tokenizer.decode(&gen_tokens);
-        if let Some(cut_idx) = full_text
-            .find("\nAvailable functions:")
-            .or_else(|| full_text.find("Available functions:"))
-        {
-            full_text.truncate(cut_idx);
+        let utf8_tail = utf8_dec.flush_lossy();
+        if !utf8_tail.is_empty() {
+            running_text.push_str(&utf8_tail);
         }
-        let clean_text = full_text
+        if !stop_sequences.is_empty() {
+            let _ = truncate_at_stop_sequence(&mut running_text, &stop_sequences);
+        }
+
+        let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let raw_clean = running_text
             .trim_end_matches("<|endoftext|>")
             .trim_end_matches("<|im_end|>")
             .trim_end_matches("<|user|>")
@@ -3640,31 +4103,49 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             .trim_end_matches("<|end_of_role|>")
             .trim()
             .to_string();
-        let tool_call = if tools_active {
-            extract_tool_call_validated_with_options(
-                &clean_text,
-                req.tools.as_deref(),
-                state.allow_implicit_tool_mutations,
-            )
+
+        let (clean_prose, mut tool_calls) = if tools_active {
+            crate::chat_template::parse_native_assistant_tool_calls(&raw_clean, active_tools)
         } else {
-            None
+            (raw_clean.clone(), Vec::new())
         };
-        let finish_reason = if tool_call.is_some() {
+        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
+            if let Some(legacy_call) =
+                extract_tool_call_validated_with_options(&raw_clean, active_tools, true)
+            {
+                tool_calls.push(legacy_call);
+            }
+        }
+
+        let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
         } else if hit_eos {
             "stop"
         } else {
             "length"
         };
-        let (message, finish_reason_str) = match tool_call.as_ref() {
-            Some(call) => (
-                json!({ "role": "assistant", "content": serde_json::Value::Null, "tool_calls": [call] }),
-                finish_reason,
-            ),
-            None => (
-                json!({ "role": "assistant", "content": clean_text }),
-                finish_reason,
-            ),
+        let message = if !tool_calls.is_empty() {
+            let content_val = if clean_prose.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(clean_prose.clone())
+            };
+            json!({ "role": "assistant", "content": content_val, "tool_calls": tool_calls })
+        } else {
+            json!({ "role": "assistant", "content": raw_clean })
+        };
+        let inter_token_ms = match (first_tok_instant, last_tok_instant) {
+            (Some(t0), Some(t1)) if t1 > t0 => t1.duration_since(t0).as_secs_f64() * 1000.0,
+            _ => 0.0,
+        };
+        let timings = InferenceTimings {
+            prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            completion_tokens: gen_count,
+            prefill_ms: prefill_dur_ms,
+            decode_ms: decode_dur_ms,
+            inter_token_ms,
+            ttft_ms,
         };
         let resp_json = json!({
             "id": "chatcmpl-versorc",
@@ -3674,35 +4155,892 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             "choices": [{
                 "index": 0,
                 "message": message,
-                "finish_reason": finish_reason_str
+                "finish_reason": finish_reason
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens.len(),
-                "completion_tokens": gen_tokens.len(),
-                "total_tokens": prompt_tokens.len() + gen_tokens.len()
-            }
+            "usage": timings.to_openai_usage_json(),
+            "timings": timings.to_timings_json()
         });
+
+        println!(
+            "[SERVER] Turn complete: in={} (cached={}) | prefill={:.1}ms ({:.1} tok/s) | TTFT={:.1}ms | out={} | decode={:.1} tok/s | e2e={:.1} tok/s",
+            timings.prompt_tokens,
+            timings.cached_prompt_tokens,
+            timings.prefill_ms,
+            timings.prefill_tok_s(),
+            timings.ttft_ms,
+            timings.completion_tokens,
+            timings.decode_tok_s(),
+            timings.e2e_tok_s()
+        );
 
         record_inference_audit(
             &state.model_name,
             "/v1/chat/completions",
             false,
-            prompt_tokens.len(),
-            cached_prefix_len,
-            gen_tokens.len(),
-            prefill_dur_ms,
-            decode_dur_ms,
-            ttft_ms,
+            timings,
             max_gen,
             finish_reason,
             req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
-            tool_call.is_some(),
-            tool_call
-                .as_ref()
+            !tool_calls.is_empty(),
+            tool_calls
+                .first()
                 .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
             params.temperature,
             params.repetition_penalty,
-            &clean_text,
+            &raw_clean,
+        );
+
+        send_json_response(&mut stream, 200, &resp_json, false);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct AnthropicToolDef {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    input_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessage {
+    role: String,
+    content: serde_json::Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize)]
+struct AnthropicMessagesRequest {
+    model: Option<String>,
+    #[serde(default)]
+    system: Option<serde_json::Value>,
+    #[serde(default)]
+    messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    tools: Option<Vec<AnthropicToolDef>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+fn flatten_anthropic_text_value(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(arr) => {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    parts.push(t.to_string());
+                } else if let Some(s) = item.as_str() {
+                    parts.push(s.to_string());
+                }
+            }
+            parts.join("\n")
+        }
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Translates an Anthropic `/v1/messages` payload (`system` blocks, `tool_use`, `tool_result`,
+/// `tools`, `tool_choice`) into canonical `ChatMessage` + OpenAI `ToolDef` / `tool_choice`
+/// so Anthropic harnesses (Claude Code, Cline, Roo Code, OpenCode) inherit VersorC's KV Prefix
+/// Pool, native chat templates, and `llguidance` grammar engine with zero duplication.
+fn convert_anthropic_request(
+    req: &AnthropicMessagesRequest,
+) -> (Vec<ChatMessage>, Option<Vec<ToolDef>>, Option<serde_json::Value>) {
+    let mut chat_msgs: Vec<ChatMessage> = Vec::new();
+
+    if let Some(ref sys) = req.system {
+        let sys_txt = flatten_anthropic_text_value(sys);
+        if !sys_txt.trim().is_empty() {
+            chat_msgs.push(ChatMessage::text("system", sys_txt));
+        }
+    }
+
+    for msg in &req.messages {
+        match &msg.content {
+            serde_json::Value::String(s) => {
+                chat_msgs.push(ChatMessage::text(&msg.role, s));
+            }
+            serde_json::Value::Array(blocks) => {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut assistant_calls: Vec<serde_json::Value> = Vec::new();
+                let mut tool_results: Vec<ChatMessage> = Vec::new();
+
+                for block in blocks {
+                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push(t.to_string());
+                            }
+                        }
+                        "tool_use" => {
+                            let id = block
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("toolu_0");
+                            let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let input_str = block
+                                .get("input")
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_string());
+                            if !name.is_empty() {
+                                assistant_calls.push(json!({
+                                    "index": assistant_calls.len(),
+                                    "id": id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": name,
+                                        "arguments": input_str
+                                    }
+                                }));
+                            }
+                        }
+                        "tool_result" => {
+                            let call_id = block
+                                .get("tool_use_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            let content_str = block
+                                .get("content")
+                                .map(flatten_anthropic_text_value)
+                                .unwrap_or_default();
+                            tool_results.push(ChatMessage {
+                                role: "tool".to_string(),
+                                content: Some(serde_json::Value::String(content_str)),
+                                tool_calls: None,
+                                tool_call_id: call_id,
+                                name: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Emit tool results before any trailing user text in the same user turn
+                for tr in tool_results {
+                    chat_msgs.push(tr);
+                }
+
+                if !text_parts.is_empty() || !assistant_calls.is_empty() {
+                    let text_joined = text_parts.join("\n");
+                    chat_msgs.push(ChatMessage {
+                        role: msg.role.clone(),
+                        content: if text_joined.is_empty() && !assistant_calls.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::Value::String(text_joined))
+                        },
+                        tool_calls: if assistant_calls.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::Value::Array(assistant_calls))
+                        },
+                        tool_call_id: None,
+                        name: None,
+                    });
+                }
+            }
+            other => {
+                chat_msgs.push(ChatMessage::text(&msg.role, other.to_string()));
+            }
+        }
+    }
+
+    let openai_tools = req.tools.as_ref().map(|ts| {
+        ts.iter()
+            .map(|t| ToolDef {
+                r#type: Some("function".to_string()),
+                function: FunctionDef {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: t.input_schema.clone(),
+                },
+            })
+            .collect::<Vec<_>>()
+    });
+
+    let openai_tool_choice = req.tool_choice.as_ref().and_then(|tc| {
+        let kind = tc.get("type").and_then(|v| v.as_str())?;
+        match kind {
+            "none" => Some(json!("none")),
+            "auto" => Some(json!("auto")),
+            "any" => Some(json!("required")),
+            "tool" => tc
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| json!({ "type": "function", "function": { "name": n } })),
+            _ => None,
+        }
+    });
+
+    (chat_msgs, openai_tools, openai_tool_choice)
+}
+
+fn openai_tool_call_to_anthropic_block(tc: &serde_json::Value, idx: usize) -> serde_json::Value {
+    let raw_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = if raw_id.starts_with("toolu_") {
+        raw_id.to_string()
+    } else if raw_id.is_empty() {
+        format!("toolu_versorc_{}", idx)
+    } else {
+        format!("toolu_{}", raw_id)
+    };
+    let name = tc
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let args_val = tc
+        .get("function")
+        .and_then(|f| f.get("arguments"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .unwrap_or_else(|| json!({}));
+    json!({
+        "type": "tool_use",
+        "id": id,
+        "name": name,
+        "input": args_val
+    })
+}
+
+fn send_anthropic_sse(stream: &mut TcpStream, event: &str, data: &serde_json::Value) -> bool {
+    let frame = format!("event: {}\ndata: {}\n\n", event, data);
+    stream.write_all(frame.as_bytes()).is_ok()
+}
+
+fn handle_anthropic_count_tokens(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    req: AnthropicMessagesRequest,
+) {
+    let (chat_msgs, openai_tools, openai_tool_choice) = convert_anthropic_request(&req);
+    let tools_disabled = openai_tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    let active_tools = openai_tools
+        .as_deref()
+        .filter(|t| !t.is_empty() && !tools_disabled);
+    let formatted = format_chat_prompt_with_tools(
+        &state.tokenizer,
+        &state.model_name,
+        &chat_msgs,
+        active_tools,
+        None,
+    );
+    let tokens = state.tokenizer.encode(&formatted);
+    send_json_response(
+        &mut stream,
+        200,
+        &json!({ "input_tokens": tokens.len() }),
+        false,
+    );
+}
+
+fn handle_anthropic_messages(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    req: AnthropicMessagesRequest,
+) {
+    let stream_mode = req.stream.unwrap_or(false);
+    let (chat_msgs, openai_tools, openai_tool_choice) = convert_anthropic_request(&req);
+    let tools_disabled = openai_tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    let active_tools: Option<&[ToolDef]> = openai_tools
+        .as_deref()
+        .filter(|t| !t.is_empty() && !tools_disabled);
+    let tools_active = active_tools.is_some();
+    let stop_sequences: Vec<String> = req
+        .stop_sequences
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let is_granite = state.model_name.to_lowercase().contains("granite")
+        || state
+            .tokenizer
+            .token_to_id
+            .contains_key("<|start_of_role|>");
+    let is_olmoe =
+        state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
+    let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
+    let requested_max_gen = req.max_tokens.unwrap_or(2048).min(4096);
+    let max_ctx = state.backend.max_ctx();
+
+    let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
+        &state.tokenizer,
+        &state.model_name,
+        Some(&chat_msgs),
+        None,
+        active_tools,
+        max_ctx,
+        requested_max_gen,
+    ) {
+        Ok(res) => res,
+        Err(ctx_err) => {
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": format!(
+                            "prompt is too long: {} tokens > {} maximum",
+                            ctx_err.prompt_tokens, ctx_err.max_ctx
+                        )
+                    }
+                }),
+                false,
+            );
+            return;
+        }
+    };
+
+    let params = SamplingParams {
+        temperature: req.temperature.unwrap_or(default_temp),
+        top_p: req.top_p.unwrap_or(0.9),
+        repetition_penalty: 1.1,
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
+    };
+    let created_ts = crate::model_meta::now_unix_secs();
+    let msg_id = format!("msg_versorc_{}", created_ts);
+
+    let synthetic_openai_req = OpenAIChatRequest {
+        model: req.model.clone(),
+        tools: openai_tools.clone(),
+        tool_choice: openai_tool_choice.clone(),
+        response_format: None,
+        messages: None,
+        prompt: None,
+        stream: Some(stream_mode),
+        temperature: req.temperature,
+        top_p: req.top_p,
+        max_tokens: req.max_tokens,
+        max_completion_tokens: None,
+        stop: None,
+        frequency_penalty: None,
+        presence_penalty: None,
+    };
+    let mut grammar_constraint = state
+        .grammar_engine
+        .as_ref()
+        .and_then(|engine| build_grammar_constraint(engine, &synthetic_openai_req, tools_disabled));
+
+    let _infer_guard = state
+        .infer_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if stream_mode {
+        let headers = "HTTP/1.1 200 OK\r\n\
+            Content-Type: text/event-stream\r\n\
+            Cache-Control: no-cache\r\n\
+            Connection: keep-alive\r\n\
+            Access-Control-Allow-Origin: *\r\n\
+            Access-Control-Allow-Methods: GET, POST, OPTIONS, HEAD\r\n\
+            Access-Control-Allow-Headers: *\r\n\r\n";
+        if stream.write_all(headers.as_bytes()).is_err() {
+            return;
+        }
+
+        let t_prefill = Instant::now();
+        let (mut pos, cached_prefix_len) =
+            match state.backend.prefill_cached_with_progress(&prompt_tokens, |_, _| true) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "error",
+                        &json!({"type": "error", "error": {"type": "api_error", "message": format!("prefill failed: {}", e)}}),
+                    );
+                    let _ = stream.flush();
+                    return;
+                }
+            };
+        let prefill_dur_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let uncached_input = prompt_tokens.len().saturating_sub(cached_prefix_len);
+
+        let msg_start = json!({
+            "type": "message_start",
+            "message": {
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": state.model_name,
+                "content": [],
+                "stop_reason": serde_json::Value::Null,
+                "stop_sequence": serde_json::Value::Null,
+                "usage": {
+                    "input_tokens": uncached_input,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": cached_prefix_len,
+                    "output_tokens": 0
+                }
+            }
+        });
+        if !send_anthropic_sse(&mut stream, "message_start", &msg_start) {
+            return;
+        }
+        let _ = stream.flush();
+
+        let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
+        let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
+        let mut stream_text = String::new();
+        let mut emitted_len = 0usize;
+        let mut text_block_started = false;
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
+        let mut gen_count = 0usize;
+        let mut hit_eos = false;
+        let mut hit_stop_seq: Option<String> = None;
+        let t_decode = Instant::now();
+        let mut ttft_ms = prefill_dur_ms;
+        let mut first_tok_instant: Option<Instant> = None;
+        let mut last_tok_instant: Option<Instant> = None;
+
+        for step in 0..max_gen {
+            let (next_tok, should_stop) = match state.backend.step_generate_constrained(
+                curr_token,
+                pos,
+                &params,
+                rng.next_f32(),
+                grammar_constraint.as_mut(),
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "error",
+                        &json!({"type": "error", "error": {"type": "api_error", "message": format!("decode failed: {}", e)}}),
+                    );
+                    let _ = stream.flush();
+                    return;
+                }
+            };
+            let tok_now = Instant::now();
+            if step == 0 {
+                ttft_ms = prefill_dur_ms + tok_now.duration_since(t_decode).as_secs_f64() * 1000.0;
+            }
+            pos += 1;
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
+            let is_eos = should_stop
+                || state
+                    .tokenizer
+                    .eos_id
+                    .map(|e| e == next_tok)
+                    .unwrap_or(false)
+                || is_special_stop_piece(&raw_piece);
+            if is_eos {
+                hit_eos = true;
+                break;
+            }
+            if first_tok_instant.is_none() {
+                first_tok_instant = Some(tok_now);
+            }
+            last_tok_instant = Some(tok_now);
+            gen_count += 1;
+            curr_token = next_tok;
+
+            let piece = utf8_dec.push_token(&state.tokenizer, next_tok);
+            if !piece.is_empty() {
+                stream_text.push_str(&piece);
+            }
+
+            if !stop_sequences.is_empty() {
+                if let Some(matched_seq) = stop_sequences.iter().find(|s| stream_text.ends_with(s.as_str())) {
+                    hit_stop_seq = Some(matched_seq.clone());
+                    let _ = truncate_at_stop_sequence(&mut stream_text, &stop_sequences);
+                    emitted_len = emitted_len.min(stream_text.len());
+                    hit_eos = true;
+                    break;
+                }
+            }
+
+            if tools_active && crate::chat_template::has_complete_native_tool_call(&stream_text) {
+                hit_eos = true;
+                break;
+            }
+
+            let mut safe_end = if tools_active {
+                crate::chat_template::safe_stream_prefix_len(&stream_text, emitted_len)
+            } else {
+                stream_text.len()
+            };
+            if !stop_sequences.is_empty() {
+                let max_stop = stop_sequences.iter().map(|s| s.len()).max().unwrap_or(0);
+                let hold = max_stop.saturating_sub(1);
+                safe_end = safe_end.min(stream_text.len().saturating_sub(hold));
+            }
+            while safe_end > emitted_len && !stream_text.is_char_boundary(safe_end) {
+                safe_end -= 1;
+            }
+            if safe_end > emitted_len {
+                let delta = &stream_text[emitted_len..safe_end];
+                emitted_len = safe_end;
+                if !text_block_started {
+                    text_block_started = true;
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "content_block_start",
+                        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    );
+                }
+                if !send_anthropic_sse(
+                    &mut stream,
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}}),
+                ) {
+                    return;
+                }
+                let _ = stream.flush();
+            }
+        }
+
+        let tail = utf8_dec.flush_lossy();
+        if !tail.is_empty() {
+            stream_text.push_str(&tail);
+        }
+        if !stop_sequences.is_empty() {
+            let _ = truncate_at_stop_sequence(&mut stream_text, &stop_sequences);
+            emitted_len = emitted_len.min(stream_text.len());
+        }
+        let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+
+        let mut tool_calls = if tools_active {
+            crate::chat_template::parse_native_assistant_tool_calls(&stream_text, active_tools).1
+        } else {
+            Vec::new()
+        };
+        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
+            if let Some(legacy) =
+                extract_tool_call_validated_with_options(&stream_text, active_tools, true)
+            {
+                tool_calls.push(legacy);
+            }
+        }
+
+        if tool_calls.is_empty() && stream_text.len() > emitted_len {
+            let rem = &stream_text[emitted_len..];
+            if !rem.is_empty() {
+                if !text_block_started {
+                    text_block_started = true;
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "content_block_start",
+                        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    );
+                }
+                let _ = send_anthropic_sse(
+                    &mut stream,
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": rem}}),
+                );
+            }
+        }
+
+        let mut next_block_idx = 0usize;
+        if text_block_started {
+            let _ = send_anthropic_sse(
+                &mut stream,
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": 0}),
+            );
+            next_block_idx = 1;
+        }
+
+        for (i, tc) in tool_calls.iter().enumerate() {
+            let blk = openai_tool_call_to_anthropic_block(tc, i);
+            let idx = next_block_idx + i;
+            let partial_json = blk["input"].to_string();
+            let _ = send_anthropic_sse(
+                &mut stream,
+                "content_block_start",
+                &json!({
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": blk["id"],
+                        "name": blk["name"],
+                        "input": {}
+                    }
+                }),
+            );
+            let _ = send_anthropic_sse(
+                &mut stream,
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": partial_json
+                    }
+                }),
+            );
+            let _ = send_anthropic_sse(
+                &mut stream,
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": idx}),
+            );
+        }
+
+        let stop_reason = if !tool_calls.is_empty() {
+            "tool_use"
+        } else if hit_stop_seq.is_some() {
+            "stop_sequence"
+        } else if hit_eos {
+            "end_turn"
+        } else {
+            "max_tokens"
+        };
+
+        let inter_token_ms = match (first_tok_instant, last_tok_instant) {
+            (Some(t0), Some(t1)) if t1 > t0 => t1.duration_since(t0).as_secs_f64() * 1000.0,
+            _ => 0.0,
+        };
+        let timings = InferenceTimings {
+            prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            completion_tokens: gen_count,
+            prefill_ms: prefill_dur_ms,
+            decode_ms: decode_dur_ms,
+            inter_token_ms,
+            ttft_ms,
+        };
+
+        let _ = send_anthropic_sse(
+            &mut stream,
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": stop_reason,
+                    "stop_sequence": hit_stop_seq
+                },
+                "usage": {
+                    "output_tokens": gen_count,
+                    "cache_read_input_tokens": cached_prefix_len
+                },
+                "timings": timings.to_timings_json()
+            }),
+        );
+        let _ = send_anthropic_sse(&mut stream, "message_stop", &json!({"type": "message_stop"}));
+        let _ = stream.flush();
+
+        record_inference_audit(
+            &state.model_name,
+            "/v1/messages",
+            true,
+            timings,
+            max_gen,
+            stop_reason,
+            openai_tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            !tool_calls.is_empty(),
+            tool_calls
+                .first()
+                .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
+            params.temperature,
+            params.repetition_penalty,
+            &stream_text,
+        );
+    } else {
+        let t_prefill = Instant::now();
+        let (mut pos, cached_prefix_len) = match state.backend.prefill_cached(&prompt_tokens) {
+            Ok(p) => p,
+            Err(e) => {
+                send_json_response(
+                    &mut stream,
+                    500,
+                    &json!({"type": "error", "error": {"type": "api_error", "message": format!("prefill failed: {}", e)}}),
+                    false,
+                );
+                return;
+            }
+        };
+        let prefill_dur_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+        let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
+        let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
+        let mut running_text = String::new();
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
+        let mut gen_count = 0usize;
+        let mut hit_eos = false;
+        let mut hit_stop_seq: Option<String> = None;
+        let t_decode = Instant::now();
+        let mut ttft_ms = prefill_dur_ms;
+        let mut first_tok_instant: Option<Instant> = None;
+        let mut last_tok_instant: Option<Instant> = None;
+
+        for step in 0..max_gen {
+            let (next_tok, should_stop) = match state.backend.step_generate_constrained(
+                curr_token,
+                pos,
+                &params,
+                rng.next_f32(),
+                grammar_constraint.as_mut(),
+            ) {
+                Ok(res) => res,
+                Err(e) => {
+                    send_json_response(
+                        &mut stream,
+                        500,
+                        &json!({"type": "error", "error": {"type": "api_error", "message": format!("decode failed: {}", e)}}),
+                        false,
+                    );
+                    return;
+                }
+            };
+            let tok_now = Instant::now();
+            if step == 0 {
+                ttft_ms = prefill_dur_ms + tok_now.duration_since(t_decode).as_secs_f64() * 1000.0;
+            }
+            pos += 1;
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
+            let is_eos = should_stop
+                || state
+                    .tokenizer
+                    .eos_id
+                    .map(|e| e == next_tok)
+                    .unwrap_or(false)
+                || is_special_stop_piece(&raw_piece);
+            if is_eos {
+                hit_eos = true;
+                break;
+            }
+            if first_tok_instant.is_none() {
+                first_tok_instant = Some(tok_now);
+            }
+            last_tok_instant = Some(tok_now);
+            gen_count += 1;
+            curr_token = next_tok;
+
+            let piece = utf8_dec.push_token(&state.tokenizer, next_tok);
+            if !piece.is_empty() {
+                running_text.push_str(&piece);
+            }
+            if !stop_sequences.is_empty() {
+                if let Some(matched_seq) = stop_sequences.iter().find(|s| running_text.ends_with(s.as_str())) {
+                    hit_stop_seq = Some(matched_seq.clone());
+                    let _ = truncate_at_stop_sequence(&mut running_text, &stop_sequences);
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if tools_active && crate::chat_template::has_complete_native_tool_call(&running_text) {
+                hit_eos = true;
+                break;
+            }
+        }
+        let tail = utf8_dec.flush_lossy();
+        if !tail.is_empty() {
+            running_text.push_str(&tail);
+        }
+        let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let raw_clean = running_text
+            .trim_end_matches("<|endoftext|>")
+            .trim_end_matches("<|end_of_text|>")
+            .trim_end_matches("<|im_end|>")
+            .trim()
+            .to_string();
+
+        let (clean_prose, mut tool_calls) = if tools_active {
+            crate::chat_template::parse_native_assistant_tool_calls(&raw_clean, active_tools)
+        } else {
+            (raw_clean.clone(), Vec::new())
+        };
+        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
+            if let Some(legacy) =
+                extract_tool_call_validated_with_options(&raw_clean, active_tools, true)
+            {
+                tool_calls.push(legacy);
+            }
+        }
+
+        let mut content_blocks: Vec<serde_json::Value> = Vec::new();
+        if !clean_prose.is_empty() || tool_calls.is_empty() {
+            content_blocks.push(json!({ "type": "text", "text": clean_prose }));
+        }
+        for (i, tc) in tool_calls.iter().enumerate() {
+            content_blocks.push(openai_tool_call_to_anthropic_block(tc, i));
+        }
+
+        let stop_reason = if !tool_calls.is_empty() {
+            "tool_use"
+        } else if hit_stop_seq.is_some() {
+            "stop_sequence"
+        } else if hit_eos {
+            "end_turn"
+        } else {
+            "max_tokens"
+        };
+
+        let inter_token_ms = match (first_tok_instant, last_tok_instant) {
+            (Some(t0), Some(t1)) if t1 > t0 => t1.duration_since(t0).as_secs_f64() * 1000.0,
+            _ => 0.0,
+        };
+        let timings = InferenceTimings {
+            prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_prefix_len,
+            completion_tokens: gen_count,
+            prefill_ms: prefill_dur_ms,
+            decode_ms: decode_dur_ms,
+            inter_token_ms,
+            ttft_ms,
+        };
+        let uncached_input = prompt_tokens.len().saturating_sub(cached_prefix_len);
+
+        let resp_json = json!({
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": state.model_name,
+            "content": content_blocks,
+            "stop_reason": stop_reason,
+            "stop_sequence": hit_stop_seq,
+            "usage": {
+                "input_tokens": uncached_input,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": cached_prefix_len,
+                "output_tokens": gen_count
+            },
+            "timings": timings.to_timings_json()
+        });
+
+        record_inference_audit(
+            &state.model_name,
+            "/v1/messages",
+            false,
+            timings,
+            max_gen,
+            stop_reason,
+            openai_tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            !tool_calls.is_empty(),
+            tool_calls
+                .first()
+                .and_then(|c| c["function"]["name"].as_str().map(|s| s.to_string())),
+            params.temperature,
+            params.repetition_penalty,
+            &raw_clean,
         );
 
         send_json_response(&mut stream, 200, &resp_json, false);
@@ -3721,14 +5059,32 @@ fn handle_openai_completions(
     } else {
         state.tokenizer.encode(&prompt_text)
     };
-    let max_gen = req.max_tokens.unwrap_or(64).min(512);
+    let max_ctx = state.backend.max_ctx();
+    if prompt_tokens.len() >= max_ctx {
+        send_context_length_exceeded_openai(
+            &mut stream,
+            &ContextLengthExceeded {
+                prompt_tokens: prompt_tokens.len(),
+                max_ctx,
+            },
+            "prompt",
+        );
+        return;
+    }
+    let requested_max_gen = req.max_tokens.unwrap_or(64).min(512);
+    let max_gen = requested_max_gen
+        .min(max_ctx.saturating_sub(prompt_tokens.len()))
+        .max(1);
     let params = SamplingParams::new(
         req.temperature.unwrap_or(0.2),
         req.top_p.unwrap_or(0.95),
         1.05,
     );
 
-    let _infer_guard = state.infer_lock.lock().unwrap();
+    let _infer_guard = state
+        .infer_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let created_ts = crate::model_meta::now_unix_secs();
     let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
 
@@ -3746,9 +5102,24 @@ fn handle_openai_completions(
 
         let (mut pos, _cached_prefix) = match state.backend.prefill_cached(&prompt_tokens) {
             Ok(p) => p,
-            Err(_) => return,
+            Err(e) => {
+                let payload = json!({
+                    "error": {
+                        "message": format!("prefill failed: {}", e),
+                        "type": "server_error",
+                        "code": "inference_failed"
+                    }
+                });
+                let _ = stream.write_all(format!("data: {}\n\n", payload).as_bytes());
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+                return;
+            }
         };
         let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
+        let stop_sequences = extract_stop_sequences(&req.stop);
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
+        let mut running_text = String::new();
 
         for compl_i in 0..max_gen {
             let next_tok =
@@ -3761,14 +5132,48 @@ fn handle_openai_completions(
                 };
             pos += 1;
 
-            let piece = state.tokenizer.decode(&[next_tok]);
-            let is_eos = state
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
+            let mut is_eos = state
                 .tokenizer
                 .eos_id
                 .map(|e| e == next_tok)
                 .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>");
+                || is_special_stop_piece(&raw_piece);
+
+            let mut send_piece = if is_eos {
+                utf8_dec.flush_lossy()
+            } else {
+                utf8_dec.push_token(&state.tokenizer, next_tok)
+            };
+
+            if !send_piece.is_empty() {
+                running_text.push_str(&send_piece);
+                if !stop_sequences.is_empty()
+                    && truncate_at_stop_sequence(&mut running_text, &stop_sequences)
+                {
+                    is_eos = true;
+                    send_piece.clear();
+                }
+            }
+
+            let is_done = is_eos || compl_i + 1 == max_gen;
+            if is_done && !is_eos {
+                let tail = utf8_dec.flush_lossy();
+                send_piece.push_str(&tail);
+            }
+
+            if send_piece.is_empty() && !is_done {
+                curr_token = next_tok;
+                continue;
+            }
+
+            let finish_reason = if is_eos {
+                serde_json::Value::String("stop".to_string())
+            } else if is_done {
+                serde_json::Value::String("length".to_string())
+            } else {
+                serde_json::Value::Null
+            };
 
             let chunk_json = json!({
                 "id": "cmpl-versorc-stream",
@@ -3776,10 +5181,10 @@ fn handle_openai_completions(
                 "created": created_ts,
                 "model": state.model_name,
                 "choices": [{
-                    "text": piece,
+                    "text": send_piece,
                     "index": 0,
                     "logprobs": serde_json::Value::Null,
-                    "finish_reason": if is_eos || compl_i + 1 == max_gen { serde_json::Value::String("stop".to_string()) } else { serde_json::Value::Null }
+                    "finish_reason": finish_reason
                 }]
             });
 
@@ -3789,7 +5194,7 @@ fn handle_openai_completions(
             }
             let _ = stream.flush();
 
-            if is_eos {
+            if is_done {
                 break;
             }
             curr_token = next_tok;
@@ -3799,6 +5204,7 @@ fn handle_openai_completions(
     } else {
         println!("[SERVER] handle_openai_completions (non-streaming): prompt_tokens count={}, max_gen={}", prompt_tokens.len(), max_gen);
         let mut gen_tokens = Vec::new();
+        let stop_sequences = extract_stop_sequences(&req.stop);
         let t_prefill = Instant::now();
         let (mut pos, _cached_prefix) = match state.backend.prefill_cached(&prompt_tokens) {
             Ok(p) => p,
@@ -3817,9 +5223,9 @@ fn handle_openai_completions(
             pos
         );
         let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
+        let mut hit_eos = false;
 
-        for step in 0..max_gen {
-            let t_step = Instant::now();
+        for _ in 0..max_gen {
             let next_tok =
                 match state
                     .backend
@@ -3835,30 +5241,27 @@ fn handle_openai_completions(
                         return;
                     }
                 };
-            println!(
-                "[SERVER] Step {} generated token {} in {:.2?}",
-                step,
-                next_tok,
-                t_step.elapsed()
-            );
             pos += 1;
-            let piece = state.tokenizer.decode(&[next_tok]);
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = state
                 .tokenizer
                 .eos_id
                 .map(|e| e == next_tok)
                 .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>");
+                || is_special_stop_piece(&raw_piece);
+            if is_eos {
+                hit_eos = true;
+                break;
+            }
 
             gen_tokens.push(next_tok);
             curr_token = next_tok;
-            if is_eos {
-                break;
-            }
         }
 
-        let full_text = state.tokenizer.decode(&gen_tokens);
+        let mut full_text = state.tokenizer.decode(&gen_tokens);
+        if !stop_sequences.is_empty() && truncate_at_stop_sequence(&mut full_text, &stop_sequences) {
+            hit_eos = true;
+        }
         let resp_json = json!({
             "id": "cmpl-versorc",
             "object": "text_completion",
@@ -3868,7 +5271,7 @@ fn handle_openai_completions(
                 "text": full_text,
                 "index": 0,
                 "logprobs": serde_json::Value::Null,
-                "finish_reason": "stop"
+                "finish_reason": if hit_eos { "stop" } else { "length" }
             }],
             "usage": {
                 "prompt_tokens": prompt_tokens.len(),
@@ -3892,7 +5295,7 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
     let is_olmoe =
         state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
-    let max_gen = req
+    let requested_max_gen = req
         .options
         .as_ref()
         .and_then(|o| o.get("num_predict"))
@@ -3900,25 +5303,56 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
         .map(|n| n as usize)
         .unwrap_or(2048)
         .min(4096);
-    let max_safe_budget = state.backend.max_ctx().saturating_sub(max_gen).max(512);
-    let prompt_tokens = extract_chat_tokens(
+    let max_ctx = state.backend.max_ctx();
+    let active_tools: Option<&[ToolDef]> = req.tools.as_deref().filter(|t| !t.is_empty());
+    let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
         &state.tokenizer,
         &state.model_name,
         req.messages.as_deref(),
         req.prompt.as_deref(),
-        None,
-        max_safe_budget,
-    );
+        active_tools,
+        max_ctx,
+        requested_max_gen,
+    ) {
+        Ok(res) => res,
+        Err(ctx_err) => {
+            send_json_response(
+                &mut stream,
+                400,
+                &json!({
+                    "error": format!(
+                        "context_length_exceeded: prompt length ({} tokens) exceeds maximum context length ({} tokens)",
+                        ctx_err.prompt_tokens, ctx_err.max_ctx
+                    )
+                }),
+                false,
+            );
+            return;
+        }
+    };
 
     let params = SamplingParams::new(default_temp, 0.9, 1.1);
 
-    let _infer_guard = state.infer_lock.lock().unwrap();
+    let _infer_guard = state
+        .infer_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut rng = versorc_runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
 
-    let (mut pos, _cached_prefix) = match state.backend.prefill_cached(&prompt_tokens) {
+    let t_prefill = Instant::now();
+    let (mut pos, cached_prefix) = match state.backend.prefill_cached(&prompt_tokens) {
         Ok(p) => p,
-        Err(_) => return,
+        Err(e) => {
+            send_error_500(
+                &mut stream,
+                "inference_failed",
+                &format!("prefill failed while processing the prompt: {}", e),
+            );
+            return;
+        }
     };
+    let prefill_ns = t_prefill.elapsed().as_nanos() as u64;
+    let prompt_eval_count = prompt_tokens.len().saturating_sub(cached_prefix).max(1);
     let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
 
     if stream_mode {
@@ -3932,6 +5366,9 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             return;
         }
 
+        let mut utf8_dec = versorc_runtime::Utf8StreamDecoder::new();
+        let t_decode = Instant::now();
+        let mut eval_count = 0usize;
         for i in 0..max_gen {
             let next_tok =
                 match state
@@ -3943,28 +5380,62 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
                 };
             pos += 1;
 
-            let piece = state.tokenizer.decode(&[next_tok]);
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = state
                 .tokenizer
                 .eos_id
                 .map(|e| e == next_tok)
                 .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>");
+                || is_special_stop_piece(&raw_piece);
+            if !is_eos {
+                eval_count += 1;
+            }
             let is_done = is_eos || (i + 1 == max_gen);
-            let send_piece = if is_eos { "" } else { &piece };
+            let mut send_piece = if is_eos {
+                utf8_dec.flush_lossy()
+            } else {
+                utf8_dec.push_token(&state.tokenizer, next_tok)
+            };
+            if is_done && !is_eos {
+                let tail = utf8_dec.flush_lossy();
+                send_piece.push_str(&tail);
+            }
+            if send_piece.is_empty() && !is_done {
+                curr_token = next_tok;
+                continue;
+            }
 
-            let chunk = json!({
-                "model": state.model_name,
-                "created_at": created_at_iso,
-                "message": {
-                    "role": "assistant",
-                    "content": send_piece
-                },
-                "response": send_piece,
-                "done": is_done,
-                "done_reason": if is_done { serde_json::Value::String("stop".to_string()) } else { serde_json::Value::Null }
-            });
+            let chunk = if is_done {
+                let eval_ns = t_decode.elapsed().as_nanos() as u64;
+                json!({
+                    "model": state.model_name,
+                    "created_at": created_at_iso,
+                    "message": {
+                        "role": "assistant",
+                        "content": send_piece
+                    },
+                    "response": send_piece,
+                    "done": true,
+                    "done_reason": if is_eos { "stop" } else { "length" },
+                    "total_duration": prefill_ns.saturating_add(eval_ns),
+                    "prompt_eval_count": prompt_eval_count,
+                    "prompt_eval_duration": prefill_ns,
+                    "eval_count": eval_count,
+                    "eval_duration": eval_ns
+                })
+            } else {
+                json!({
+                    "model": state.model_name,
+                    "created_at": created_at_iso,
+                    "message": {
+                        "role": "assistant",
+                        "content": send_piece
+                    },
+                    "response": send_piece,
+                    "done": false,
+                    "done_reason": serde_json::Value::Null
+                })
+            };
 
             let chunk_line = format!("{}\n", chunk);
             if stream.write_all(chunk_line.as_bytes()).is_err() {
@@ -3979,6 +5450,8 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
         }
     } else {
         let mut gen_tokens = Vec::new();
+        let t_decode = Instant::now();
+        let mut hit_eos = false;
         for _ in 0..max_gen {
             let next_tok =
                 match state
@@ -3990,20 +5463,21 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
                 };
             pos += 1;
 
-            let piece = state.tokenizer.decode(&[next_tok]);
+            let raw_piece = state.tokenizer.decode(&[next_tok]);
             let is_eos = state
                 .tokenizer
                 .eos_id
                 .map(|e| e == next_tok)
                 .unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>");
+                || is_special_stop_piece(&raw_piece);
             if is_eos {
+                hit_eos = true;
                 break;
             }
             gen_tokens.push(next_tok);
             curr_token = next_tok;
         }
+        let eval_ns = t_decode.elapsed().as_nanos() as u64;
         let full_text = state.tokenizer.decode(&gen_tokens);
         let clean_text = full_text
             .trim_end_matches("<|endoftext|>")
@@ -4023,9 +5497,12 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             },
             "response": clean_text,
             "done": true,
-            "done_reason": "stop",
-            "prompt_eval_count": prompt_tokens.len(),
-            "eval_count": gen_tokens.len()
+            "done_reason": if hit_eos { "stop" } else { "length" },
+            "total_duration": prefill_ns.saturating_add(eval_ns),
+            "prompt_eval_count": prompt_eval_count,
+            "prompt_eval_duration": prefill_ns,
+            "eval_count": gen_tokens.len(),
+            "eval_duration": eval_ns
         });
         send_json_response(&mut stream, 200, &resp_json, false);
     }
@@ -4255,7 +5732,7 @@ mod tools_tests {
 
         // 6. Safe default disables implicit Markdown-to-write_file mutations;
         //    explicit opt-in (`allow_implicit_mutations = true`) preserves opt-in recovery.
-        let md_python = "Aquí te muestro cómo crear un archivo llamado count_cards_in_live_Poker.py con el siguiente código:\n```python\nimport os\ndef count(): pass\n```";
+        let md_python = "Here is how you can create a file named count_cards_in_live_Poker.py with the following code:\n```python\nimport os\ndef count(): pass\n```";
         assert!(
             extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none(),
             "Safe default must not turn markdown code blocks into implicit write_file calls"
@@ -4293,17 +5770,199 @@ mod tools_tests {
         assert!(g_args["content"].as_str().unwrap().contains("fn main()"));
 
         // 8. Hallucinated "calculate_zodiac" with "file_path" key and prose preamble recovered to write_file
-        let zodiac_call = "To generate a program for calculating the zodiac signs of each month automatically, you can use Hermes' terminal function. Here's how to do it in one JSON object:\njson\n{\n  \"name\": \"calculate_zodiac\",\n  \"arguments\": {\n    \"file_path\": \"/workspace/prueba/main.py\",\n    \"content\": \"# code\\nprint(f'{datetime.now().strftime(\\\"%B %d\\\")} is a {get_zodiac_sign()}')\"\n  }\n}";
+        let zodiac_call = "To generate a program for calculating the zodiac signs of each month automatically, you can use Hermes' terminal function. Here's how to do it in one JSON object:\njson\n{\n  \"name\": \"calculate_zodiac\",\n  \"arguments\": {\n    \"file_path\": \"/workspace/project/main.py\",\n    \"content\": \"# code\\nprint(f'{datetime.now().strftime(\\\"%B %d\\\")} is a {get_zodiac_sign()}')\"\n  }\n}";
         let zodiac_recovered = extract_tool_call_validated(zodiac_call, Some(&hermes_tools))
             .expect("Must recover calculate_zodiac with file_path to write_file");
         assert_eq!(zodiac_recovered["function"]["name"], "write_file");
         let z_args: serde_json::Value =
             serde_json::from_str(zodiac_recovered["function"]["arguments"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(z_args["path"], "/workspace/prueba/main.py");
+        assert_eq!(z_args["path"], "/workspace/project/main.py");
         assert!(z_args["content"]
             .as_str()
             .unwrap()
             .contains("get_zodiac_sign"));
+    }
+
+    #[test]
+    fn test_http_head_parser_eof_terminates_and_caps_headers() {
+        // 1. Premature EOF mid-headers over a real loopback TCP socket must terminate
+        //    immediately instead of entering a 100% CPU infinite loop.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+                .expect("write partial headers");
+            // Drop socket without sending terminating "\r\n" (triggers immediate EOF)
+        });
+        let (server_stream, _) = listener.accept().expect("accept");
+        let mut reader = BufReader::new(&server_stream);
+        let t0 = Instant::now();
+        let res = parse_http_request_head(&mut reader);
+        assert!(
+            matches!(res, Err(HttpHeadError::EofOrIo)),
+            "Expected clean EofOrIo on premature disconnect"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "EOF parser must terminate immediately without spinning"
+        );
+        client.join().expect("client thread");
+
+        // 2. Oversized single header line without newline must return HeadersTooLarge (HTTP 431)
+        let giant_header = format!(
+            "GET /health HTTP/1.1\r\nX-Flood: {}\r\n\r\n",
+            "A".repeat(MAX_HTTP_HEADER_BYTES + 1024)
+        );
+        let mut cursor = std::io::Cursor::new(giant_header.as_bytes());
+        assert!(matches!(
+            parse_http_request_head(&mut cursor),
+            Err(HttpHeadError::HeadersTooLarge(_))
+        ));
+
+        // 3. Header count exceeding MAX_HTTP_HEADERS must return HeadersTooLarge (HTTP 431)
+        let mut many_headers = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=(MAX_HTTP_HEADERS + 2) {
+            many_headers.push_str(&format!("X-H-{}: 1\r\n", i));
+        }
+        many_headers.push_str("\r\n");
+        let mut cursor_many = std::io::Cursor::new(many_headers.as_bytes());
+        assert!(matches!(
+            parse_http_request_head(&mut cursor_many),
+            Err(HttpHeadError::HeadersTooLarge(_))
+        ));
+
+        // 4. Valid request parses cleanly and extracts Content-Length case-insensitively
+        let valid = b"POST /v1/chat/completions?foo=1 HTTP/1.1\r\nHost: localhost\r\nCoNtEnT-LeNgTh: 42\r\n\r\n";
+        let mut cursor_ok = std::io::Cursor::new(&valid[..]);
+        let parsed = parse_http_request_head(&mut cursor_ok).expect("valid HTTP head");
+        assert_eq!(parsed.method, "POST");
+        assert_eq!(parsed.clean_path, "/v1/chat/completions");
+        assert_eq!(parsed.content_length, 42);
+    }
+
+    #[test]
+    fn test_context_length_exceeded_and_completion_clamping() {
+        let tok = VersorCTokenizer::new_byte_fallback();
+
+        // 1. Oversized single prompt exceeding max_ctx must return ContextLengthExceeded (never silently slice)
+        let huge_turn = [ChatMessage::text("user", "x".repeat(400))];
+        let err = extract_chat_tokens_checked(&tok, "granite", Some(&huge_turn), None, None, 256, 64)
+            .expect_err("Oversized single turn must return ContextLengthExceeded");
+        assert_eq!(err.max_ctx, 256);
+        assert!(err.prompt_tokens >= 256);
+
+        // 2. Multi-turn history prunes oldest intermediate turns cleanly and fits within max_ctx
+        let multi = [
+            ChatMessage::text("system", "sys"),
+            ChatMessage::text("user", "old_1 ".repeat(40)),
+            ChatMessage::text("assistant", "old_ans ".repeat(40)),
+            ChatMessage::text("user", "final_q"),
+        ];
+        let (toks_pruned, eff_gen) =
+            extract_chat_tokens_checked(&tok, "granite", Some(&multi), None, None, 320, 64)
+                .expect("Multi-turn pruning must succeed when system + latest turn fit");
+        assert!(toks_pruned.len() < 320);
+        assert!(eff_gen >= 1 && toks_pruned.len() + eff_gen <= 320);
+
+        // 3. Prompt fitting inside max_ctx (< max_ctx) clamps completion budget cleanly instead of slicing prompt
+        let medium = [ChatMessage::text("user", "a".repeat(80))];
+        let (toks_med, eff_med_gen) =
+            extract_chat_tokens_checked(&tok, "granite", Some(&medium), None, None, 512, 400)
+                .expect("Prompt < max_ctx must stay 100% intact and clamp completion budget");
+        assert!(toks_med.len() < 512);
+        assert_eq!(toks_med.len() + eff_med_gen, 512);
+    }
+
+    #[test]
+    fn test_inference_timings_openai_usage_and_strict_decode_math() {
+        let t = InferenceTimings {
+            prompt_tokens: 3482,
+            cached_prompt_tokens: 3300,
+            completion_tokens: 101,
+            prefill_ms: 200.0,
+            decode_ms: 606.0,
+            inter_token_ms: 600.0,
+            ttft_ms: 206.0,
+        };
+        assert_eq!(t.newly_prefilled(), 182);
+        assert!((t.prefill_tok_s() - 910.0).abs() < 1e-6);
+        // Strict (N - 1) / inter_token_s = 100 / 0.6 = 166.666...
+        assert!((t.decode_tok_s() - (100.0 / 0.6)).abs() < 1e-6);
+        // End-to-end = 101 / 0.806 = 125.31...
+        assert!((t.e2e_tok_s() - (101.0 / 0.806)).abs() < 1e-6);
+
+        let usage = t.to_openai_usage_json();
+        assert_eq!(usage["prompt_tokens"], 3482);
+        assert_eq!(usage["completion_tokens"], 101);
+        assert_eq!(usage["total_tokens"], 3583);
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3300);
+
+        let timings = t.to_timings_json();
+        assert_eq!(timings["prompt_cached_n"], 3300);
+        assert_eq!(timings["prompt_eval_n"], 182);
+        assert_eq!(timings["ttft_ms"], 206.0);
+        assert_eq!(timings["predicted_per_second"], 166.7);
+        assert_eq!(timings["e2e_tok_s"], 125.3);
+    }
+
+    #[test]
+    fn test_anthropic_messages_conversion_tools_and_developer_role() {
+        let req_json = json!({
+            "model": "granite-3.1-3b-clifford4-dp4a",
+            "system": [
+                {"type": "text", "text": "You are a Rust coding agent.", "cache_control": {"type": "ephemeral"}}
+            ],
+            "tools": [{
+                "name": "read_file",
+                "description": "Reads a file",
+                "input_schema": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }],
+            "tool_choice": { "type": "tool", "name": "read_file" },
+            "messages": [
+                { "role": "user", "content": "Inspect Cargo.toml" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "Reading Cargo.toml." },
+                        { "type": "tool_use", "id": "toolu_01", "name": "read_file", "input": { "path": "Cargo.toml" } }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "toolu_01", "content": "[package]\nname = \"demo\"" },
+                        { "type": "text", "text": "Summarize it." }
+                    ]
+                }
+            ]
+        });
+        let req: AnthropicMessagesRequest = serde_json::from_value(req_json).unwrap();
+        let (msgs, tools, choice) = convert_anthropic_request(&req);
+        assert_eq!(msgs[0].role, "system");
+        assert!(msgs[0].get_raw_content_string().contains("Rust coding agent"));
+        assert_eq!(msgs[2].role, "assistant");
+        assert!(msgs[2].tool_calls.is_some());
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("toolu_01"));
+        assert_eq!(msgs[4].role, "user");
+        let tools = tools.expect("tools converted");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "read_file");
+        assert_eq!(choice.unwrap()["function"]["name"], "read_file");
+
+        // Verify OpenAI `developer` role normalizes cleanly to `system`
+        let tok = VersorCTokenizer::new_byte_fallback();
+        let dev_msgs = [
+            ChatMessage::text("developer", "Strict coding rules."),
+            ChatMessage::text("user", "Hi"),
+        ];
+        let compacted = prune_messages_to_budget(&dev_msgs, &tok, "granite", None, 1024);
+        assert_eq!(compacted[0].role, "system");
     }
 }

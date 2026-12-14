@@ -293,7 +293,7 @@ impl ModelResolver {
             for m in &vrc_models {
                 let name_lower = m.name.to_lowercase();
                 let matches = tokens.iter().filter(|&&t| name_lower.contains(t)).count();
-                if matches > 0 && (best_vrc.is_none() || matches > best_vrc.unwrap().1) {
+                if matches > 0 && best_vrc.is_none_or(|(_, best)| matches > best) {
                     best_vrc = Some((m, matches));
                 }
             }
@@ -319,7 +319,7 @@ impl ModelResolver {
             for m in &gguf_models {
                 let name_lower = m.name.to_lowercase();
                 let matches = tokens.iter().filter(|&&t| name_lower.contains(t)).count();
-                if matches > 0 && (best_gguf.is_none() || matches > best_gguf.unwrap().1) {
+                if matches > 0 && best_gguf.is_none_or(|(_, best)| matches > best) {
                     best_gguf = Some((m, matches));
                 }
             }

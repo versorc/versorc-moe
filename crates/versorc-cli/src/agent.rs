@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC-AI NATIVE 64-BIT DOP AGENTIC HARNESS (Zero HTTP / Zero SQLite / Zero GC)
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, In-Silicon Execution
+// Hardware Execution: Empirical Latency & Physical Silicon Execution
 // ============================================================================
 
 use std::fs;
@@ -626,6 +626,71 @@ pub fn has_complete_tool_call(text: &str) -> bool {
     false
 }
 
+const NATIVE_TERMINAL_TIMEOUT_SECS: u64 = 30;
+
+/// Resolves a user/model-supplied path and guarantees it remains confined inside
+/// the active workspace root directory (preventing `../` and symlink escapes).
+fn resolve_workspace_confined_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("invalid empty or NUL-containing path".to_string());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("failed to query workspace root: {}", e))?;
+    let root = cwd.canonicalize().unwrap_or(cwd);
+
+    let input = Path::new(raw);
+    let mut normalized = if input.is_absolute() {
+        std::path::PathBuf::new()
+    } else {
+        root.clone()
+    };
+
+    for comp in input.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err(format!("path '{}' escapes workspace root", raw));
+                }
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    if !normalized.starts_with(&root) {
+        return Err(format!(
+            "path '{}' resolves outside workspace root '{}'",
+            raw,
+            root.display()
+        ));
+    }
+
+    // Verify existing ancestor does not symlink outside workspace root.
+    let mut probe = normalized.as_path();
+    loop {
+        if probe.exists() {
+            let canon = probe
+                .canonicalize()
+                .map_err(|e| format!("failed to canonicalize '{}': {}", raw, e))?;
+            if !canon.starts_with(&root) {
+                return Err(format!(
+                    "path '{}' traverses symlink outside workspace root",
+                    raw
+                ));
+            }
+            break;
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => break,
+        }
+    }
+
+    Ok(normalized)
+}
+
 impl NativeToolRegistry {
     pub fn system_prompt() -> String {
         Self::system_prompt_for(false, false)
@@ -656,7 +721,7 @@ After tool execution, you will receive the exact tool output to continue reasoni
         } else if is_olmoe {
             tools_body.to_string()
         } else {
-            format!("[System Directives]\n{}\n", tools_body)
+            format!("[System Tooling Specification]\n{}\n", tools_body)
         }
     }
 
@@ -720,12 +785,67 @@ After tool execution, you will receive the exact tool output to continue reasoni
                 };
                 let cmd = sanitize_terminal_command(raw_cmd);
                 let t0 = Instant::now();
-                let output = Command::new("bash").arg("-c").arg(&cmd).output();
+                let mut child = match Command::new("bash")
+                    .arg("-c")
+                    .arg(&cmd)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => return format!("[Execution Error] Failed to launch bash: {}", e),
+                };
 
-                match output {
-                    Ok(out) => {
-                        let stdout = String::from_utf8_lossy(&out.stdout);
-                        let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout_handle = child.stdout.take().map(|mut s| {
+                    thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                        buf
+                    })
+                });
+                let stderr_handle = child.stderr.take().map(|mut s| {
+                    thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+                        buf
+                    })
+                });
+
+                let deadline =
+                    Instant::now() + std::time::Duration::from_secs(NATIVE_TERMINAL_TIMEOUT_SECS);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(st)) => break Ok(st),
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break Err(format!(
+                                    "[Execution Error] Command timed out after {}s",
+                                    NATIVE_TERMINAL_TIMEOUT_SECS
+                                ));
+                            }
+                            thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break Err(format!("[Execution Error] Failed waiting for bash: {}", e));
+                        }
+                    }
+                };
+
+                let stdout_bytes = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr_bytes = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+
+                match status {
+                    Ok(st) => {
+                        let stdout = String::from_utf8_lossy(&stdout_bytes);
+                        let stderr = String::from_utf8_lossy(&stderr_bytes);
                         let elapsed = t0.elapsed().as_millis();
                         let mut res = String::new();
                         if !stdout.is_empty() {
@@ -742,12 +862,12 @@ After tool execution, you will receive the exact tool output to continue reasoni
                         }
                         format!(
                             "[exit code: {} | {} ms]\n{}",
-                            out.status.code().unwrap_or(-1),
+                            st.code().unwrap_or(-1),
                             elapsed,
                             res
                         )
                     }
-                    Err(e) => format!("[Execution Error] Failed to launch bash: {}", e),
+                    Err(msg) => msg,
                 }
             }
             "read_file" | "read" | "cat" => {
@@ -761,6 +881,10 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     Some(p) => p,
                     None => return "[Tool Execution Error] 'path' argument missing".to_string(),
                 };
+                let safe_path = match resolve_workspace_confined_path(path_str) {
+                    Ok(p) => p,
+                    Err(e) => return format!("[Security Error] {}", e),
+                };
                 let start_line = parsed
                     .get("start_line")
                     .and_then(|l| l.as_u64())
@@ -770,7 +894,7 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     .and_then(|l| l.as_u64())
                     .map(|l| l as usize);
 
-                match fs::read_to_string(path_str) {
+                match fs::read_to_string(&safe_path) {
                     Ok(content) => {
                         let lines: Vec<&str> = content.lines().collect();
                         let start = start_line.unwrap_or(1).saturating_sub(1);
@@ -803,6 +927,10 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     Some(p) => p,
                     None => return "[Tool Execution Error] 'path' argument missing".to_string(),
                 };
+                let safe_path = match resolve_workspace_confined_path(path_str) {
+                    Ok(p) => p,
+                    Err(e) => return format!("[Security Error] {}", e),
+                };
                 let content = match parsed
                     .get("content")
                     .or_else(|| parsed.get("code"))
@@ -813,10 +941,10 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     Some(c) => c,
                     None => return "[Tool Execution Error] 'content' argument missing".to_string(),
                 };
-                if let Some(parent) = Path::new(path_str).parent() {
+                if let Some(parent) = safe_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                match fs::write(path_str, content) {
+                match fs::write(&safe_path, content) {
                     Ok(_) => format!(
                         "[OK] File '{}' written successfully ({} bytes)",
                         path_str,
@@ -832,7 +960,11 @@ After tool execution, you will receive the exact tool output to continue reasoni
                     .or_else(|| parsed.get("directory"))
                     .and_then(|p| p.as_str())
                     .unwrap_or(".");
-                match fs::read_dir(dir_str) {
+                let safe_dir = match resolve_workspace_confined_path(dir_str) {
+                    Ok(p) => p,
+                    Err(e) => return format!("[Security Error] {}", e),
+                };
+                match fs::read_dir(&safe_dir) {
                     Ok(entries) => {
                         let mut list = Vec::new();
                         for e in entries.flatten() {
@@ -990,7 +1122,7 @@ After tool execution, you will receive the exact tool output to continue reasoni
 // 3. NATIVE AGENT INTERACTIVE RUNNER
 // ============================================================================
 
-pub fn handle_agent(args: &[String]) {
+pub fn handle_agent(args: &[String]) -> Result<(), String> {
     crate::print_banner();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -1003,7 +1135,7 @@ pub fn handle_agent(args: &[String]) {
             "  --port, -p <port>    Background wire compatibility bridge port (default: 11434)"
         );
         println!("  --no-server          Disable secondary background HTTP bridge\n");
-        return;
+        return Ok(());
     }
 
     let model_tag = args
@@ -1041,9 +1173,10 @@ pub fn handle_agent(args: &[String]) {
     ) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            eprintln!("Usage: versorc-ai agent [--model <tag>] [--gguf <path>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port <port>] [--no-server]");
-            std::process::exit(1);
+            return Err(format!(
+                "{}\nUsage: versorc-ai agent [--model <tag>] [--gguf <path>] [--shard-map <path|spec>] [--peers <host:port,...>] [--port <port>] [--no-server]",
+                e
+            ));
         }
     };
 
@@ -1061,7 +1194,7 @@ pub fn handle_agent(args: &[String]) {
     // 2. Launch Background Wire Compatibility Server (if enabled)
     if start_bg_server {
         let state_clone = Arc::clone(&shared_state);
-        let bind_addr = format!("0.0.0.0:{}", port);
+        let bind_addr = format!("127.0.0.1:{}", port);
         match std::net::TcpListener::bind(&bind_addr) {
             Ok(listener) => {
                 thread::spawn(move || {
@@ -1281,7 +1414,7 @@ pub fn handle_agent(args: &[String]) {
                 tool_history.push((tool_name.clone(), tool_args.clone()));
 
                 println!(
-                    "\n\x1b[1;35m⚡ [In-Process Tool Call]\x1b[0m \x1b[33m{}({})\x1b[0m",
+                    "\n\x1b[1;35m[In-Process Tool Call]\x1b[0m \x1b[33m{}({})\x1b[0m",
                     tool_name, tool_args
                 );
                 let tool_output = NativeToolRegistry::execute_tool(&tool_name, &tool_args);
@@ -1320,10 +1453,11 @@ pub fn handle_agent(args: &[String]) {
 
         // If this was a single CLI task, terminate successfully
         if task_queue.is_empty() && is_cli_task {
-            println!("\x1b[32m[✓ Autonomous Task Completed Successfully]\x1b[0m");
+            println!("\x1b[32m[OK Autonomous Task Completed Successfully]\x1b[0m");
             break;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1441,5 +1575,42 @@ mod tests {
         assert!(res.contains("[OK] File 'target/tmp_parse_smiles.py' written successfully"));
         assert!(std::path::Path::new(tmp_path).exists());
         let _ = std::fs::remove_file(tmp_path);
+    }
+
+    #[test]
+    fn test_native_tools_reject_path_traversal() {
+        let read_escape =
+            NativeToolRegistry::execute_tool("read_file", r#"{"path": "../../etc/passwd"}"#);
+        assert!(
+            read_escape.starts_with("[Security Error]"),
+            "Expected Security Error on relative traversal, got: {}",
+            read_escape
+        );
+
+        let abs_escape =
+            NativeToolRegistry::execute_tool("read_file", r#"{"path": "/etc/passwd"}"#);
+        assert!(
+            abs_escape.starts_with("[Security Error]"),
+            "Expected Security Error on absolute escape, got: {}",
+            abs_escape
+        );
+
+        let write_escape = NativeToolRegistry::execute_tool(
+            "write_file",
+            r#"{"path": "../versorc_should_not_exist.txt", "content": "nope"}"#,
+        );
+        assert!(
+            write_escape.starts_with("[Security Error]"),
+            "Expected Security Error on write traversal, got: {}",
+            write_escape
+        );
+
+        let list_escape =
+            NativeToolRegistry::execute_tool("list_dir", r#"{"path": "../../../"}"#);
+        assert!(
+            list_escape.starts_with("[Security Error]"),
+            "Expected Security Error on list_dir traversal, got: {}",
+            list_escape
+        );
     }
 }

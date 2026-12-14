@@ -21,7 +21,7 @@ fn read_line_or_eof<R: BufRead>(reader: &mut R) -> Option<String> {
     }
 }
 
-pub fn handle_chat(args: &[String]) {
+pub fn handle_chat(args: &[String]) -> Result<(), String> {
     crate::print_banner();
 
     let model_path = args
@@ -49,10 +49,10 @@ pub fn handle_chat(args: &[String]) {
     ) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("\x1b[31m[ERROR] {}\x1b[0m", e);
-            eprintln!("Usage: versorc-moe chat [--model <tag-or-path>] [--gguf <base.gguf>] [--shard-map <path|spec>] [--peers <host:port,...>]");
-            eprintln!("Tip: Run 'versorc-moe models' to see all available models in local and system stores.");
-            std::process::exit(1);
+            return Err(format!(
+                "{}\nUsage: versorc-moe chat [--model <tag-or-path>] [--gguf <base.gguf>] [--shard-map <path|spec>] [--peers <host:port,...>]\nTip: Run 'versorc-moe models' to see all available models in local and system stores.",
+                e
+            ));
         }
     };
 
@@ -267,6 +267,7 @@ pub fn handle_chat(args: &[String]) {
             );
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
