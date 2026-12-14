@@ -7,7 +7,6 @@ license = "Apache-2.0"
 description = "VersorC ARX-NCO Hash: Deterministic Kanerva register hash for parameter indexing without silicon entropy."
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["hash", "kanerva", "arx", "deterministic", "indexing"]
 categories = ["algorithms", "data-structures"]
 
@@ -17,5 +16,4 @@ moe = []
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 versorc-core = { path = "../versorc-core", version = "0.0.1" }

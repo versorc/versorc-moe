@@ -60,7 +60,7 @@ fn main() {
     let compressed_size = blocks * 11;
     let mut compressed_payload = vec![0u8; compressed_size];
 
-    // Comprimir los datos iniciales
+    // Compress initial test data
     for b in 0..blocks {
         let src: &[f32; 8] = raw_data[b * 8 .. b * 8 + 8].try_into().unwrap();
         let dst: &mut [u8; 11] = (&mut compressed_payload[b * 11 .. b * 11 + 11]).try_into().unwrap();

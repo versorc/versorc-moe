@@ -10,7 +10,6 @@ MODE="${1:-check}"
 
 PUBLISH_ORDER=(
     "versorc-core"
-    "versorc-libdis"
     "versorc-tiering"
     "versorc-sys"
     "versorc-arx-hash"
@@ -56,12 +55,12 @@ for crate in "${PUBLISH_ORDER[@]}"; do
 
     if [ "$MODE" == "check" ]; then
         cargo check --locked -p "$crate"
-        if [ "$crate" == "versorc-core" ] || [ "$crate" == "versorc-libdis" ] || [ "$crate" == "versorc-tiering" ] || [ "$crate" == "versorc-sys" ]; then
+        if [ "$crate" == "versorc-core" ] || [ "$crate" == "versorc-tiering" ] || [ "$crate" == "versorc-sys" ]; then
             cargo package --locked -p "$crate" $ALLOW_DIRTY
         fi
         echo "[+] Crate $crate successfully verified and checked."
     elif [ "$MODE" == "dry-run" ]; then
-        if [ "$crate" == "versorc-core" ] || [ "$crate" == "versorc-libdis" ] || [ "$crate" == "versorc-tiering" ] || [ "$crate" == "versorc-sys" ]; then
+        if [ "$crate" == "versorc-core" ] || [ "$crate" == "versorc-tiering" ] || [ "$crate" == "versorc-sys" ]; then
             cargo publish --dry-run -p "$crate" $ALLOW_DIRTY
             echo "[+] Dry-run publish succeeded for $crate."
         else

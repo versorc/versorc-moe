@@ -8,7 +8,7 @@
 // 3. Shared-Heatpipe Cross-Throttling Mitigation (CPU Zen + GPU RTX 4050)
 //
 // Zero-Bloatware ABI: Direct libc::dlopen to libnvidia-ml.so.1 + sysfs hwmon
-// Zero Mock Data: Real physical readings from Linux sysfs and GPU driver
+// Hardware Telemetry: Real physical readings from Linux sysfs and GPU driver
 // ============================================================================
 
 use std::fs;
@@ -297,20 +297,42 @@ impl ThermalHardwareGovernor {
                 return None;
             }
 
-            let fn_init: PfnNvmlInit =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlInit_v2".as_ptr()));
+            let load_sym = |sym_name: &std::ffi::CStr| -> Option<std::ptr::NonNull<c_void>> {
+                std::ptr::NonNull::new(libc::dlsym(lib, sym_name.as_ptr()))
+            };
+            let (
+                Some(s_init),
+                Some(s_get_handle),
+                Some(s_get_temp),
+                Some(s_get_power),
+                Some(s_get_pstate),
+                Some(s_get_util),
+                Some(s_shutdown),
+            ) = (
+                load_sym(c"nvmlInit_v2"),
+                load_sym(c"nvmlDeviceGetHandleByIndex_v2"),
+                load_sym(c"nvmlDeviceGetTemperature"),
+                load_sym(c"nvmlDeviceGetPowerUsage"),
+                load_sym(c"nvmlDeviceGetPerformanceState"),
+                load_sym(c"nvmlDeviceGetUtilizationRates"),
+                load_sym(c"nvmlShutdown"),
+            ) else {
+                libc::dlclose(lib);
+                return None;
+            };
+
+            // SAFETY: Every symbol was verified non-null via `NonNull::new` and matches NVML C ABI.
+            let fn_init: PfnNvmlInit = std::mem::transmute(s_init.as_ptr());
             let fn_get_handle: PfnNvmlDeviceGetHandleByIndex =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetHandleByIndex_v2".as_ptr()));
-            let fn_get_temp: PfnNvmlDeviceGetTemperature =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetTemperature".as_ptr()));
+                std::mem::transmute(s_get_handle.as_ptr());
+            let fn_get_temp: PfnNvmlDeviceGetTemperature = std::mem::transmute(s_get_temp.as_ptr());
             let fn_get_power: PfnNvmlDeviceGetPowerUsage =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetPowerUsage".as_ptr()));
+                std::mem::transmute(s_get_power.as_ptr());
             let fn_get_pstate: PfnNvmlDeviceGetPerformanceState =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetPerformanceState".as_ptr()));
+                std::mem::transmute(s_get_pstate.as_ptr());
             let fn_get_util: PfnNvmlDeviceGetUtilizationRates =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlDeviceGetUtilizationRates".as_ptr()));
-            let fn_shutdown: PfnNvmlShutdown =
-                std::mem::transmute(libc::dlsym(lib, c"nvmlShutdown".as_ptr()));
+                std::mem::transmute(s_get_util.as_ptr());
+            let fn_shutdown: PfnNvmlShutdown = std::mem::transmute(s_shutdown.as_ptr());
 
             if fn_init() != NVML_SUCCESS {
                 libc::dlclose(lib);
@@ -730,7 +752,7 @@ impl Drop for BackgroundThermalMonitor {
 }
 
 // ============================================================================
-// RIGOROUS UNIT TESTS (Zero Mock Data)
+// UNIT TESTS (Real Hardware Probe)
 // ============================================================================
 
 #[cfg(test)]

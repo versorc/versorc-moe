@@ -253,7 +253,7 @@ class MoEDynamicsAnalytics:
             f"─────────────────────────────────────────────────────────────\n"
         )
         for b in self.detected_bottlenecks:
-            summary_text += f"⚠️  {b}\n"
+            summary_text += f"[WARN] {b}\n"
 
         ax_info.text(
             0.02, 0.95, summary_text,

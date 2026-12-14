@@ -7,7 +7,6 @@ license = "Apache-2.0"
 description = "VersorC C-ABI Bridge: Native FFI bindings and version reporting for external language runtimes."
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["ffi", "c-abi", "bindings", "api"]
 categories = ["development-tools::ffi"]
 

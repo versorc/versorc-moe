@@ -17,9 +17,10 @@
 // ============================================================================
 
 use std::ffi::CStr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use versorc_runtime::VrcRuntimeEngine;
 
@@ -28,9 +29,64 @@ pub use async_bridge::AsyncExecutionCoordinator;
 
 static BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Opaque context for lock-free multi-threaded execution in host runtimes.
+/// Opaque context for thread-safe multi-threaded execution in host runtimes.
+///
+/// Wraps `VrcRuntimeEngine` in a `Mutex` so concurrent C calls sharing a context
+/// handle cannot trigger mutable aliasing or data-race UB.
 pub struct VersorCContext {
-    pub engine: VrcRuntimeEngine,
+    pub engine: Mutex<VrcRuntimeEngine>,
+}
+
+/// Validates pointer alignment and non-null preconditions, handling overlapping
+/// `input_ptr`/`output_ptr` ranges safely (copying `input` when aliased).
+unsafe fn eval_ffn_checked(
+    engine: &mut VrcRuntimeEngine,
+    layer_idx: u32,
+    d_model: u32,
+    input_ptr: *const f32,
+    output_ptr: *mut f32,
+) -> i32 {
+    if input_ptr.is_null() || output_ptr.is_null() || d_model == 0 {
+        return -1;
+    }
+    let len = d_model as usize;
+    let align = std::mem::align_of::<f32>();
+    if !(input_ptr as usize).is_multiple_of(align)
+        || !(output_ptr as usize).is_multiple_of(align)
+    {
+        return -4;
+    }
+    let Some(byte_len) = len.checked_mul(std::mem::size_of::<f32>()) else {
+        return -4;
+    };
+    let in_start = input_ptr as usize;
+    let out_start = output_ptr as usize;
+    let Some(in_end) = in_start.checked_add(byte_len) else {
+        return -4;
+    };
+    let Some(out_end) = out_start.checked_add(byte_len) else {
+        return -4;
+    };
+    let overlaps = in_start < out_end && out_start < in_end;
+
+    if overlaps {
+        // SAFETY: Caller guarantees `input_ptr` points to `len` readable `f32` values.
+        // Copy out before forming `&mut [f32]` on `output_ptr` to eliminate aliasing UB.
+        let input_copy: Vec<f32> = slice::from_raw_parts(input_ptr, len).to_vec();
+        let output = slice::from_raw_parts_mut(output_ptr, len);
+        match engine.forward_layer(layer_idx as usize, &input_copy, output) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    } else {
+        // SAFETY: Ranges are non-null, aligned, non-overlapping, and valid for `len` `f32`s.
+        let input = slice::from_raw_parts(input_ptr, len);
+        let output = slice::from_raw_parts_mut(output_ptr, len);
+        match engine.forward_layer(layer_idx as usize, input, output) {
+            Ok(()) => 0,
+            Err(_) => -2,
+        }
+    }
 }
 
 /// Creates a new isolated VersorC inference context.
@@ -39,17 +95,22 @@ pub struct VersorCContext {
 /// `path` must be a valid null-terminated UTF-8 string pointer.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_create(path: *const libc::c_char) -> *mut VersorCContext {
-    if path.is_null() {
-        return std::ptr::null_mut();
-    }
-    let c_str = match CStr::from_ptr(path).to_str() {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    match VrcRuntimeEngine::open(c_str) {
-        Ok(engine) => Box::into_raw(Box::new(VersorCContext { engine })),
-        Err(_) => std::ptr::null_mut(),
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if path.is_null() {
+            return std::ptr::null_mut();
+        }
+        let c_str = match CStr::from_ptr(path).to_str() {
+            Ok(s) => s,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        match VrcRuntimeEngine::open(c_str) {
+            Ok(engine) => Box::into_raw(Box::new(VersorCContext {
+                engine: Mutex::new(engine),
+            })),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Destroys an isolated VersorC inference context and frees resources.
@@ -58,15 +119,17 @@ pub unsafe extern "C" fn versorc_context_create(path: *const libc::c_char) -> *m
 /// `ctx` must be a pointer previously returned by `versorc_context_create`.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_free(ctx: *mut VersorCContext) -> i32 {
-    if ctx.is_null() {
-        return -1;
-    }
-    drop(Box::from_raw(ctx));
-    0
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return -1;
+        }
+        drop(Box::from_raw(ctx));
+        0
+    }))
+    .unwrap_or(-99)
 }
 
-/// Lock-free direct execution entrypoint for multi-threaded host runtimes (e.g. llama.cpp / vLLM).
-/// Evaluates layer FFN with zero locks, zero futexes, and zero heap allocation.
+/// Thread-safe direct execution entrypoint for multi-threaded host runtimes (e.g. llama.cpp / vLLM).
 ///
 /// # Safety
 /// `ctx`, `input_ptr`, and `output_ptr` must be valid, aligned, non-null pointers.
@@ -78,20 +141,19 @@ pub unsafe extern "C" fn versorc_context_forward_ffn(
     input_ptr: *const f32,
     output_ptr: *mut f32,
 ) -> i32 {
-    if ctx.is_null() || input_ptr.is_null() || output_ptr.is_null() || d_model == 0 {
-        return -1;
-    }
-    let context = &mut *ctx;
-    let input = slice::from_raw_parts(input_ptr, d_model as usize);
-    let output = slice::from_raw_parts_mut(output_ptr, d_model as usize);
-
-    match context
-        .engine
-        .forward_layer(layer_idx as usize, input, output)
-    {
-        Ok(()) => 0,
-        Err(_) => -2,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() || input_ptr.is_null() || output_ptr.is_null() || d_model == 0 {
+            return -1;
+        }
+        // SAFETY: `ctx` is non-null and shared reference `&VersorCContext` synchronizes via `Mutex`.
+        let context = &*ctx;
+        let mut engine = context
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        eval_ffn_checked(&mut engine, layer_idx, d_model, input_ptr, output_ptr)
+    }))
+    .unwrap_or(-99)
 }
 
 /// Returns the embedding dimension `d_model` of an active context.
@@ -100,10 +162,17 @@ pub unsafe extern "C" fn versorc_context_forward_ffn(
 /// `ctx` must be null or a valid pointer previously returned by [`versorc_context_create`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_d_model(ctx: *const VersorCContext) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    (*ctx).engine.d_model() as u32
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return 0;
+        }
+        let engine = (*ctx)
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.d_model() as u32
+    }))
+    .unwrap_or(0)
 }
 
 /// Returns the total layer count of an active context.
@@ -112,10 +181,17 @@ pub unsafe extern "C" fn versorc_context_d_model(ctx: *const VersorCContext) -> 
 /// `ctx` must be null or a valid pointer previously returned by [`versorc_context_create`].
 #[no_mangle]
 pub unsafe extern "C" fn versorc_context_total_layers(ctx: *const VersorCContext) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    (*ctx).engine.total_layers() as u32
+    catch_unwind(AssertUnwindSafe(|| {
+        if ctx.is_null() {
+            return 0;
+        }
+        let engine = (*ctx)
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine.total_layers() as u32
+    }))
+    .unwrap_or(0)
 }
 
 // ----------------------------------------------------------------------------
@@ -130,47 +206,52 @@ static GLOBAL_ENGINE: RwLock<Option<VrcRuntimeEngine>> = RwLock::new(None);
 /// `path` must be a valid null-terminated UTF-8 string pointer.
 #[no_mangle]
 pub unsafe extern "C" fn versorc_bridge_init_model(path: *const libc::c_char) -> i32 {
-    if path.is_null() {
-        return -1;
-    }
-
-    let c_str = match CStr::from_ptr(path).to_str() {
-        Ok(s) => s,
-        Err(_) => return -2,
-    };
-
-    match VrcRuntimeEngine::open(c_str) {
-        Ok(engine) => {
-            let mut lock = match GLOBAL_ENGINE.write() {
-                Ok(guard) => guard,
-                Err(_) => return -3,
-            };
-            *lock = Some(engine);
-            BRIDGE_ACTIVE.store(true, Ordering::Release);
-            0
+    catch_unwind(AssertUnwindSafe(|| {
+        if path.is_null() {
+            return -1;
         }
-        Err(_) => -4,
-    }
+
+        let c_str = match CStr::from_ptr(path).to_str() {
+            Ok(s) => s,
+            Err(_) => return -2,
+        };
+
+        match VrcRuntimeEngine::open(c_str) {
+            Ok(engine) => {
+                let mut lock = match GLOBAL_ENGINE.write() {
+                    Ok(guard) => guard,
+                    Err(_) => return -3,
+                };
+                *lock = Some(engine);
+                BRIDGE_ACTIVE.store(true, Ordering::Release);
+                0
+            }
+            Err(_) => -4,
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 /// Closes the active global model and releases all mapped memory.
 #[no_mangle]
 pub extern "C" fn versorc_bridge_free_model() -> i32 {
-    BRIDGE_ACTIVE.store(false, Ordering::Release);
-    match GLOBAL_ENGINE.write() {
-        Ok(mut guard) => {
-            *guard = None;
-            0
+    catch_unwind(|| {
+        BRIDGE_ACTIVE.store(false, Ordering::Release);
+        match GLOBAL_ENGINE.write() {
+            Ok(mut guard) => {
+                *guard = None;
+                0
+            }
+            Err(_) => -1,
         }
-        Err(_) => -1,
-    }
+    })
+    .unwrap_or(-99)
 }
 
 /// Checks whether a global model is currently loaded in the bridge.
-/// Executes via an atomic relaxed load taking < 1 nanosecond (0 overhead).
 #[no_mangle]
 pub extern "C" fn versorc_bridge_is_active() -> i32 {
-    if BRIDGE_ACTIVE.load(Ordering::Relaxed) {
+    if BRIDGE_ACTIVE.load(Ordering::Acquire) {
         1
     } else {
         0
@@ -180,28 +261,24 @@ pub extern "C" fn versorc_bridge_is_active() -> i32 {
 /// Returns the embedding dimension `d_model` of the loaded global model (or 0 if none).
 #[no_mangle]
 pub extern "C" fn versorc_bridge_d_model() -> u32 {
-    match GLOBAL_ENGINE.read() {
+    catch_unwind(|| match GLOBAL_ENGINE.read() {
         Ok(guard) => guard.as_ref().map(|e| e.d_model() as u32).unwrap_or(0),
         Err(_) => 0,
-    }
+    })
+    .unwrap_or(0)
 }
 
 /// Returns the total layers of the loaded global model (or 0 if none).
 #[no_mangle]
 pub extern "C" fn versorc_bridge_total_layers() -> u32 {
-    match GLOBAL_ENGINE.read() {
+    catch_unwind(|| match GLOBAL_ENGINE.read() {
         Ok(guard) => guard.as_ref().map(|e| e.total_layers() as u32).unwrap_or(0),
         Err(_) => 0,
-    }
+    })
+    .unwrap_or(0)
 }
 
 /// Canonical entrypoint for C-ABI zero-copy FFN interception on global singleton.
-///
-/// # Parameters:
-/// - `layer_idx`: Target transformer layer index
-/// - `d_model`: Embedding dimension of the input and output vectors
-/// - `input_ptr`: Pointer to `d_model` readable FP32 values
-/// - `output_ptr`: Pointer to `d_model` writable FP32 values (residual buffer)
 ///
 /// # Safety
 /// `input_ptr` must point to at least `d_model` readable `f32`s.
@@ -213,31 +290,32 @@ pub unsafe extern "C" fn versorc_intercept_ffn(
     input_ptr: *const f32,
     output_ptr: *mut f32,
 ) -> i32 {
-    // Instant zero-cost bypass check (< 1 ns): if bridge is not active, return immediately
-    if !BRIDGE_ACTIVE.load(Ordering::Relaxed) {
-        return -1;
-    }
-
-    if input_ptr.is_null() || output_ptr.is_null() || d_model == 0 {
-        return -2;
-    }
-
-    let input = slice::from_raw_parts(input_ptr, d_model as usize);
-    let output = slice::from_raw_parts_mut(output_ptr, d_model as usize);
-
-    let mut lock = match GLOBAL_ENGINE.write() {
-        Ok(guard) => guard,
-        Err(_) => return -2,
-    };
-
-    if let Some(engine) = lock.as_mut() {
-        match engine.forward_layer(layer_idx as usize, input, output) {
-            Ok(()) => 0,
-            Err(_) => -3,
+    catch_unwind(AssertUnwindSafe(|| {
+        if !BRIDGE_ACTIVE.load(Ordering::Acquire) {
+            return -1;
         }
-    } else {
-        0
-    }
+
+        if input_ptr.is_null() || output_ptr.is_null() || d_model == 0 {
+            return -2;
+        }
+
+        let mut lock = match GLOBAL_ENGINE.write() {
+            Ok(guard) => guard,
+            Err(_) => return -2,
+        };
+
+        if let Some(engine) = lock.as_mut() {
+            match eval_ffn_checked(engine, layer_idx, d_model, input_ptr, output_ptr) {
+                0 => 0,
+                -4 => -4,
+                _ => -3,
+            }
+        } else {
+            // Model was unloaded concurrently between atomic check and write lock.
+            -1
+        }
+    }))
+    .unwrap_or(-99)
 }
 
 /// API Version query for host runtime sanity checks.
@@ -358,6 +436,94 @@ mod tests {
             "Bypass latency too high: {:.2} ns/call",
             ns_per_call
         );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_ffi_overlapping_buffers_misaligned_ptr_and_concurrent_threads() {
+        let path = create_test_model();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            let ctx = versorc_context_create(c_path.as_ptr());
+            assert!(!ctx.is_null());
+
+            // 1. Misaligned pointer must be rejected with -4 instead of causing UB
+            let raw_bytes = [0u8; 64 * 4 + 8];
+            let misaligned_in = raw_bytes.as_ptr().add(1) as *const f32;
+            let mut out_buf = [0.0f32; 64];
+            assert_eq!(
+                versorc_context_forward_ffn(ctx, 0, 64, misaligned_in, out_buf.as_mut_ptr()),
+                -4
+            );
+
+            // 2. Baseline non-overlapping vs in-place overlapping (`input_ptr == output_ptr`)
+            let input = vec![0.25f32; 64];
+            let mut baseline_out = vec![0.0f32; 64];
+            assert_eq!(
+                versorc_context_forward_ffn(ctx, 0, 64, input.as_ptr(), baseline_out.as_mut_ptr()),
+                0
+            );
+
+            let mut inplace_buf = input.clone();
+            assert_eq!(
+                versorc_context_forward_ffn(
+                    ctx,
+                    0,
+                    64,
+                    inplace_buf.as_ptr(),
+                    inplace_buf.as_mut_ptr()
+                ),
+                0
+            );
+            // `forward_layer` accumulates the FFN residual delta into `output`:
+            // with `inplace_buf` initialized to `input`, result must equal `input + baseline_out`.
+            for (i, (&got, (&inp, &delta))) in inplace_buf
+                .iter()
+                .zip(input.iter().zip(baseline_out.iter()))
+                .enumerate()
+            {
+                let expected = inp + delta;
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "In-place overlapping FFI mismatch at {}: got {} vs expected {}",
+                    i,
+                    got,
+                    expected
+                );
+            }
+
+            // 3. Concurrent multi-threaded FFI calls sharing one context must serialize cleanly
+            let ctx_addr = ctx as usize;
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let expected = baseline_out.clone();
+                    std::thread::spawn(move || {
+                        let shared_ctx = ctx_addr as *mut VersorCContext;
+                        let inp = vec![0.25f32; 64];
+                        for _ in 0..8 {
+                            let mut out = vec![0.0f32; 64];
+                            let rc = versorc_context_forward_ffn(
+                                shared_ctx,
+                                0,
+                                64,
+                                inp.as_ptr(),
+                                out.as_mut_ptr(),
+                            );
+                            assert_eq!(rc, 0);
+                            assert_eq!(out, expected);
+                        }
+                    })
+                })
+                .collect();
+
+            for h in handles {
+                h.join().expect("FFI worker thread panicked");
+            }
+
+            assert_eq!(versorc_context_free(ctx), 0);
+        }
 
         let _ = std::fs::remove_file(path);
     }

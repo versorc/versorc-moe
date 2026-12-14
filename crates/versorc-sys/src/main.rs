@@ -221,13 +221,13 @@ impl StaccatoEngine {
 
                 let (burst_ratio_x1000, peak_target) = if temp_mc > 75_000 || load_x100 > 1200 {
                     if !in_panic {
-                        let current_user =
-                            env::var("USER").unwrap_or_else(|_| "versorc".to_string());
-                        let _ = Command::new("pkill")
-                            .args(["-CONT", "-u", &current_user])
-                            .output();
+                        // Throttle VersorC thermal intensity via SHM without signaling unrelated OS processes.
+                        Self::write_shm_intensity(48);
                         in_panic = true;
-                        println!("[STACCATO] Panic/Failsafe mode activated. Resuming threads (User: {}).", current_user);
+                        println!(
+                            "[STACCATO] Thermal failsafe active (temp={} mC, load_x100={}). Capping SHM intensity.",
+                            temp_mc, load_x100
+                        );
                     }
                     (10u64, 48u8)
                 } else if temp_mc > 62_000 {
@@ -695,8 +695,7 @@ fn read_per_core_stats() -> Vec<CpuCoreStat> {
     if let Ok(content) = fs::read_to_string("/proc/stat") {
         for line in content.lines() {
             if line.starts_with("cpu")
-                && line.len() > 3
-                && line.chars().nth(3).unwrap().is_ascii_digit()
+                && line.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
             {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() >= 5 {
@@ -941,7 +940,7 @@ fn run_terminal_cockpit_dashboard() {
         }
 
         println!("\x1B[1;36m================================================================================\x1B[0m");
-        println!("\x1B[1;33m [Flechas ↑/↓: Navegar]  [k / Enter: MATAR PROCESO]  [q / Ctrl+C: SALIR] \x1B[0m");
+        println!("\x1B[1;33m [Arrows Up/Down: Navigate]  [k / Enter: KILL PROCESS]  [q / Ctrl+C: EXIT] \x1B[0m");
 
         let mut input_buf = [0u8; 8];
         #[cfg(target_os = "linux")]
@@ -971,12 +970,12 @@ fn run_terminal_cockpit_dashboard() {
                     let res = libc::kill(target_proc.pid, libc::SIGKILL);
                     if res == 0 {
                         kill_message = Some(format!(
-                            "Proceso {} ({}) terminado exitosamente",
+                            "Process {} ({}) terminated successfully",
                             target_proc.pid,
                             target_proc.cmd.chars().take(20).collect::<String>()
                         ));
                     } else {
-                        kill_message = Some(format!("Fallo al matar proceso {}", target_proc.pid));
+                        kill_message = Some(format!("Failed to terminate process {}", target_proc.pid));
                     }
                 }
             }
@@ -1002,7 +1001,7 @@ fn main() {
 
     println!("=== CNET UNIFIED SYSTEM SUITE v25.0 (AMD RYZEN + NVIDIA RTX RUST) ===");
     println!(
-        "[ORCHESTRATION] Servidor de Gobernancia Segura: AMD-Pstate EPP + NVML + Staccato Pulse"
+        "[ORCHESTRATION] Secure Governance Daemon: AMD-Pstate EPP + NVML + Staccato Pulse"
     );
 
     let mut thermal_gov = AmdNvidiaThermalGovernor::new();

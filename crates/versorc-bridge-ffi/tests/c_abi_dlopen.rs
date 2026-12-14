@@ -1,6 +1,6 @@
 //! Real C-ABI FFI + dynamic `dlopen`/`dlsym` + header conformance tests.
 //!
-//! Zero mock data: uses a real 64-byte aligned `.vrc` container written by
+//! Physical FFI verification: uses a real 64-byte aligned `.vrc` container written by
 //! `VrcFileWriter::write_to_file` and exercises every exported `extern "C"` entrypoint.
 
 use std::ffi::CString;

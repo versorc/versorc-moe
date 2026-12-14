@@ -216,7 +216,7 @@ impl GpuOmniOrchestrator {
                 return Ok(dptr);
             }
         }
-        Err("Fallo en cuMemAlloc_v2: No se pudo asignar VRAM en dGPU")
+        Err("cuMemAlloc_v2 failed: Unable to allocate dGPU VRAM")
     }
 
     pub fn free_vram(&self, dptr: CUdeviceptr) {

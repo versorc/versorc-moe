@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC: PRODUCTION A/B SILICON AUDIT BENCHMARK
 // Empirical Comparison: System OFF (Scalar Fallback) vs System ON (Versorc Native)
-// Zero mock data. Empirical measurements in nanoseconds.
+// Empirical measurements in nanoseconds. Zero placeholder timings.
 // ============================================================================
 
 use std::hint::black_box;
@@ -217,6 +217,6 @@ fn main() {
 
     println!("================================================================================");
     println!(" INTEGRITY VERDICT: ALL DATA EMPIRICALLY MEASURED IN HARDWARE");
-    println!(" Zero mock data, zero static assumptions, 100% functional silicon pipeline.");
+    println!(" Physical hardware pipeline, zero static assumptions, 100% silicon execution.");
     println!("================================================================================");
 }

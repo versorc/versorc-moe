@@ -144,13 +144,13 @@ impl SiliconTrafficOrchestrator {
                     return TargetHardware::CpuSimd;
                 }
 
-                // Default balanceado
+                // Balanced default
                 TargetHardware::CpuSimd
             }
         }
     }
 
-    /// Ejecuta y despacha el lote completo de instrucciones coalescidas
+    /// Executes and dispatches the full coalesced batch of instructions
     pub fn process_batch(&mut self, cpu_temp_c: f64) -> usize {
         let mut executed = 0;
 

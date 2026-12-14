@@ -6,7 +6,6 @@ description = "VersorC Python Bridge: PyO3 native bindings for the VersorC MoE r
 license = "Apache-2.0"
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 publish = false
 
 [lib]

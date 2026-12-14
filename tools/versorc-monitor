@@ -36,8 +36,7 @@ def strip_ansi(s):
 
 def visible_len(s):
     clean = strip_ansi(s)
-    emoji_count = sum(clean.count(e) for e in ['🖥️', '⚡', '🌀', '📊', '🌡️', '💾', '🧠', '🎮', '🚀'])
-    return len(clean) + emoji_count
+    return len(clean)
 
 def pad(text, width):
     vlen = visible_len(text)
@@ -92,7 +91,7 @@ def read_hwmon_sensors():
             
     return sensors
 
-# NVML FFI para la dGPU NVIDIA RTX 4050
+# NVML FFI for NVIDIA RTX 4050 dGPU
 nvml = None
 nvml_device = None
 

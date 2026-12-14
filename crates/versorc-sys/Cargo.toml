@@ -7,7 +7,6 @@ license = "Apache-2.0"
 description = "VersorC Systems: Low-level Linux DRM sysfs, NVML thermal governor, and hardware memory hierarchy profiler."
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["telemetry", "sysfs", "drm", "nvml", "hardware"]
 categories = ["hardware-support"]
 autobins = false

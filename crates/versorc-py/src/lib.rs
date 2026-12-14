@@ -7,7 +7,7 @@
 // and `versorc_cli::serve::format_chat_prompt` formats ChatML/Granite/OLMoE
 // chat turns identically to `versorc serve` and `versorc chat`.
 //
-// Zero mock data: every call drives the real engine. There are no stubs, no
+// Physical execution guarantee: every call drives the real engine. There are no stubs,
 // canned strings and no silent fallbacks — errors surface as Python exceptions.
 // ============================================================================
 

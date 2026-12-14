@@ -49,9 +49,9 @@ pub enum HardwareLimitError {
 impl std::fmt::Display for HardwareLimitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HardwareLimitError::CudaDriverUnavailable => write!(f, "CUDA Driver no disponible en este host"),
-            HardwareLimitError::AllocationFailed => write!(f, "Fallo al asignar memoria VRAM en GPU"),
-            HardwareLimitError::TransferFailed => write!(f, "Fallo en la transferencia DMA Host-to-Device"),
+            HardwareLimitError::CudaDriverUnavailable => write!(f, "CUDA Driver unavailable on this host"),
+            HardwareLimitError::AllocationFailed => write!(f, "Failed to allocate GPU VRAM memory"),
+            HardwareLimitError::TransferFailed => write!(f, "DMA Host-to-Device transfer failed"),
         }
     }
 }
