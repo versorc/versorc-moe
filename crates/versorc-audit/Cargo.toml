@@ -17,7 +17,7 @@ versorc-core = { path = "../versorc-core" }
 versorc-compiler = { path = "../versorc-compiler" }
 versorc-runtime = { path = "../versorc-runtime" }
 versorc-tiering = { path = "../versorc-tiering" }
-versorc-libdis = { path = "../versorc-libdis" }
+versorc-libdis = { workspace = true }
 versorc-arx-hash = { path = "../versorc-arx-hash" }
 versorc-bridge-ffi = { path = "../versorc-bridge-ffi" }
 versorc-sys = { path = "../versorc-sys" }

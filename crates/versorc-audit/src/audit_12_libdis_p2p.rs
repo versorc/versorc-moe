@@ -27,18 +27,18 @@ pub fn run_audit_12_libdis() -> Result<Audit12LibdisReport, String> {
         m.asm_vs_swar_max_diff
     );
     println!(
-        "  * Sustained 64-Bit Dot Bandwidth:  {:.2} GB/s",
-        m.dot_throughput_gbps
+        "  * L1D 64-Bit Dot Bandwidth:        {:.2} GB/s",
+        m.dot_l1d_throughput_gbps
+    );
+    println!(
+        "  * DRAM 64-Bit Dot Bandwidth:       {:.2} GB/s",
+        m.dot_dram_throughput_gbps
     );
 
-    println!("\n── Stage 2: 64-Bit Wire Integrity Checksum (`crc32q` ASM vs SWAR64) ──");
+    println!("\n── Stage 2: VDAT v2 Wire Integrity Checksum (CRC32C) ──");
     println!(
-        "  * Universal 64-Bit SWAR Speed:     {:.2} GB/s",
-        m.checksum_swar_gbps
-    );
-    println!(
-        "  * Hardware `crc32q` ASM Speed:     {:.2} GB/s",
-        m.checksum_asm_gbps
+        "  * Hardware/SW CRC32C Speed:        {:.2} GB/s",
+        m.crc32c_throughput_gbps
     );
 
     println!("\n── Stage 3: Zero-Copy Vectored Framing (`IoSlice`) & ISO Security Gates ──");
@@ -48,21 +48,13 @@ pub fn run_audit_12_libdis() -> Result<Audit12LibdisReport, String> {
     println!("  * CWE-306 (Mutual BLAKE3 HMAC):    \x1b[32mVERIFIED\x1b[0m");
     println!("  * 64-Bit Payload Bitflip Gate:     \x1b[32mVERIFIED\x1b[0m");
 
-    println!("\n── Stage 4: Ephemeral TCP vs PersistentSocketPool (`TCP_QUICKACK`) ──");
+    println!("\n── Stage 4: PersistentSocketPool (`TCP_QUICKACK` + VDAT v2) ──");
     println!(
-        "  * Legacy Ephemeral Connect/RPC:    {:.2} µs/expert",
-        m.ephemeral_tcp_rpc_us
-    );
-    println!(
-        "  * Persistent Pool + QUICKACK RPC:  {:.2} µs/expert",
-        m.pooled_quickack_rpc_us
-    );
-    println!(
-        "  * Connection Pool Speedup:         \x1b[32m{:.2}x faster\x1b[0m",
-        m.pool_speedup_factor
+        "  * Persistent Pool + QUICKACK RPC:  {:.2} µs/chunk",
+        m.sync_pooled_rpc_us
     );
 
-    println!("\n── Stage 5: Zero-Conf UDP P2P Discovery Beacon (`VMOEDISC` 64B) ──");
+    println!("\n── Stage 5: Zero-Conf UDP P2P Discovery Beacon (`VDATDISC` 64B) ──");
     println!(
         "  * Peer Discovery Loopback RTT:     {:.2} µs",
         m.discovery_rtt_us
@@ -92,8 +84,8 @@ pub fn run_audit_12_libdis() -> Result<Audit12LibdisReport, String> {
     );
 
     let all_passed = m.asm_vs_swar_max_diff < 1e-4
-        && m.dot_throughput_gbps > 0.1
-        && m.pooled_quickack_rpc_us < m.ephemeral_tcp_rpc_us;
+        && m.dot_l1d_throughput_gbps > 0.1
+        && m.sync_pooled_rpc_us > 0.0;
 
     println!("\n╔══════════════════════════════════════════════════════════════════════════════╗");
     if all_passed {

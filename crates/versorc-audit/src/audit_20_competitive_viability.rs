@@ -10,7 +10,7 @@
 // 7. Electrical Power Draw, Joules/Token & Battery Autonomy (Tokens/Wh)
 // 8. Memory Residency Footprint, Page Faults & Guardrail I-2 (Zero PCIe Readback)
 // 9. Deterministic Tool-Calling Fidelity & Zero-Schema-Echo Verification
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::Path;
@@ -996,15 +996,46 @@ pub fn run_viability_benchmark(
         }
 
         let trimmed_json = out_str.trim().trim_end_matches("```").trim().to_string();
-        let is_json = serde_json::from_str::<serde_json::Value>(&trimmed_json).is_ok();
+        let parsed_json = serde_json::from_str::<serde_json::Value>(&trimmed_json).ok();
+        let is_json = parsed_json.is_some();
         let echoes_schema = out_str.contains("properties")
             || out_str.contains("description")
             || out_str.contains("type\": \"object");
-        let matches_tool = out_str.contains("get_current_weather");
+        let extracted_name = parsed_json.as_ref().and_then(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .or_else(|| {
+                    v.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                })
+        });
+        let matches_tool = extracted_name == Some("get_current_weather");
+        let argument_keys_valid = matches_tool
+            && parsed_json
+                .as_ref()
+                .and_then(|v| {
+                    v.get("arguments")
+                        .or_else(|| v.get("function").and_then(|f| f.get("arguments")))
+                })
+                .map(|args_val| {
+                    if let Some(obj) = args_val.as_object() {
+                        obj.contains_key("location") || obj.contains_key("city")
+                    } else if let Some(s) = args_val.as_str() {
+                        serde_json::from_str::<serde_json::Value>(s)
+                            .ok()
+                            .and_then(|inner| inner.as_object().cloned())
+                            .map(|obj| obj.contains_key("location") || obj.contains_key("city"))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
 
         println!(
-            "        Output: '{}' | Valid JSON: {} | Matches Target: {} | Schema Echo Detected: {}",
-            trimmed_json, is_json, matches_tool, echoes_schema
+            "        Output: '{}' | Valid JSON: {} | Matches Target (Exact): {} | Args Valid: {} | Schema Echo Detected: {}",
+            trimmed_json, is_json, matches_tool, argument_keys_valid, echoes_schema
         );
 
         Some(ToolCallingFidelityResult {
@@ -1015,7 +1046,7 @@ pub fn run_viability_benchmark(
             target_tool: "get_current_weather".to_string(),
             matches_expected_tool: matches_tool,
             schema_echo_detected: echoes_schema,
-            argument_keys_valid: matches_tool,
+            argument_keys_valid,
         })
     } else {
         None

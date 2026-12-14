@@ -62,7 +62,7 @@ fn deepseek_forward_mechanics() {
     println!("deterministic: {:?}", a.text);
 }
 
-/// NOT PASSING — this is the gate the directive asks for, kept as a red test.
+/// NOT PASSING — coherence regression gate, kept as a tracked failing test.
 /// Measured: the first predicted token is right ("\n" for `def add(a, b):`,
 /// " Paris" for the France prompt) but generation degenerates into repeated
 /// CJK fragments within a few tokens. Root cause not yet isolated.

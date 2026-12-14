@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT SUITE: COMPREHENSIVE EMPIRICAL DIAGNOSTIC BATTERY
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 pub mod audit_01_fidelity;
@@ -30,6 +30,10 @@ pub mod audit_19_post_inference_telemetry;
 pub mod audit_20_competitive_viability;
 pub mod audit_22_tool_grammar_execution;
 pub mod audit_23_agent_tool_pathologies;
+pub mod audit_24_real_world_eval;
+#[cfg(feature = "moe")]
+pub mod audit_25_silicon_roofline;
+pub mod audit_26_module_matrix;
 pub mod crucible;
 pub mod diagnostic;
 pub mod provenance;

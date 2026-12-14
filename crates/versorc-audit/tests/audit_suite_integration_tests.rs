@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT SUITE INTEGRATION TESTS
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::{Path, PathBuf};
@@ -401,14 +401,19 @@ fn test_audit_08_multitier_gap_topology_optimizer() {
     );
 
     // Verify layer-minimum quota: every layer has >= 5% hot neurons
-    for l in 0..total_layers {
+    for (l, &hot_count) in solution
+        .layer_hot_counts
+        .iter()
+        .enumerate()
+        .take(total_layers)
+    {
         assert!(
-            solution.layer_hot_counts[l] >= (d_ff as f32 * 0.05).round() as usize,
+            hot_count >= (d_ff as f32 * 0.05).round() as usize,
             "Layer {} violated minimum hot quota",
             l
         );
         assert!(
-            solution.layer_hot_counts[l] <= (d_ff as f32 * 0.25).round() as usize,
+            hot_count <= (d_ff as f32 * 0.25).round() as usize,
             "Layer {} violated maximum hot ceiling (25%)",
             l
         );

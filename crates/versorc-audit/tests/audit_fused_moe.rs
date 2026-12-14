@@ -1,6 +1,6 @@
 #![cfg(feature = "moe")]
 //! Benchmark & Numerical Parity Verification: Fused VRAM MoE Pipeline vs Sequential Vulkan vs CPU AVX2.
-//! Adheres strictly to RULE[user_global]: Zero mock data, physical silicon, real model weights.
+//! Hardware Integrity: Physical silicon execution using real model weights.
 
 use std::path::Path;
 use std::sync::Arc;

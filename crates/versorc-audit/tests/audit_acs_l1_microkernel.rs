@@ -15,8 +15,8 @@
 //!     AVX2 result verified equal to the scalar one.
 //!
 //! Hardware counters: `perf` is not installed on this host and
-//! `/proc/sys/kernel/perf_event_paranoid = 2`, so `perf stat -e L1-dcache-*` cannot be run as
-//! the directive specifies. `perf_event_open` is attempted directly (user-space only) and the
+//! `/proc/sys/kernel/perf_event_paranoid = 2`, so `perf stat -e L1-dcache-*` cannot be run in
+//! unprivileged mode. `perf_event_open` is attempted directly (user-space only) and the
 //! exact errno is reported either way — no hit rate is invented if the kernel refuses.
 use std::time::Instant;
 use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};

@@ -31,7 +31,7 @@ fn test_granite_autonomous_coherence() {
     assert_eq!(m.cfg.logit_scale, 6.0);
     assert!(m.cfg.norm_topk_prob);
 
-    let prompt = "<|start_of_role|>user<|end_of_role|>Hola, ¿cómo te llamas y para qué fuiste entrenado?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";
+    let prompt = "<|start_of_role|>user<|end_of_role|>Hello, what is your name and what were you trained for?<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";
     let mut ids = m.tokenizer.encode(prompt);
     if let Some(b) = m.cfg.bos_id {
         if ids.first() != Some(&b) {
@@ -88,7 +88,7 @@ fn test_granite_clifford3_coherence() {
         .expect("Granite clifford3 container not found in models/");
 
     let mut m = DeepSeekModel::open_autonomous(p, 512, true).expect("open granite clifford3");
-    let prompt = "<|start_of_role|>user<|end_of_role|>Hola<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";
+    let prompt = "<|start_of_role|>user<|end_of_role|>Hello<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>";
     let mut ids = m.tokenizer.encode(prompt);
     if let Some(b) = m.cfg.bos_id {
         if ids.first() != Some(&b) {

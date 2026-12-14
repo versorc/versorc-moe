@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 02: LOOKAHEAD PREDICTOR ACCURACY
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 //
 // The previous implementation fabricated the activation trajectory with
 // sin/cos of the index, fabricated cluster weights from `(c*31 + j*13) % 2`,

@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 06: SYMBIOTIC INTERCEPTION & MULTI-SCALE BREAKEVEN PHYSICS
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::sync::atomic::{AtomicBool, Ordering};

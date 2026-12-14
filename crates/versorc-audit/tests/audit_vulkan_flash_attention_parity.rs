@@ -1,7 +1,7 @@
 //! Empirical integration test for Audit 15: Vulkan VRAM KV-Cache & FlashAttention SDPA
 //! on physical GPU silicon (NVIDIA RTX 4050).
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 #[test]
 #[ignore = "requires Vulkan compute device (GPU)"]

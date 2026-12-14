@@ -1,7 +1,7 @@
 // ============================================================================
 // AUDIT 18: ENDPOINT CONNECTION, REAL-TIME THROUGHPUT & PROTOCOL MONITOR
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use serde::{Deserialize, Serialize};

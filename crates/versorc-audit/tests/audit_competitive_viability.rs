@@ -1,6 +1,6 @@
 #![cfg(feature = "moe")]
 //! Empirical Integration Test for Audit 20: 9-Stage Competitive Viability Benchmark Battery.
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::path::Path;
 use versorc_audit::audit_20_competitive_viability::{

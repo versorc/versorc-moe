@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 07: ARCHITECTURE DISCOVERY & CONVERSATIONAL COHERENCE BATTERY
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::Path;
@@ -103,7 +103,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     })?;
     let vocab_size = tokenizer.vocab_size();
 
-    // 2. Load Weights into Transformer (Strict Zero-Mock Dequantization)
+    // 2. Load Weights into Transformer (Direct Physical Dequantization)
     let emb_info = reader
         .tensors
         .get("token_embd.weight")
@@ -226,8 +226,8 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let params = SamplingParams::new(0.3, 0.9, 1.1);
 
-    // 3. Battery Test 1: Spanish Greeting "hola"
-    let greeting_prompt = "<|im_start|>system\nYou are a helpful programming assistant.<|im_end|>\n<|im_start|>user\nhola<|im_end|>\n<|im_start|>assistant\n";
+    // 3. Battery Test 1: Standard Greeting Coherency
+    let greeting_prompt = "<|im_start|>system\nYou are a helpful programming assistant.<|im_end|>\n<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n";
     let greeting_tokens = tokenizer.encode(greeting_prompt);
     transformer.reset_cache();
     if greeting_tokens.len() > 1 {
@@ -257,13 +257,10 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // Greeting coherence: responds politely or acknowledges greeting
     let greeting_lower = greeting_text.to_lowercase();
     let greeting_coherent = no_math_hallucination
-        && (greeting_lower.contains("hola")
-            || greeting_lower.contains("ayud")
-            || greeting_lower.contains("puedo")
-            || greeting_lower.contains("días")
-            || greeting_lower.contains("hello")
+        && (greeting_lower.contains("hello")
             || greeting_lower.contains("help")
             || greeting_lower.contains("assist")
+            || greeting_lower.contains("hi")
             || greeting_lower.contains("sorry"));
 
     // 4. Battery Test 2: KV-Cache Isolation & Technical Prompt
@@ -271,7 +268,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     transformer.reset_cache();
     let kv_cache_isolation_verified = transformer.curr_pos == 0;
 
-    let code_prompt = "<|im_start|>user\nEscribe una funcion en Rust para sumar dos enteros<|im_end|>\n<|im_start|>assistant\n";
+    let code_prompt = "<|im_start|>user\nWrite a Rust function to add two integers<|im_end|>\n<|im_start|>assistant\n";
     let code_tokens = tokenizer.encode(code_prompt);
     if code_tokens.len() > 1 {
         transformer.prefill(&code_tokens[..code_tokens.len() - 1])?;

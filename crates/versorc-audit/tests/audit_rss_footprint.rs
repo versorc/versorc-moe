@@ -14,7 +14,7 @@ use std::path::Path;
 use versorc_runtime::deepseek::DeepSeekModel;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
-/// The gate from the directive, in KiB.
+/// Anonymous RSS gate limit, in KiB.
 const RSS_ANON_GATE_KIB: u64 = 512 * 1024;
 
 fn status_field(name: &str) -> u64 {

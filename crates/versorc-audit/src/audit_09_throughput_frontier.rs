@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 09: THROUGHPUT FRONTIER & SUB-MILLISECOND DISPATCH BATTERY
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Hardware Resilient Logging
+// Hardware Integrity: Empirical Verification Only, Hardware Resilient Logging
 // ============================================================================
 
 use std::fs::OpenOptions;

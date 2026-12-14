@@ -3,7 +3,7 @@
 //! Validates full GPU device-local execution of the complete dense attention block:
 //! RMSNorm -> GEMV Q/K/V -> RoPE -> KV Cache Store -> SDPA -> GEMV Wo -> Residual Add
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::sync::Arc;
 use std::time::Instant;

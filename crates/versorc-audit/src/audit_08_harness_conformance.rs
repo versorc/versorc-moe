@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 08: END-TO-END PIPELINE DIAGNOSTIC & HARNESS CONFORMANCE
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::Path;
@@ -354,7 +354,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     for i in 0..8 {
         test_prompt.push_str(&format!("- fn_{}(arg: str): Routine #{}\n", i, i));
     }
-    test_prompt.push_str("<|im_end|>\n<|im_start|>user\nEscribe una funcion simple en Rust para sumar<|im_end|>\n<|im_start|>assistant\n");
+    test_prompt.push_str("<|im_end|>\n<|im_start|>user\nWrite a simple Rust function to add two numbers<|im_end|>\n<|im_start|>assistant\n");
 
     let prompt_tokens = tokenizer.encode(&test_prompt);
     let prompt_token_count = prompt_tokens.len();

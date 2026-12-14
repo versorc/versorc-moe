@@ -1,7 +1,7 @@
 // ============================================================================
 // AUDIT 19: POST-INFERENCE TELEMETRY, LOG AUDITING & AGENTIC TRUNCATION DETECTOR
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use serde::{Deserialize, Serialize};

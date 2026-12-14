@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 01: CLIFFORD GEOMETRIC FIDELITY & COMPOUNDING DRIFT
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::Path;
@@ -61,9 +61,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (num / den).clamp(-1.0, 1.0)
 }
 
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
+use versorc_core::math::silu;
 
 /// Dense reference SwiGLU forward pass for a single token
 pub fn forward_dense_swiglu(

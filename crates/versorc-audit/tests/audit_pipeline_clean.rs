@@ -38,12 +38,12 @@ fn shipped_container_has_zero_cold_neurons() {
     assert!(std::path::Path::new(VRC).exists(), "{} missing", VRC);
     let engine = versorc_runtime::VrcRuntimeEngine::open(VRC).expect("open container");
     let layers = engine.total_layers();
-    for l in 0..layers {
+    for (l, layer) in engine.layers.iter().enumerate().take(layers) {
         assert_eq!(
-            engine.layers[l].cold_clusters_count, 0,
+            layer.cold_clusters_count, 0,
             "layer {} still carries cold clusters",
             l
         );
-        assert!(engine.layers[l].hot_neurons_count > 0);
+        assert!(layer.hot_neurons_count > 0);
     }
 }

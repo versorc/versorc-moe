@@ -700,12 +700,12 @@ fn test_real_olmoe_generation_spanish_prompts() {
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
 
     let test_prompts = [
-        "Escribe una funcion en Rust para sumar dos numeros enteros.",
-        "Explica como funciona la memoria cache en un procesador moderno.",
+        "Write a Rust function to add two integer numbers.",
+        "Explain how cache memory works in a modern processor.",
     ];
 
     for user_prompt in &test_prompts {
-        println!("\n=== Testing Spanish Prompt: '{}' ===", user_prompt);
+        println!("\n=== Testing English Prompt: '{}' ===", user_prompt);
         let prompt = format!("<|user|>\n{}\n<|assistant|>\n", user_prompt);
         let tokens = model.tokenizer.encode(&prompt);
         let mut all_tokens = tokens.clone();
@@ -769,12 +769,12 @@ fn test_real_olmoe_flea_prompt() {
     };
 
     let mut model = DeepSeekModel::open_autonomous(p.to_str().unwrap(), 512, false).unwrap();
-    let user_prompt = "que es peligroso para las pulgas";
+    let user_prompt = "what is dangerous for fleas";
     println!(
         "\n=== Testing Flea Prompt with System Conditioning: '{}' ===",
         user_prompt
     );
-    let prompt = format!("<|system|>\nYou are a helpful assistant. Please answer clearly in Spanish.<|user|>\n{}\n<|assistant|>\n", user_prompt);
+    let prompt = format!("<|system|>\nYou are a helpful assistant. Please answer clearly in English.<|user|>\n{}\n<|assistant|>\n", user_prompt);
     let tokens = model.tokenizer.encode(&prompt);
     let mut all_tokens = tokens.clone();
     if all_tokens.first() != Some(&50279) {

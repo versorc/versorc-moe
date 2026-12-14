@@ -1,7 +1,7 @@
 //! Empirical integration test for Audit 14: Vulkan Dense Transformer Primitives
 //! (RMSNorm, RoPE NeoX/LLaMA, SiLU-Mul) on physical GPU silicon.
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 #[test]
 #[ignore = "requires Vulkan compute device (GPU)"]

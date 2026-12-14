@@ -15,6 +15,7 @@ use rand_chacha::ChaCha8Rng;
 use std::time::Instant;
 
 use versorc_core::gguf::vrc_asym64::{cosine, matvec_asym64_auto, quantize_asym64_refined};
+use versorc_core::vrc::matvec_clifford3_parallel;
 use versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2;
 use versorc_math::quantization::Clifford3BitCacheLine64;
 use versorc_math::versor::DyadicWalshVersor;
@@ -210,75 +211,76 @@ fn test_clifford3_deepseek_moe_expert_e2e() {
     let up_c3 = quantize_clifford3_matrix(&w_up_f32, d_ff, d_model, seed_base);
     let down_c3 = quantize_clifford3_matrix(&w_down_f32, d_model, d_ff, seed_base);
 
-    // Verificación de alineación física L1
+    // L1 physical alignment check
     assert_eq!(gate_c3.len(), (d_ff * d_model / 128) * 64);
     assert_eq!(gate_c3.len() % 64, 0);
     assert_eq!(down_c3.len(), (d_model * d_ff / 128) * 64);
     assert_eq!(down_c3.len() % 64, 0);
 
+    let versor_2048 = DyadicWalshVersor::new(d_model, seed_base);
+    let versor_1408 = DyadicWalshVersor::new(d_ff, seed_base);
+
     let t_c3_start = Instant::now();
 
-    // 1. Pre-rotar h_input a nivel capa (UNA SOLA VEZ)
+    // 1. Pre-rotate h_input once per layer
     let mut h_rot = h_input.clone();
-    let versor_2048 = DyadicWalshVersor::new(d_model, seed_base);
     versor_2048.apply_in_place(&mut h_rot);
 
-    // 2. Proyecciones Gate y Up usando h_rot directamente en AVX2
+    // 2. Gate and Up projections using h_rot directly in AVX2 (row-block parallel matching Asym64)
     let mut gate_c3_out = vec![0.0f32; d_ff];
     let mut up_c3_out = vec![0.0f32; d_ff];
-    matvec_clifford_3bit_bytes_prerotated_avx2(&gate_c3, d_ff, d_model, &h_rot, &mut gate_c3_out);
-    matvec_clifford_3bit_bytes_prerotated_avx2(&up_c3, d_ff, d_model, &h_rot, &mut up_c3_out);
+    matvec_clifford3_parallel(&gate_c3, d_ff, d_model, &h_rot, &mut gate_c3_out);
+    matvec_clifford3_parallel(&up_c3, d_ff, d_model, &h_rot, &mut up_c3_out);
 
-    // 3. SwiGLU no lineal
+    // 3. Nonlinear SwiGLU activation
     let mut act_c3 = vec![0.0f32; d_ff];
     for i in 0..d_ff {
         act_c3[i] = silu(gate_c3_out[i]) * up_c3_out[i];
     }
     let cos_act = cosine(&act_c3, &act_ref);
 
-    // 4. Rotar act_c3 con 11 mariposas H_128 (DyadicWalshVersor con dim=1408 lo hace automáticamente)
-    let versor_1408 = DyadicWalshVersor::new(d_ff, seed_base);
+    // 4. Rotate act_c3 with 11 H_128 butterflies (handled automatically by DyadicWalshVersor for dim=1408)
     versor_1408.apply_in_place(&mut act_c3);
 
-    // 5. Proyección Down directa al espacio canónico d_model (SIN DESROTACIÓN PASO 7)
+    // 5. Direct Down projection back to canonical d_model space (fused derotation)
     let mut y_c3 = vec![0.0f32; d_model];
-    matvec_clifford_3bit_bytes_prerotated_avx2(&down_c3, d_model, d_ff, &act_c3, &mut y_c3);
+    matvec_clifford3_parallel(&down_c3, d_model, d_ff, &act_c3, &mut y_c3);
     let time_c3 = t_c3_start.elapsed();
 
     let cos_c3 = cosine(&y_c3, &y_ref);
     let cos_gate = cosine(&gate_c3_out, &gate_ref);
     let cos_up = cosine(&up_c3_out, &up_ref);
-    println!("* [Diagnostic Gate]   Coseno vs FP32: {:.6}", cos_gate);
-    println!("* [Diagnostic Up]     Coseno vs FP32: {:.6}", cos_up);
-    println!("* [Diagnostic SwiGLU] Coseno vs FP32: {:.6}", cos_act);
+    println!("* [Diagnostic Gate]   Cosine vs FP32: {:.6}", cos_gate);
+    println!("* [Diagnostic Up]     Cosine vs FP32: {:.6}", cos_up);
+    println!("* [Diagnostic SwiGLU] Cosine vs FP32: {:.6}", cos_act);
     println!(
-        "* [v6 Clifford3]     Latencia: {:>8.2?} | Coseno Compuesto vs FP32: {:.6}",
+        "* [v6 Clifford3]     Latency: {:>8.2?} | Compound Cosine vs FP32: {:.6}",
         time_c3, cos_c3
     );
 
     let speedup = time_asym.as_secs_f64() / time_c3.as_secs_f64();
     println!(
-        "* ACELERACIÓN SILICIO: {:.2}x más rápido que Asym64",
+        "* SILICON SPEEDUP:     {:.2}x faster than Asym64",
         speedup
     );
-    println!("* AHORRO DE BUS:       -11.11% (de 72B a 64B por cada 128 pesos)");
-    println!("* ALINEACIÓN L1:       100% bloques de 64 bytes (CERO split loads)");
+    println!("* BUS SAVINGS:         -11.11% (64B vs 72B per 128 weights)");
+    println!("* L1 ALIGNMENT:        100% 64-byte cache-line blocks (ZERO split loads)");
     println!("===============================================================================\n");
 
-    // Assertions de calidad y corrección
+    // Quality and correctness assertions
     assert!(
         cos_gate >= 0.985,
-        "Coseno Gate Clifford3 {} debe ser >= 0.985",
+        "Clifford3 Gate cosine {} must be >= 0.985",
         cos_gate
     );
     assert!(
         cos_up >= 0.985,
-        "Coseno Up Clifford3 {} debe ser >= 0.985",
+        "Clifford3 Up cosine {} must be >= 0.985",
         cos_up
     );
     assert!(
         cos_c3 >= 0.960,
-        "Coseno Compuesto SwiGLU Clifford3 {} debe ser >= 0.960",
+        "Clifford3 SwiGLU compound cosine {} must be >= 0.960",
         cos_c3
     );
     // Guarantee the 11.11% footprint reduction & 64B cache-line stride over Asym64 (72B vs 64B per 128 weights).
@@ -402,12 +404,15 @@ fn test_clifford3_vs_asym64_fp32_quality_and_throughput_benchmark() {
 
     let w_c3 = quantize_clifford3_matrix(&w_f32, rows, cols, seed);
     let mut y_c3 = vec![0.0f32; rows];
-    let x_warm = rotate_clifford3_padded(&x_f32, seed);
-    matvec_clifford_3bit_bytes_prerotated_avx2(&w_c3, rows, cols, &x_warm, &mut y_c3); // warmup
+    let versor_1024 = DyadicWalshVersor::new(cols, seed);
+    let mut x_rot = x_f32.clone();
+    versor_1024.apply_in_place(&mut x_rot);
+    matvec_clifford3_parallel(&w_c3, rows, cols, &x_rot, &mut y_c3); // warmup
     let t_c3 = Instant::now();
     for _ in 0..iters {
-        let x_rot = rotate_clifford3_padded(&x_f32, seed);
-        matvec_clifford_3bit_bytes_prerotated_avx2(&w_c3, rows, cols, &x_rot, &mut y_c3);
+        x_rot.copy_from_slice(&x_f32);
+        versor_1024.apply_in_place(&mut x_rot);
+        matvec_clifford3_parallel(&w_c3, rows, cols, &x_rot, &mut y_c3);
     }
     let dt_c3 = t_c3.elapsed();
 

@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 03: HARDWARE COUNTERS, ZERO-ALLOC & CACHE LOCALITY
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 //
 // The previous implementation reported `heap_allocations = 0` as a literal and
 // took the L1d efficiencies from 4/64 and 1.0. Both are gone: the heap delta is

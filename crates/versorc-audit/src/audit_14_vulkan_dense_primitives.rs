@@ -3,7 +3,7 @@
 //! Validates empirical execution on physical GPU silicon (NVIDIA RTX 4050 / AMD 680M)
 //! and asserts numerical parity against CPU AVX2/scalar reference within strict tolerances.
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::sync::Arc;
 use std::time::Instant;

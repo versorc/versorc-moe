@@ -5,7 +5,7 @@
 //!   - Attractor 1: AMD Radeon 680M (DDR5 UMA Zero-Copy @ 50 GB/s, Wave64)
 //!   - Attractor 2: AMD Ryzen 7 Zen 4 (AVX2 + Linux io_uring NVMe DMA @ 3.5 GB/s)
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::sync::Arc;
 use std::time::Instant;

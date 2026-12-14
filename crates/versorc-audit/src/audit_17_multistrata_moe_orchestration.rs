@@ -5,7 +5,7 @@
 //!   - Stratum 1 (DramWarm): Transparent HugePage (THP) Host RAM via AVX2
 //!   - Stratum 2 (LibdisRemote): Peer-to-Peer Zero-Copy VMOE Distributed Network Shards
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::sync::Arc;
 use std::time::Instant;

@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 05: TRIAD COMPRESSION & BUS BANDWIDTH BUDGET
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::path::Path;

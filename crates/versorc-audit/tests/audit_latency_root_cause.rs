@@ -1,6 +1,6 @@
 #![cfg(feature = "moe")]
 //! Benchmark & Parity Verification: Baseline vs Optimized Vulkan Asym64 GEMV Shader.
-//! Adheres strictly to RULE[user_global]: Zero mock data, real physical silicon, real model weights.
+//! Hardware Integrity: Physical silicon execution using real GGUF/VRC model weights.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -218,7 +218,7 @@ fn test_optimized_asym64_gemv_benchmark_and_parity() {
     let speedup = base_total / opt_total;
     println!("── [3] GPU Optimized Shader ──\n  gate: {:.1} µs | up: {:.1} µs | down: {:.1} µs | Total: {:.1} µs", og.1, ou.1, od.1, opt_total);
     println!(
-        "  ⚡ Speedup vs Baseline: {:.2}x ({:.1} µs vs {:.1} µs)",
+        "  Speedup vs Baseline: {:.2}x ({:.1} µs vs {:.1} µs)",
         speedup, opt_total, base_total
     );
 

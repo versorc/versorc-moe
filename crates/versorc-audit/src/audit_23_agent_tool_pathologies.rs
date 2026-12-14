@@ -133,7 +133,7 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
 
     // Case 1E: Markdown Python code block must NOT silently mutate by default,
     // and only recovers to write_file when implicit mutations are explicitly enabled.
-    let md_python = "Sí, puedo escribir el código en un archivo Python y guardarlo en el sistema. Aquí te muestro cómo podrías crear un archivo llamado count_cards_in_live_Poker.py con el siguiente contenido:\n```python\nimport os\nprint('poker')\n```";
+    let md_python = "Yes, I can write the code to a Python file and save it to disk. Here is how you can create a file named count_cards_in_live_Poker.py with the following content:\n```python\nimport os\nprint('poker')\n```";
     if extract_tool_call_validated(md_python, Some(&hermes_tools)).is_some() {
         return Err(
             "Gate 1E Failed: safe default allowed implicit markdown->write_file mutation"

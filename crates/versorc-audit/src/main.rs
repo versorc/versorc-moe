@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT CLI: DIAGNOSTIC BATTERY RUNNER
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::env;
@@ -50,8 +50,14 @@ fn print_usage() {
     );
     println!("  viability      Audit 20: Competitive Viability Battery (Prefill, Decode, J/tok vs Ollama)");
     println!("  tool-grammar   Audit 22: Tool Grammar & Structured Logit Masking Engine");
-    println!("  agent-pathologies Audit 23: Agent Tool Pathologies, Hallucination Recovery & Shell Sanitization\n");
+    println!("  agent-pathologies Audit 23: Agent Tool Pathologies, Hallucination Recovery & Shell Sanitization");
+    println!("  real-eval      Audit 24: 7-Gate Industrial Inference & Coherence Scorecard (MLPerf/NIAH/IFEval/BFCL/pass@1)");
+    println!("  silicon-roofline Audit 25: Hard Silicon Roofline (S1-S7 VkQueryPool/BW/Overlap/p99/tok/J) & Harness Bridge (H1-H3)");
+    println!("  module-matrix  Audit 26: Module-Associated Unit Test Matrix & Model-Agnostic .vrc Evaluator (--vrc <path> | --all-models)\n");
     println!("Options:");
+    println!("  --external     Evaluate an already-running HTTP server (--host/--port) in real-eval");
+    println!("  --model <id>   Explicit model ID override when using --external");
+    println!("  --out <path>   Output JSON path for real-eval scorecard (default: audit/real_world_eval_latest.json)");
     println!("  --file <path>  Audit log path (default: audit/inference_audit.jsonl)");
     println!("  --tail <N>     Show only the last N requests in telemetry report");
     println!("  --gguf <path>  Path to GGUF model (default: auto-detected in ./models/)");
@@ -589,6 +595,141 @@ fn main() {
                         "\x1b[31m[ERROR] Agent pathologies audit failed: {}\x1b[0m",
                         e
                     );
+                    std::process::exit(1);
+                }
+            }
+        }
+        "real-eval" | "e2e-eval" | "audit-24" => {
+            let host = parse_arg(rest, "--host").unwrap_or_else(|| "127.0.0.1".to_string());
+            let port: u16 = parse_arg(rest, "--port")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(11434);
+            let external_endpoint = rest.iter().any(|a| a == "--external");
+            let model_override = parse_arg(rest, "--model");
+            let ctx_size: usize = parse_arg(rest, "--ctx")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8192);
+            let output_json_path = parse_arg(rest, "--out")
+                .unwrap_or_else(|| "audit/real_world_eval_latest.json".to_string());
+            let gguf = parse_arg(rest, "--gguf");
+            let vrc = parse_arg(rest, "--vrc")
+                .or_else(|| if gguf.is_some() { None } else { default_vrc_path() });
+
+            let cfg = audit_24_real_world_eval::RealWorldEvalConfig {
+                vrc_path: vrc,
+                gguf_path: gguf,
+                host,
+                port,
+                external_endpoint,
+                model_override,
+                ctx_size,
+                output_json_path: output_json_path.clone(),
+            };
+            match audit_24_real_world_eval::run_real_world_eval(&cfg) {
+                Ok(rep) => {
+                    audit_24_real_world_eval::print_real_world_eval_report(&rep);
+                    println!("  * JSON Scorecard Saved: {}", output_json_path);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[31m[ERROR] Real-world evaluation failed: {}\x1b[0m",
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(feature = "moe")]
+        "silicon-roofline" | "silicon-bench" | "audit-25" => {
+            let vrc = parse_arg(rest, "--vrc")
+                .or_else(default_vrc_path)
+                .unwrap_or_else(|| "models/granite-3.1-3b-clifford4-dp4a.vrc".to_string());
+            let tokens: usize = parse_arg(rest, "--tokens")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(256);
+            let ctx_size: usize = parse_arg(rest, "--ctx-size")
+                .or_else(|| parse_arg(rest, "--ctx"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4096);
+            let run_contention = !rest.iter().any(|a| a == "--no-contention");
+            let dgpu_peak_gbs_override = parse_arg(rest, "--dgpu-peak")
+                .and_then(|s| s.parse::<f64>().ok());
+            let uma_peak_gbs_override = parse_arg(rest, "--uma-peak")
+                .and_then(|s| s.parse::<f64>().ok());
+            let out_json = parse_arg(rest, "--out")
+                .unwrap_or_else(|| "audit/silicon_roofline_latest.json".to_string());
+            if let Some(kv_mode) = parse_arg(rest, "--kv-cache") {
+                env::set_var("VERSORC_KV_CACHE", &kv_mode);
+            }
+
+            let cfg = audit_25_silicon_roofline::SiliconRooflineConfig {
+                vrc_path: std::path::PathBuf::from(vrc),
+                tokens,
+                ctx_size,
+                run_contention,
+                dgpu_peak_gbs_override,
+                uma_peak_gbs_override,
+                out_json: Some(std::path::PathBuf::from(&out_json)),
+            };
+            match audit_25_silicon_roofline::run_silicon_roofline_audit(&cfg) {
+                Ok(rep) => {
+                    audit_25_silicon_roofline::print_silicon_roofline_report(&rep);
+                    println!("  * JSON Silicon Report Saved: {}", out_json);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[31m[ERROR] Silicon roofline benchmark failed: {}\x1b[0m",
+                        e
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        "module-matrix" | "modules" | "audit-26" => {
+            let all_models = rest.iter().any(|a| a == "--all-models");
+            let skip_cargo = rest.iter().any(|a| a == "--skip-cargo-tests");
+            let no_smoke = rest.iter().any(|a| a == "--no-runtime-smoke");
+            let only_module = parse_arg(rest, "--only");
+            let ctx_size: usize = parse_arg(rest, "--ctx-size")
+                .or_else(|| parse_arg(rest, "--ctx"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4096);
+            let smoke_decode_tokens: usize = parse_arg(rest, "--tokens")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16);
+            let out_json = parse_arg(rest, "--out")
+                .unwrap_or_else(|| "audit/module_matrix_latest.json".to_string());
+            if let Some(kv_mode) = parse_arg(rest, "--kv-cache") {
+                env::set_var("VERSORC_KV_CACHE", &kv_mode);
+            }
+            let vrc_paths = if all_models {
+                audit_26_module_matrix::discover_models_in_dir(Path::new("models"))
+            } else if let Some(vrc) = parse_arg(rest, "--vrc") {
+                vec![std::path::PathBuf::from(vrc)]
+            } else {
+                default_vrc_path()
+                    .map(|p| vec![std::path::PathBuf::from(p)])
+                    .unwrap_or_default()
+            };
+            let cfg = audit_26_module_matrix::ModuleMatrixConfig {
+                vrc_paths,
+                only_module,
+                run_cargo_tests: !skip_cargo,
+                run_runtime_smoke: !no_smoke,
+                smoke_decode_tokens,
+                ctx_size,
+                out_json: Some(std::path::PathBuf::from(&out_json)),
+            };
+            match audit_26_module_matrix::run_module_matrix_audit(&cfg) {
+                Ok(rep) => {
+                    audit_26_module_matrix::print_module_matrix_report(&rep);
+                    println!("  * JSON Module Matrix Saved: {}", out_json);
+                    if !rep.overall_pass {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("\x1b[31m[ERROR] Module matrix audit failed: {}\x1b[0m", e);
                     std::process::exit(1);
                 }
             }

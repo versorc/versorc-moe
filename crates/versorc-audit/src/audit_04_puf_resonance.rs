@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 04: PUF TOPOLOGICAL RESONANCE & GOEMANS-WILLIAMSON FRICTION
 // License: Apache-2.0
-// Directives: Absolute Technical Rigor, Zero Mock Data, Zero Emojis
+// Hardware Integrity: Empirical Verification Only, Real Silicon Execution
 // ============================================================================
 
 use std::f32::consts::PI;

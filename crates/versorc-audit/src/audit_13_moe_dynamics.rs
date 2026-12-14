@@ -7,7 +7,7 @@
 //! - Empirical strata bottleneck detection (NVMe cold page faults vs. RAM residency).
 //! - Host memory headroom guard to guarantee system stability (>= 4.5 GB available).
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real silicon.
+//! Hardware Integrity: Empirical telemetry, real silicon execution.
 #![cfg(feature = "moe")]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};

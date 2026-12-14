@@ -4,7 +4,7 @@
 //! testing multi-token KV-cache storage in DEVICE_LOCAL memory and FlashAttention
 //! numerical parity against the CPU reference within strict tolerances.
 //!
-//! Directives: Strict adherence to RULE[user_global] — zero mock data, real physical silicon.
+//! Hardware Integrity: Empirical telemetry, real physical silicon execution.
 
 use std::sync::Arc;
 use std::time::Instant;
