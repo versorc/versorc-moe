@@ -66,7 +66,14 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
             HOT_HEADER_BYTES
         ));
     }
-    let magic = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    let read_u32 = |range: std::ops::Range<usize>| -> Result<u32, String> {
+        let bytes: [u8; 4] = raw
+            .get(range)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| "hot stratum header truncated".to_string())?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+    let magic = read_u32(0..4)?;
     if magic != HOT_BLOCK_MAGIC {
         return Err(format!(
             "hot stratum magic {:?} is not HOT8: this container uses the legacy FP16 layout. \
@@ -74,9 +81,9 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
             &raw[0..4]
         ));
     }
-    let n_hot = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
-    let d_model = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-    let flags = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+    let n_hot = read_u32(4..8)? as usize;
+    let d_model = read_u32(8..12)? as usize;
+    let flags = read_u32(12..16)?;
     if flags != HOT_LAYOUT_INT8 && flags != HOT_LAYOUT_INT4 {
         return Err(format!(
             "hot stratum layout flag {} is not INT8 ({}) or INT4 ({})",
@@ -90,14 +97,29 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
         ));
     }
 
-    let scales_len = 3 * n_hot;
+    let scales_len = n_hot
+        .checked_mul(3)
+        .ok_or_else(|| "hot stratum scales_len overflow".to_string())?;
+    let scales_bytes = scales_len
+        .checked_mul(4)
+        .ok_or_else(|| "hot stratum scales_bytes overflow".to_string())?;
     let bytes_per_row = if flags == HOT_LAYOUT_INT4 {
         d_model / 2
     } else {
         d_model
     };
-    let data_len = 3 * n_hot * bytes_per_row;
-    let needed = HOT_HEADER_BYTES + scales_len * 4 + data_len;
+    let stride = n_hot
+        .checked_mul(bytes_per_row)
+        .ok_or_else(|| "hot stratum stride overflow".to_string())?;
+    let data_len = stride
+        .checked_mul(3)
+        .ok_or_else(|| "hot stratum data_len overflow".to_string())?;
+    let data_offset = HOT_HEADER_BYTES
+        .checked_add(scales_bytes)
+        .ok_or_else(|| "hot stratum data_offset overflow".to_string())?;
+    let needed = data_offset
+        .checked_add(data_len)
+        .ok_or_else(|| "hot stratum total byte size overflow".to_string())?;
     if raw.len() < needed {
         return Err(format!(
             "hot stratum is truncated: {} B < {} B required for n_hot={} d_model={}",
@@ -107,7 +129,10 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
             d_model
         ));
     }
-    if !(raw.as_ptr() as usize + HOT_HEADER_BYTES).is_multiple_of(64) {
+    let scales_addr = (raw.as_ptr() as usize)
+        .checked_add(HOT_HEADER_BYTES)
+        .ok_or_else(|| "hot stratum address overflow".to_string())?;
+    if !scales_addr.is_multiple_of(64) {
         return Err(format!(
             "hot stratum payload is not 64-byte aligned (base 0x{:x} + {} B header); \
              recompile the container with the current `versorc-ai compile`",
@@ -116,12 +141,13 @@ fn parse_hot_block(raw: &[u8]) -> Result<HotStratum<'_>, String> {
         ));
     }
 
+    // SAFETY: `raw.len() >= needed` (verified with checked arithmetic) and `scales_addr % 64 == 0`
+    // (which satisfies `align_of::<f32>() == 4`), so both slices lie within `raw`.
     let scales_ptr = unsafe { raw.as_ptr().add(HOT_HEADER_BYTES) as *const f32 };
-    let data_ptr = unsafe { raw.as_ptr().add(HOT_HEADER_BYTES + scales_len * 4) };
+    let data_ptr = unsafe { raw.as_ptr().add(data_offset) };
     unsafe {
         let scales = std::slice::from_raw_parts(scales_ptr, scales_len);
         let data = std::slice::from_raw_parts(data_ptr, data_len);
-        let stride = n_hot * bytes_per_row;
         Ok(HotStratum {
             n_hot,
             d_model,
@@ -1556,17 +1582,25 @@ impl VrcRuntimeEngine {
                             && cold_clusters <= self.scratchpad.ridge_scores.len() =>
                     {
                         let n = cold_clusters as f64;
-                        let mut mean = 0.0f64;
-                        for c in 0..cold_clusters {
-                            mean += self.scratchpad.ridge_scores[c] as f64;
-                        }
-                        mean /= n;
-                        let mut var = 0.0f64;
-                        for c in 0..cold_clusters {
-                            let d = self.scratchpad.ridge_scores[c] as f64 - mean;
-                            var += d * d;
-                        }
-                        var /= n;
+                        let mean = self
+                            .scratchpad
+                            .ridge_scores
+                            .iter()
+                            .take(cold_clusters)
+                            .map(|&s| s as f64)
+                            .sum::<f64>()
+                            / n;
+                        let var = self
+                            .scratchpad
+                            .ridge_scores
+                            .iter()
+                            .take(cold_clusters)
+                            .map(|&s| {
+                                let d = s as f64 - mean;
+                                d * d
+                            })
+                            .sum::<f64>()
+                            / n;
                         Some((mean + (sigma as f64) * var.sqrt()) as f32)
                     }
                     _ => None,
@@ -2283,5 +2317,23 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(test_vrc_path);
+    }
+
+    #[test]
+    fn test_parse_hot_block_rejects_overflow_and_truncation() {
+        // 1. Too short for header
+        let short_buf = vec![0u8; HOT_HEADER_BYTES - 1];
+        assert!(parse_hot_block(&short_buf).is_err());
+
+        // 2. Crafted HOT8 header with overflowing n_hot = u32::MAX
+        let mut overflow_buf = vec![0u8; HOT_HEADER_BYTES + 64];
+        overflow_buf[0..4].copy_from_slice(&HOT_BLOCK_MAGIC.to_le_bytes());
+        overflow_buf[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        overflow_buf[8..12].copy_from_slice(&64u32.to_le_bytes());
+        overflow_buf[12..16].copy_from_slice(&HOT_LAYOUT_INT4.to_le_bytes());
+        assert!(
+            parse_hot_block(&overflow_buf).is_err(),
+            "Overflowing n_hot must return Err without integer wraparound or panic"
+        );
     }
 }

@@ -194,6 +194,57 @@ pub struct WarmStats {
     pub experts_touched: usize,
 }
 
+/// Maximum number of inactive conversation KV prefix snapshots retained in host DRAM.
+pub const MAX_KV_PREFIX_SLOTS: usize = 4;
+/// Upper host-RAM budget for inactive KV prefix snapshots (768 MiB).
+pub const MAX_KV_PREFIX_POOL_BYTES: usize = 768 * 1024 * 1024;
+/// Minimum active prefix length worth snapshotting before a divergent prompt truncates KV state.
+pub const MIN_KV_SNAPSHOT_TOKENS: usize = 16;
+
+#[derive(Clone)]
+pub enum KvSnapshotPayload {
+    /// Packed FP16 KV prefix downloaded via batched DMA from `VramFullModelPipeline`.
+    VramF16(Vec<u8>),
+    /// Packed FP32 K/V layer prefixes copied from CPU `k_cache` / `v_cache`.
+    CpuF32 {
+        k_layers: Vec<Vec<f32>>,
+        v_layers: Vec<Vec<f32>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct KvPrefixSlot {
+    pub tokens: Vec<u32>,
+    pub payload: KvSnapshotPayload,
+    pub bytes: usize,
+    pub last_used_tick: u64,
+}
+
+#[inline]
+fn ds_nokv_enabled() -> bool {
+    static NOKV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NOKV.get_or_init(|| std::env::var("VERSORC_DS_NOKV").is_ok())
+}
+
+#[inline]
+fn ds_diag_enabled() -> bool {
+    static DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIAG.get_or_init(|| std::env::var("VERSORC_DS_DIAG").is_ok())
+}
+
+#[inline]
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+#[cfg(target_os = "linux")]
+type NvmeTier3Ctx<'a> = (
+    &'a versorc_tiering::IoUringNvmeDirectReader,
+    &'a parking_lot::Mutex<Vec<Vec<u8>>>,
+    &'a std::sync::atomic::AtomicU64,
+    &'a std::sync::atomic::AtomicU64,
+);
+
 pub struct DeepSeekModel {
     pub reader: Arc<GgufMmapTensorReader>,
     pub vrc_model: Option<Arc<versorc_core::vrc::VrcMmapModel>>,
@@ -230,6 +281,16 @@ pub struct DeepSeekModel {
     pub igpu_pipeline: Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
     pub fused_moe_pipeline: Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
     pub full_model_pipeline: Option<Arc<versorc_tiering::VramFullModelPipeline>>,
+    /// Heterogeneous Dual-GPU Strata Engine v2: Integrated GPU UMA cold-expert pipeline
+    /// (e.g. AMD Radeon 680M @ ~32 GB/s direct DDR5 co-executing with discrete GPU).
+    pub igpu_cold_moe: Option<Arc<versorc_tiering::IgpuUmaColdMoePipeline>>,
+    /// Tier-3 NVMe Cold-Expert Reader (`io_uring` async batch reads, zero mmap `majflt`).
+    #[cfg(target_os = "linux")]
+    pub nvme_tier3_reader: Option<Arc<versorc_tiering::IoUringNvmeDirectReader>>,
+    #[cfg(target_os = "linux")]
+    nvme_tier3_scratch: parking_lot::Mutex<Vec<Vec<u8>>>,
+    pub nvme_tier3_reads: std::sync::atomic::AtomicU64,
+    pub nvme_tier3_bytes: std::sync::atomic::AtomicU64,
     pub gpu_budget: Option<versorc_tiering::DiscreteGpuBudget>,
     pub recent_tokens: Vec<u32>,
     pub kv_tokens: Vec<u32>,
@@ -248,13 +309,79 @@ pub struct DeepSeekModel {
     pub buf_y_shared: Vec<f32>,
     pub buf_y_moe: Vec<f32>,
     pub buf_trace_ids: Vec<u32>,
+    pub buf_scores: Vec<f32>,
+    pub buf_vram_out: Vec<f32>,
+    pub buf_exp_out: Vec<f32>,
+    pub buf_gate: Vec<f32>,
+    pub buf_up: Vec<f32>,
+    pub buf_act: Vec<f32>,
+    pub buf_vram_sel: Vec<(usize, f32)>,
+    pub buf_dram_sel: Vec<(usize, f32)>,
+    pub buf_chunk_embds: Vec<f32>,
+    /// Multi-slot LRU host-DRAM KV prefix pool preventing sidecar prompts from thrashing
+    /// active long-context agent conversations (0 extra persistent VRAM).
+    pub kv_prefix_pool: Vec<KvPrefixSlot>,
+    pub kv_prefix_pool_bytes: usize,
+    pub kv_slot_tick: u64,
+    pub kv_slot_restore_hits: u64,
     pub is_clifford3: bool,
+    pub layer_quant_type: u32,
     pub versor_seed: u64,
     pub versor_d: Option<versorc_math::versor::DyadicWalshVersor>,
     pub versor_attn_ctx: Option<versorc_math::versor::DyadicWalshVersor>,
     pub versor_ff_exp: Option<versorc_math::versor::DyadicWalshVersor>,
     pub versor_ff_dense: Option<versorc_math::versor::DyadicWalshVersor>,
     pub versor_ff_shexp: Option<versorc_math::versor::DyadicWalshVersor>,
+    /// Strata Engine v2 Online Zipf hot-expert frequency tracker (`n_layers * n_experts`).
+    pub zipf_expert_freq: Vec<u32>,
+    pub zipf_tokens_seen: usize,
+    pub zipf_next_rebalance: usize,
+    pub zipf_swaps_total: u64,
+    pub zipf_rebalance_cycles: u64,
+    pub zipf_swap_total_ns: u64,
+    pub zipf_thrash_evictions: u64,
+    pub zipf_ever_promoted: std::collections::HashSet<(usize, usize)>,
+    /// Token count (`zipf_tokens_seen`) at which each expert was last promoted to VRAM (SLRU tenure guard).
+    pub zipf_promoted_at: Vec<usize>,
+    /// Number of Zipf swaps that had to fall back to `.vrc` mmap instead of VRAM/UMA RAM-to-RAM DMA.
+    pub zipf_mmap_fallbacks: u64,
+    /// Anonymous-RAM copy of `token_embd.weight` when GPU full-model graph is active (guarantees 0 `majflt`).
+    pub token_embd_ram: Vec<u8>,
+    pub kv_prefix_evictions: u64,
+}
+
+/// Hardware & memory-tier summary exposed by `DeepSeekBackend` for Silicon Roofline auditing.
+#[derive(Debug, Clone, Default)]
+pub struct SiliconHardwareSummary {
+    pub dgpu_name: String,
+    pub igpu_name: Option<String>,
+    pub has_offloaded_experts: bool,
+    pub vram_slots: usize,
+    pub total_experts: usize,
+    pub cold_experts: usize,
+    pub partial_layers: usize,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub n_ff_exp: usize,
+    pub top_k: usize,
+    pub layer_quant_type: u32,
+    pub dense_weights_bytes: u64,
+    pub routers_bytes: u64,
+    pub expert_bytes: u64,
+    pub kv_cache_mode: String,
+    pub kv_bytes_per_tok: usize,
+    pub dgpu_timestamp_valid_bits: u32,
+    pub igpu_timestamp_valid_bits: u32,
+    pub zipf_rebalance_cycles: u64,
+    pub zipf_swaps_total: u64,
+    pub zipf_swap_total_ns: u64,
+    pub zipf_thrash_evictions: u64,
+    pub zipf_mmap_fallbacks: u64,
+    pub kv_prefix_evictions: u64,
+    pub nvme_tier3_reads: u64,
+    pub nvme_tier3_bytes: u64,
 }
 
 /// MoE routing: softmax over ALL experts, take top-k, and optionally renormalise probabilities.
@@ -317,33 +444,7 @@ pub fn route_topk_with_norm(
     Ok(probs)
 }
 
-fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let mut ms = 0.0f32;
-    for &v in x {
-        ms += v * v;
-    }
-    ms = ms / x.len() as f32 + eps;
-    let inv = 1.0 / ms.sqrt();
-    for i in 0..x.len() {
-        out[i] = x[i] * inv * w[i];
-    }
-}
-
-fn rms_norm_in_place(x: &mut [f32], w: &[f32], eps: f32) {
-    let mut ms = 0.0f32;
-    for &v in x.iter() {
-        ms += v * v;
-    }
-    ms = ms / x.len() as f32 + eps;
-    let inv = 1.0 / ms.sqrt();
-    for i in 0..x.len() {
-        x[i] = x[i] * inv * w[i];
-    }
-}
-
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
+use versorc_core::math::{rms_norm, rms_norm_in_place, silu};
 
 fn build_versor_if_clifford3(
     enabled: bool,
@@ -382,7 +483,7 @@ fn eval_packed_swiglu_vrc(
     n_ff: usize,
     d: usize,
     h: &[f32],
-    is_clifford3: bool,
+    format_type: u32,
     versor_seed: u64,
     versor_d: Option<&versorc_math::versor::DyadicWalshVersor>,
     versor_ff: Option<&versorc_math::versor::DyadicWalshVersor>,
@@ -391,10 +492,10 @@ fn eval_packed_swiglu_vrc(
     if shexp.is_empty() || n_ff == 0 || d == 0 {
         return false;
     }
-    if is_clifford3 {
-        let g_len = versorc_core::vrc::clifford3_matrix_bytes(n_ff, d);
+    if versorc_core::vrc::is_clifford_format(format_type) {
+        let g_len = versorc_core::vrc::clifford_matrix_bytes_for_format(format_type, n_ff, d);
         let u_len = g_len;
-        let d_len = versorc_core::vrc::clifford3_matrix_bytes(d, n_ff);
+        let d_len = versorc_core::vrc::clifford_matrix_bytes_for_format(format_type, d, n_ff);
         if g_len == 0 || d_len == 0 || shexp.len() < g_len + u_len + d_len {
             return false;
         }
@@ -406,11 +507,21 @@ fn eval_packed_swiglu_vrc(
         let h_rot = clifford3_rotate_input(h, versor_d, versor_seed);
         let mut gate = vec![0.0f32; n_ff];
         let mut up = vec![0.0f32; n_ff];
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-            g_bytes, n_ff, d_padded, &h_rot, &mut gate,
+        versorc_core::vrc::matvec_clifford_any_parallel(
+            format_type,
+            g_bytes,
+            n_ff,
+            d_padded,
+            &h_rot,
+            &mut gate,
         );
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-            u_bytes, n_ff, d_padded, &h_rot, &mut up,
+        versorc_core::vrc::matvec_clifford_any_parallel(
+            format_type,
+            u_bytes,
+            n_ff,
+            d_padded,
+            &h_rot,
+            &mut up,
         );
         let mut act = vec![0.0f32; n_ff];
         for i in 0..n_ff {
@@ -418,8 +529,13 @@ fn eval_packed_swiglu_vrc(
         }
         let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
         out.fill(0.0);
-        versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-            d_bytes, d, ff_padded, &act_rot, out,
+        versorc_core::vrc::matvec_clifford_any_parallel(
+            format_type,
+            d_bytes,
+            d,
+            ff_padded,
+            &act_rot,
+            out,
         );
         return true;
     }
@@ -678,6 +794,8 @@ impl DeepSeekModel {
             unsafe { std::slice::from_raw_parts(vrc.raw_mmap_ptr(), vrc.raw_mmap_len()) };
         let tokenizer = VersorCTokenizer::from_vrc_mmap(mmap_slice, &vrc.header)
             .map_err(|e| format!("Failed to initialize tokenizer from vrc mmap: {}", e))?;
+        let mut cfg = cfg;
+        cfg.bos_id = tokenizer.bos_id;
 
         let reader = Arc::new(GgufMmapTensorReader::empty());
         let kv_dim = cfg.kv_dim();
@@ -700,17 +818,21 @@ impl DeepSeekModel {
 
         let q_dim = cfg.n_heads * cfg.head_dim;
         let k_dim = cfg.n_kv_heads * cfg.head_dim;
+        let per_head_qkn = h.is_qk_norm_per_head();
         let q_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers)
             .map(|l| {
-                vrc.layer_qk_norm(l)
-                    .map(|s| s[..q_dim.min(s.len())].to_vec())
+                vrc.layer_qk_norm(l).map(|s| {
+                    let take = if per_head_qkn { cfg.head_dim } else { q_dim };
+                    s[..take.min(s.len())].to_vec()
+                })
             })
             .collect();
         let k_norms: Vec<Option<Vec<f32>>> = (0..cfg.n_layers)
             .map(|l| {
                 vrc.layer_qk_norm(l).map(|s| {
-                    if s.len() >= q_dim + k_dim {
-                        s[q_dim..q_dim + k_dim].to_vec()
+                    let take = if per_head_qkn { cfg.head_dim } else { k_dim };
+                    if s.len() >= q_dim + take {
+                        s[q_dim..q_dim + take].to_vec()
                     } else if s.len() > q_dim {
                         s[q_dim..].to_vec()
                     } else {
@@ -761,12 +883,13 @@ impl DeepSeekModel {
             .moe_expert_entry(cfg.n_dense_layers, 0)
             .map(|e| e.cold_payload_bytes as usize)
             .unwrap_or(4_866_048);
-        let is_clifford3_container = vrc
+        let detected_quant_type = vrc
             .moe_expert_entry(cfg.n_dense_layers, 0)
-            .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
-            || vrc
-                .layer_descriptor(0)
-                .is_some_and(|d| d.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3);
+            .map(|e| e.format_type)
+            .or_else(|| vrc.layer_descriptor(0).map(|d| d.format_flags))
+            .unwrap_or_else(|| h.default_quant_type());
+        let is_clifford3_container = h.is_clifford_rotated()
+            || versorc_core::vrc::is_clifford_format(detected_quant_type);
 
         type VulkanMoEPipelineBundle = (
             Option<Arc<versorc_tiering::VramHotExpertArena>>,
@@ -774,21 +897,70 @@ impl DeepSeekModel {
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
         );
+        let gpu_disabled = std::env::var("VERSORC_DISABLE_GPU")
+            .is_ok_and(|v| !v.is_empty() && v != "0");
+        let kv_cache_mode = versorc_tiering::KvCacheMode::from_env();
         let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): VulkanMoEPipelineBundle =
-            if cfg.d_model.is_multiple_of(64) && cfg.d_ff_exp.is_multiple_of(64) {
+            if !gpu_disabled && cfg.d_model.is_multiple_of(64) && cfg.d_ff_exp.is_multiple_of(64) {
                 if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
-                    let (arena_opt, d_pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
-                        let budget = gpu_probe
+                    let primary_gpu = dual_ctx.dgpu.as_ref().or(dual_ctx.igpu.as_ref());
+                    let (arena_opt, d_pipe, fused_pipe) = if let Some(dgpu) = primary_gpu {
+                        let raw_budget = gpu_probe
                             .as_ref()
                             .map(|b| b.tier0_budget_bytes as usize)
-                            .unwrap_or(512 * 1024 * 1024);
+                            .unwrap_or_else(|| {
+                                let dev_budget =
+                                    dgpu.heap_budget_bytes.max(dgpu.total_device_local_bytes);
+                                ((dev_budget as f64 * 0.75) as usize).max(512 * 1024 * 1024)
+                            });
+                        // Reserve VRAM headroom for Full-Model Graph (dense attention + LM head + FP16 KV cache + scratchpads)
+                        // so Partial-VRAM Strata Engine v2 never starves the GPU graph on OOM.
+                        let budget = if cfg.n_dense_layers == 0 && cfg.n_shared == 0 {
+                            let dense_est: usize = (0..cfg.n_layers)
+                                .map(|l| {
+                                    vrc.layer_attn_q(l).map_or(0, |s| s.len())
+                                        + vrc.layer_attn_k(l).map_or(0, |s| s.len())
+                                        + vrc.layer_attn_v(l).map_or(0, |s| s.len())
+                                        + vrc.layer_attn_out(l).map_or(0, |s| s.len())
+                                })
+                                .sum::<usize>()
+                                + vrc.output_weight_bytes().len()
+                                + (cfg.n_layers * (4 * cfg.d_model + cfg.n_experts * cfg.d_model)
+                                    + cfg.d_model)
+                                    * 4;
+                            let kv_est = cfg.n_layers
+                                * 2
+                                * max_ctx.max(512)
+                                * kv_cache_mode.row_bytes(kv_dim);
+                            let graph_reserve = dense_est + kv_est + 96 * 1024 * 1024;
+                            let avail_heap = gpu_probe
+                                .as_ref()
+                                .map(|b| b.heap_budget_bytes as usize)
+                                .unwrap_or_else(|| {
+                                    dgpu.heap_budget_bytes.max(dgpu.total_device_local_bytes)
+                                        as usize
+                                });
+                            let usable = ((avail_heap as f64 * 0.88) as usize)
+                                .saturating_sub(graph_reserve);
+                            raw_budget.min(usable)
+                        } else {
+                            raw_budget
+                        };
                         let total_model_experts =
                             (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+                        let vram_max_slots_override = std::env::var("VERSORC_VRAM_MAX_SLOTS")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok());
                         let mut safe_slots = (budget / slot_size.max(1024))
-                            .min(total_model_experts)
-                            .max(2);
+                            .min(total_model_experts);
+                        if let Some(cap) = vram_max_slots_override {
+                            safe_slots = safe_slots.min(cap);
+                        } else if safe_slots == 0 && total_model_experts > 0 && budget >= slot_size {
+                            safe_slots = 1;
+                        }
+                        let min_slots = total_model_experts.clamp(1, 16).min(safe_slots).max(1);
                         let mut arena_opt = None;
-                        while safe_slots >= 16 {
+                        while safe_slots >= min_slots && safe_slots > 0 {
                             let vram_cap = safe_slots * slot_size;
                             match versorc_tiering::VramHotExpertArena::new(
                                 Arc::clone(dgpu),
@@ -880,23 +1052,101 @@ impl DeepSeekModel {
         .ok()
         .map(Arc::new);
 
+        let has_mixed_expert_formats = (cfg.n_dense_layers..cfg.n_layers).any(|l| {
+            (0..cfg.n_experts).any(|e| {
+                vrc.moe_expert_entry(l, e)
+                    .is_some_and(|en| en.format_type != detected_quant_type)
+            })
+        });
+        let placement_mode = std::env::var("VERSORC_VRAM_PLACEMENT")
+            .unwrap_or_else(|_| {
+                if has_mixed_expert_formats {
+                    "sequential".to_string()
+                } else {
+                    "clustered".to_string()
+                }
+            })
+            .to_ascii_lowercase();
+
+        // Pre-compute whether the unified GPU full-model graph will be constructed so we do NOT
+        // duplicate 1+ GB of cold experts inside `tier_store`'s CPU `ThpDramArena` (cold experts
+        // will be pinned directly in Radeon 680M UMA or evaluated from `.vrc` if no iGPU exists).
+        let out_fmt_early = vrc.global_tensors.output_format;
+        let will_build_full_graph = gpu_pipeline.is_some()
+            && cfg.n_dense_layers == 0
+            && cfg.n_shared == 0
+            && (out_fmt_early == versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64
+                || out_fmt_early == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16
+                || versorc_core::vrc::is_clifford_format(out_fmt_early));
+
         if let Some(ref store) = tier_store {
             store.update_dynamic_capacities(tier_budgets.dram_budget_bytes as usize, 0);
             let vram_cap_slots = store.vram_total_slots();
+            let total_moe_exp = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+            let n_moe_layers = cfg.n_layers.saturating_sub(cfg.n_dense_layers).max(1);
+            let balanced = placement_mode == "balanced" && vram_cap_slots < total_moe_exp;
+            let clustered = placement_mode == "clustered" && vram_cap_slots < total_moe_exp;
+            let balanced_base = vram_cap_slots / n_moe_layers;
+            let balanced_rem = vram_cap_slots % n_moe_layers;
+
+            // WS-1B Clustered Placement: maximize 100%-VRAM full layers (0 splits!) while keeping
+            // ~31% hot VRAM slots in each partial layer so Online Zipf pins top routed experts and
+            // RTX 4050 hot MoE overlaps cleanly with Radeon 680M UMA cold misses.
+            let total_cold = total_moe_exp.saturating_sub(vram_cap_slots);
+            let max_cold_per_partial = ((cfg.n_experts * 11) / 16).max(1);
+            let n_partial_clustered = if clustered && total_cold > 0 {
+                total_cold.div_ceil(max_cold_per_partial).clamp(1, n_moe_layers)
+            } else {
+                0
+            };
+            let n_full_clustered = n_moe_layers.saturating_sub(n_partial_clustered);
+            let rem_vram_for_partial = vram_cap_slots.saturating_sub(n_full_clustered * cfg.n_experts);
+            let partial_base = rem_vram_for_partial
+                .checked_div(n_partial_clustered)
+                .unwrap_or(0);
+            let partial_rem = rem_vram_for_partial
+                .checked_rem(n_partial_clustered)
+                .unwrap_or(0);
+
             for l in cfg.n_dense_layers..cfg.n_layers {
+                let l_moe = l - cfg.n_dense_layers;
+                let layer_quota = if balanced {
+                    balanced_base + usize::from(l_moe < balanced_rem)
+                } else if clustered {
+                    if l_moe < n_full_clustered {
+                        cfg.n_experts
+                    } else {
+                        let p_idx = l_moe - n_full_clustered;
+                        partial_base + usize::from(p_idx < partial_rem)
+                    }
+                } else {
+                    cfg.n_experts
+                };
                 for e in 0..cfg.n_experts {
-                    if let Some(entry) = vrc.moe_expert_entry(l, e) {
+                    if let (Some(entry), Some(slice)) =
+                        (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
+                    {
                         let id = versorc_tiering::BlockId::new(
                             l as u16,
                             e as u16,
                             versorc_tiering::BlockKind::RoutedExpert,
                         );
                         let off = entry.cold_payload_offset;
-                        let len = entry.cold_payload_bytes as usize;
-                        let slice = unsafe {
-                            std::slice::from_raw_parts(vrc.raw_mmap_ptr().add(off as usize), len)
+                        let len = slice.len();
+                        // HOBBIT / Mixed-Strata guard: only pin experts matching the dGPU VRAM codec;
+                        // narrower tail experts (e.g. E8-DP4A 2.25 bpw) stay offloaded to iGPU UMA.
+                        let format_matches_vram = entry.format_type == detected_quant_type;
+                        let pin_vram = format_matches_vram
+                            && if balanced || clustered {
+                                e < layer_quota && store.vram_hot_blocks() < vram_cap_slots
+                            } else {
+                                store.vram_hot_blocks() < vram_cap_slots
+                            };
+                        let digest = if will_build_full_graph && !pin_vram {
+                            versorc_tiering::WeightDigest([0u8; 32])
+                        } else {
+                            versorc_tiering::WeightDigest::of(&[slice])
                         };
-                        let digest = versorc_tiering::WeightDigest([0u8; 32]);
 
                         let desc = versorc_tiering::BlockDescriptor {
                             id,
@@ -906,13 +1156,25 @@ impl DeepSeekModel {
                             down_ggml_type: entry.format_type,
                             digest,
                         };
-                        let target_tier = if store.vram_hot_blocks() < vram_cap_slots {
-                            versorc_tiering::MemoryTier::VramHot
+                        if will_build_full_graph && !pin_vram {
+                            let _ = store.register_nvme_cold_block(
+                                desc,
+                                vec![versorc_tiering::NvmeExtent { offset: off, len }],
+                            );
+                            tier_governor.register_block(
+                                id,
+                                len as u64,
+                                versorc_tiering::MemoryTier::DramWarm,
+                            );
                         } else {
-                            versorc_tiering::MemoryTier::DramWarm
-                        };
-                        let _ = store.ingest_block_with_nvme_offset(desc, slice, target_tier, off);
-                        tier_governor.register_block(id, len as u64, target_tier);
+                            let target_tier = if pin_vram {
+                                versorc_tiering::MemoryTier::VramHot
+                            } else {
+                                versorc_tiering::MemoryTier::DramWarm
+                            };
+                            let _ = store.ingest_block_with_nvme_offset(desc, slice, target_tier, off);
+                            tier_governor.register_block(id, len as u64, target_tier);
+                        }
                     }
                 }
             }
@@ -923,14 +1185,18 @@ impl DeepSeekModel {
         {
             let total_exp = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
             let out_fmt = vrc.global_tensors.output_format;
-            let all_vram = !is_clifford3_container
-                && cfg.n_dense_layers == 0
+            let vram_hot = store.vram_hot_blocks();
+            // Strata Engine v2: enable the unified GPU graph for BOTH 100%-VRAM and Partial-VRAM
+            // MoE models (keeping Attention, KV-cache, Router, LM Head, and all hot experts in VRAM,
+            // while overlapping DRAM-resident misses on the host with zero weight-paging over PCIe).
+            let graph_eligible = cfg.n_dense_layers == 0
                 && cfg.n_shared == 0
-                && store.vram_hot_blocks() == total_exp
+                && vram_hot > 0
                 && (out_fmt == versorc_core::vrc::VRC_TENSOR_FORMAT_ASYM64
-                    || out_fmt == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16);
+                    || out_fmt == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16
+                    || versorc_core::vrc::is_clifford_format(out_fmt));
 
-            if all_vram {
+            if graph_eligible {
                 let mut dense_weights_blob: Vec<u8> = Vec::with_capacity(212 * 1024 * 1024);
                 let mut norms_blob: Vec<f32> =
                     Vec::with_capacity(cfg.n_layers * 4 * cfg.d_model + cfg.d_model);
@@ -943,6 +1209,13 @@ impl DeepSeekModel {
 
                 let has_qk_norm =
                     q_norms.iter().all(|q| q.is_some()) && k_norms.iter().all(|k| k.is_some());
+                let qk_norm_per_head = has_qk_norm
+                    && q_norms[0]
+                        .as_ref()
+                        .is_some_and(|qn| qn.len() == cfg.head_dim)
+                    && k_norms[0]
+                        .as_ref()
+                        .is_some_and(|kn| kn.len() == cfg.head_dim);
 
                 for l in 0..cfg.n_layers {
                     let (
@@ -1029,12 +1302,8 @@ impl DeepSeekModel {
                             arena_buf_handle = Some(abuf);
                             slot_u32_offsets.push((byte_off / 4) as u32);
                         } else {
-                            build_ok = false;
-                            break;
+                            slot_u32_offsets.push(versorc_tiering::SLOT_OFFLOAD_SENTINEL);
                         }
-                    }
-                    if !build_ok {
-                        break;
                     }
 
                     layer_offsets.push(versorc_tiering::LayerDenseOffsets {
@@ -1055,18 +1324,21 @@ impl DeepSeekModel {
                 let output_norm_offset_f32 = norms_blob.len() as u32;
                 norms_blob.extend_from_slice(vrc.output_norm_floats());
 
-                let entry0 = vrc.moe_expert_entry(0, 0);
-                let gate_u32_len = entry0.map(|e| e.gate_bytes / 4).unwrap_or(0);
-                let up_u32_len = entry0.map(|e| e.up_bytes / 4).unwrap_or(0);
+                // Pick gate/up u32 lengths from the first VRAM-resident expert (supports HOBBIT
+                // mixed-precision containers where DRAM cold experts may use a narrower codec).
+                let vram_entry_sample = (0..cfg.n_layers)
+                    .flat_map(|l| (0..cfg.n_experts).map(move |e| (l, e)))
+                    .find(|&(l, e)| {
+                        slot_u32_offsets
+                            .get(l * cfg.n_experts + e)
+                            .is_some_and(|&o| o != versorc_tiering::SLOT_OFFLOAD_SENTINEL)
+                    })
+                    .and_then(|(l, e)| vrc.moe_expert_entry(l, e))
+                    .or_else(|| vrc.moe_expert_entry(0, 0));
+                let gate_u32_len = vram_entry_sample.map(|e| e.gate_bytes / 4).unwrap_or(0);
+                let up_u32_len = vram_entry_sample.map(|e| e.up_bytes / 4).unwrap_or(0);
 
-                let is_standard_scales = (cfg.embedding_scale - 1.0).abs() < 1e-4
-                    && (cfg.residual_scale - 1.0).abs() < 1e-4
-                    && cfg.attention_scale.is_none()
-                    && (cfg.logit_scale - 1.0).abs() < 1e-4;
-
-                if let Some(arena_buf) =
-                    arena_buf_handle.filter(|_| is_standard_scales && build_ok && gate_u32_len > 0)
-                {
+                if let Some(arena_buf) = arena_buf_handle.filter(|_| build_ok && gate_u32_len > 0) {
                     let full_cfg = versorc_tiering::FullModelGpuConfig {
                         n_layers: cfg.n_layers,
                         d_model: cfg.d_model,
@@ -1084,9 +1356,16 @@ impl DeepSeekModel {
                         norm_topk_prob: cfg.norm_topk_prob,
                         routed_scale: cfg.routed_scale,
                         has_qk_norm,
+                        qk_norm_per_head,
                         gate_u32_len,
                         up_u32_len,
                         lm_head_quant_type: out_fmt,
+                        layer_quant_type: detected_quant_type,
+                        is_clifford3: is_clifford3_container,
+                        versor_seed: vrc.global_tensors.resolved_versor_seed(),
+                        attention_scale: cfg.attention_scale,
+                        residual_scale: cfg.residual_scale,
+                        kv_cache_mode,
                     };
                     match versorc_tiering::VramFullModelPipeline::create(
                         Arc::clone(&g_pipe.device),
@@ -1107,11 +1386,40 @@ impl DeepSeekModel {
                                 prefault_acc = prefault_acc.wrapping_add(page[0]);
                             }
                             std::hint::black_box(prefault_acc);
-                            println!(
-                                "\x1b[38;2;0;225;255m[FULL-MODEL GPU GRAPH READY] 100% VRAM Single-Submit Pipeline active ({:.1} MB dense + LM head pinned) on {}\x1b[0m",
-                                (dense_weights_blob.len() + norms_blob.len() * 4 + routers_blob.len() * 4) as f64 / 1_048_576.0,
-                                g_pipe.device.device_name
-                            );
+                            let pinned_mb = (dense_weights_blob.len()
+                                + norms_blob.len() * 4
+                                + routers_blob.len() * 4)
+                                as f64
+                                / 1_048_576.0;
+                            if fp.has_offloaded_experts {
+                                let dram_cold = total_exp.saturating_sub(vram_hot);
+                                let partial_layers = fp.partial_layer_count();
+                                println!(
+                                    "\x1b[38;2;0;225;255m[STRATA v2 PARTIAL-VRAM GRAPH READY] {}/{} experts in VRAM ({:.1}%), {} in DRAM Colibri Overlap ({}/{} partial layers, placement={}, {:.1} MB dense + LM head pinned, codec={}, kv={:?}, DP4A={}) on {}\x1b[0m",
+                                    vram_hot,
+                                    total_exp,
+                                    (vram_hot as f64 / total_exp.max(1) as f64) * 100.0,
+                                    dram_cold,
+                                    partial_layers,
+                                    cfg.n_layers,
+                                    placement_mode,
+                                    pinned_mb,
+                                    h.codec_display_name(),
+                                    fp.cfg.kv_cache_mode,
+                                    g_pipe.device.supports_integer_dot_product,
+                                    g_pipe.device.device_name
+                                );
+                            } else {
+                                println!(
+                                    "\x1b[38;2;0;225;255m[FULL-MODEL GPU GRAPH READY] 100% VRAM Single-Submit Pipeline active ({:.1} MB dense + LM head pinned, codec={}, kv={:?}, prerecord={}, DP4A={}) on {}\x1b[0m",
+                                    pinned_mb,
+                                    h.codec_display_name(),
+                                    fp.cfg.kv_cache_mode,
+                                    if fp.is_prerecord_enabled() { "ON" } else { "OFF" },
+                                    g_pipe.device.supports_integer_dot_product,
+                                    g_pipe.device.device_name
+                                );
+                            }
                             Some(Arc::new(fp))
                         }
                         Err(e) => {
@@ -1129,13 +1437,247 @@ impl DeepSeekModel {
             None
         };
 
-        let kc = vec![vec![0.0f32; max_ctx * kv_dim]; cfg.n_layers];
-        let vc = kc.clone();
-        let (k_cache, v_cache) = (kc, vc);
+        let igpu_offload_disabled = std::env::var("VERSORC_DISABLE_IGPU_OFFLOAD")
+            .is_ok_and(|v| !v.is_empty() && v != "0");
+        let igpu_cold_moe = if let (Some(ref fp), Some(ref i_pipe), Some(ref store)) =
+            (&full_model_pipeline, &igpu_pipeline, &tier_store)
+        {
+            if fp.has_offloaded_experts
+                && !igpu_offload_disabled
+                && i_pipe.device.physical_device != fp.device.physical_device
+            {
+                let mut cold_experts: Vec<(usize, usize)> = Vec::new();
+                for l in cfg.n_dense_layers..cfg.n_layers {
+                    for e in 0..cfg.n_experts {
+                        let id = versorc_tiering::BlockId::new(
+                            l as u16,
+                            e as u16,
+                            versorc_tiering::BlockKind::RoutedExpert,
+                        );
+                        if store.get_vram_slot_info(&id).is_none() {
+                            cold_experts.push((l, e));
+                        }
+                    }
+                }
+                let cold_sample = cold_experts
+                    .last()
+                    .and_then(|&(l, e)| vrc.moe_expert_entry(l, e));
+                if let Some(sample) = cold_sample {
+                    let cold_bytes_per_exp =
+                        (sample.gate_bytes + sample.up_bytes + sample.down_bytes) as usize;
+                    fp.set_cold_expert_bytes(cold_bytes_per_exp as u64);
+                    let cold_slot_size = cold_bytes_per_exp.div_ceil(256) * 256;
+                    let igpu_budget = (i_pipe.device.heap_budget_bytes as f64 * 0.72) as usize;
+                    let uma_cap_override = std::env::var("VERSORC_MAX_UMA_SLOTS")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok());
+                    let matching_cold_count = cold_experts
+                        .iter()
+                        .filter(|&&(l, e)| {
+                            vrc.moe_expert_entry(l, e)
+                                .is_some_and(|en| en.format_type == sample.format_type)
+                        })
+                        .count();
+                    let mut max_uma_slots = matching_cold_count
+                        .min(igpu_budget / cold_slot_size.max(1024));
+                    if let Some(cap) = uma_cap_override {
+                        max_uma_slots = max_uma_slots.min(cap);
+                    }
+                    if max_uma_slots > 0 {
+                        let uma_cfg = versorc_tiering::IgpuUmaColdMoeConfig {
+                            n_layers: cfg.n_layers,
+                            n_experts: cfg.n_experts,
+                            d_model: cfg.d_model,
+                            n_ff_exp: cfg.d_ff_exp,
+                            top_k: cfg.top_k,
+                            quant_type: sample.format_type,
+                            is_clifford3: versorc_core::vrc::is_clifford_format(sample.format_type),
+                            versor_seed: vrc.global_tensors.resolved_versor_seed(),
+                            gate_u32_len: sample.gate_bytes / 4,
+                            up_u32_len: sample.up_bytes / 4,
+                            slot_size_bytes: cold_slot_size,
+                            max_slots: max_uma_slots,
+                        };
+                        match versorc_tiering::IgpuUmaColdMoePipeline::create(
+                            Arc::clone(&i_pipe.device),
+                            uma_cfg,
+                        ) {
+                            Ok(pipe) => {
+                                let mut installed = 0usize;
+                                for &(l, e) in &cold_experts {
+                                    if installed >= max_uma_slots {
+                                        break;
+                                    }
+                                    if vrc
+                                        .moe_expert_entry(l, e)
+                                        .is_some_and(|en| en.format_type == sample.format_type)
+                                    {
+                                        if let Some(bytes) = vrc.moe_expert_bytes(l, e) {
+                                            if pipe.install_expert(l, e, bytes).unwrap_or(false) {
+                                                installed += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                let cold_codec_name = match sample.format_type {
+                                    10 => "E8-DP4A (2.25 bpw)",
+                                    9 => "Clifford4-DP4A (4.25 bpw)",
+                                    7 => "Clifford3-G64 (3.25 bpw)",
+                                    6 => "Clifford3 (4.00 bpw)",
+                                    _ => "VrcAsym64 (4.50 bpw)",
+                                };
+                                println!(
+                                    "\x1b[38;2;0;255;180m[STRATA v2 DUAL-GPU UMA READY] {}/{} cold experts pinned in {} UMA DDR5 ({:.1} MB, codec={}, DP4A={}) — Co-executing with {}\x1b[0m",
+                                    installed,
+                                    cold_experts.len(),
+                                    i_pipe.device.device_name,
+                                    (installed * cold_slot_size) as f64 / 1_048_576.0,
+                                    cold_codec_name,
+                                    i_pipe.device.supports_integer_dot_product,
+                                    fp.device.device_name
+                                );
+                                Some(Arc::new(pipe))
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "\x1b[33m[WARN] iGPU UMA cold-expert pipeline init failed ({}), using host AVX2\x1b[0m",
+                                    e
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // WS-3 Tier-3 NVMe `io_uring` Cold-Expert Streaming Backend:
+        // Activated automatically whenever cold experts overflow Tier-1 iGPU UMA capacity
+        // (or explicitly via `VERSORC_FORCE_NVME_TIER3=1`), reading 4096B-aligned `.vrc v6`
+        // payloads via async `io_uring` batch reads with ZERO mmap major page faults (`majflt == 0`).
+        #[cfg(target_os = "linux")]
+        let nvme_tier3_reader: Option<Arc<versorc_tiering::IoUringNvmeDirectReader>> =
+            if let Some(ref fp) = full_model_pipeline {
+                let total_exp = (cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts;
+                let vram_hot = tier_store
+                    .as_ref()
+                    .map(|s| s.vram_hot_blocks())
+                    .unwrap_or(0);
+                let expected_cold = total_exp.saturating_sub(vram_hot);
+                let uma_resident = igpu_cold_moe
+                    .as_ref()
+                    .map(|i| i.resident_experts())
+                    .unwrap_or(0);
+                let nvme_overflow = expected_cold.saturating_sub(uma_resident);
+                let force_nvme = std::env::var("VERSORC_FORCE_NVME_TIER3")
+                    .is_ok_and(|v| !v.is_empty() && v != "0");
+                let disable_nvme = std::env::var("VERSORC_DISABLE_NVME_TIER3")
+                    .is_ok_and(|v| !v.is_empty() && v != "0");
+                if fp.has_offloaded_experts && !disable_nvme && (nvme_overflow > 0 || force_nvme) {
+                    match versorc_tiering::IoUringNvmeDirectReader::open(vrc_path, 64) {
+                        Ok(reader) => {
+                            println!(
+                                "\x1b[38;2;255;190;0m[STRATA v2 TIER-3 NVME IO_URING READY] {} experts overflow UMA -> async Linux io_uring batch reader active (0 mmap majflt) on {}\x1b[0m",
+                                nvme_overflow, vrc_path
+                            );
+                            Some(Arc::new(reader))
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "\x1b[33m[WARN] Tier-3 NVMe io_uring init failed ({}), using mmap host fallback\x1b[0m",
+                                e
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        // WS-1A Zero-majflt & Low-RSS Memory Hygiene:
+        // 1. Pin `token_embd.weight` in anonymous heap RAM (`token_embd_ram`) when GPU graph is active
+        //    so steady-state decode NEVER faults a file-backed `.vrc` page on rare token IDs.
+        // 2. Skip allocating the unused 1+ GB CPU FP32 `k_cache`/`v_cache` when the GPU graph owns
+        //    its own VRAM FP16 KV cache (lazily allocated only if the CPU path ever runs).
+        // 3. Drop file-backed page-cache pressure for weight payloads already resident in dGPU VRAM
+        //    and iGPU UMA via interior page-aligned `MADV_DONTNEED`, preserving all headers/tables.
+        let token_embd_ram = if full_model_pipeline.is_some() {
+            vrc.token_embd_bytes().to_vec()
+        } else {
+            Vec::new()
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref fp) = full_model_pipeline {
+            let all_cold_in_uma = !fp.has_offloaded_experts
+                || igpu_cold_moe.as_ref().is_some_and(|igpu| {
+                    let expected_cold = ((cfg.n_layers - cfg.n_dense_layers) * cfg.n_experts)
+                        .saturating_sub(
+                            tier_store
+                                .as_ref()
+                                .map(|s| s.vram_hot_blocks())
+                                .unwrap_or(0),
+                        );
+                    igpu.resident_experts() >= expected_cold
+                });
+            if all_cold_in_uma || nvme_tier3_reader.is_some() {
+                vrc.release_cached_range(
+                    vrc.global_tensors.token_embd_offset,
+                    vrc.global_tensors.token_embd_bytes,
+                );
+                vrc.release_cached_range(
+                    vrc.global_tensors.output_weight_offset,
+                    vrc.global_tensors.output_weight_bytes,
+                );
+                for l in cfg.n_dense_layers..cfg.n_layers {
+                    for e in 0..cfg.n_experts {
+                        if let Some(entry) = vrc.moe_expert_entry(l, e) {
+                            vrc.release_cached_range(
+                                entry.cold_payload_offset,
+                                entry.cold_payload_bytes as u64,
+                            );
+                        }
+                    }
+                }
+            }
+            if !token_embd_ram.is_empty() {
+                unsafe {
+                    let _ = libc::madvise(
+                        token_embd_ram.as_ptr() as *mut libc::c_void,
+                        token_embd_ram.len(),
+                        libc::MADV_WILLNEED,
+                    );
+                }
+                let mut touch = 0u8;
+                for pg in token_embd_ram.chunks(4096) {
+                    touch = touch.wrapping_add(pg[0]);
+                }
+                std::hint::black_box(touch);
+            }
+        }
+
+        let (k_cache, v_cache) = if full_model_pipeline.is_some() {
+            (Vec::new(), Vec::new())
+        } else {
+            let kc = vec![vec![0.0f32; max_ctx * kv_dim]; cfg.n_layers];
+            let vc = kc.clone();
+            (kc, vc)
+        };
 
         let buf_trace_ids = vec![0u32; cfg.n_layers * cfg.top_k];
         let versor_seed = vrc.global_tensors.resolved_versor_seed();
-        let is_clifford3 = h.is_clifford3() || is_clifford3_container;
+        let is_clifford3 = is_clifford3_container;
         let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
         let versor_attn_ctx =
             build_versor_if_clifford3(is_clifford3, cfg.n_heads * cfg.head_dim, versor_seed);
@@ -1146,6 +1688,11 @@ impl DeepSeekModel {
             cfg.d_ff_exp * cfg.n_shared.max(1),
             versor_seed,
         );
+
+        let init_d_model = cfg.d_model;
+        let init_d_ff_exp = cfg.d_ff_exp;
+        let init_top_k = cfg.top_k;
+        let n_experts_init = cfg.n_experts;
 
         Ok(Self {
             logits: vec![0.0f32; cfg.vocab],
@@ -1175,6 +1722,13 @@ impl DeepSeekModel {
             igpu_pipeline,
             fused_moe_pipeline,
             full_model_pipeline,
+            igpu_cold_moe,
+            #[cfg(target_os = "linux")]
+            nvme_tier3_reader,
+            #[cfg(target_os = "linux")]
+            nvme_tier3_scratch: parking_lot::Mutex::new(Vec::new()),
+            nvme_tier3_reads: std::sync::atomic::AtomicU64::new(0),
+            nvme_tier3_bytes: std::sync::atomic::AtomicU64::new(0),
             gpu_budget: gpu_probe,
             recent_tokens: Vec::new(),
             kv_tokens: Vec::new(),
@@ -1192,13 +1746,39 @@ impl DeepSeekModel {
             buf_y_shared,
             buf_y_moe,
             buf_trace_ids,
+            buf_scores: vec![0.0f32; max_ctx.max(1)],
+            buf_vram_out: vec![0.0f32; init_d_model],
+            buf_exp_out: vec![0.0f32; init_d_model],
+            buf_gate: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_up: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_act: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_vram_sel: Vec::with_capacity(init_top_k),
+            buf_dram_sel: Vec::with_capacity(init_top_k),
+            buf_chunk_embds: vec![0.0f32; versorc_tiering::vram_full_model::MAX_PREFILL_BATCH * init_d_model],
+            kv_prefix_pool: Vec::with_capacity(MAX_KV_PREFIX_SLOTS),
+            kv_prefix_pool_bytes: 0,
+            kv_slot_tick: 0,
+            kv_slot_restore_hits: 0,
             is_clifford3,
+            layer_quant_type: detected_quant_type,
             versor_seed,
             versor_d,
             versor_attn_ctx,
             versor_ff_exp,
             versor_ff_dense,
             versor_ff_shexp,
+            zipf_expert_freq: vec![0u32; n_layers * n_experts_init],
+            zipf_tokens_seen: 0,
+            zipf_next_rebalance: 64,
+            zipf_swaps_total: 0,
+            zipf_rebalance_cycles: 0,
+            zipf_swap_total_ns: 0,
+            zipf_thrash_evictions: 0,
+            zipf_ever_promoted: std::collections::HashSet::new(),
+            zipf_promoted_at: vec![0usize; n_layers * n_experts_init],
+            zipf_mmap_fallbacks: 0,
+            token_embd_ram,
+            kv_prefix_evictions: 0,
         })
     }
 
@@ -1391,8 +1971,10 @@ impl DeepSeekModel {
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
             Option<Arc<versorc_tiering::VramFusedMoePipeline>>,
         );
+        let gpu_disabled = std::env::var("VERSORC_DISABLE_GPU")
+            .is_ok_and(|v| !v.is_empty() && v != "0");
         let (vram_arena, gpu_pipeline, igpu_pipeline, fused_moe_pipeline): VulkanMoEPipelineBundle =
-            if vrc_model.is_some() && cfg.d_model % 64 == 0 && cfg.d_ff_exp % 64 == 0 {
+            if !gpu_disabled && vrc_model.is_some() && cfg.d_model % 64 == 0 && cfg.d_ff_exp % 64 == 0 {
                 if let Ok(dual_ctx) = versorc_tiering::DualGpuVulkanContext::init(0.75) {
                     let (arena, pipe, fused_pipe) = if let Some(ref dgpu) = dual_ctx.dgpu {
                         let budget = gpu_probe
@@ -1499,20 +2081,16 @@ impl DeepSeekModel {
             if let Some(ref vrc) = vrc_model {
                 for l in cfg.n_dense_layers..cfg.n_layers {
                     for e in 0..cfg.n_experts {
-                        if let Some(entry) = vrc.moe_expert_entry(l, e) {
+                        if let (Some(entry), Some(slice)) =
+                            (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
+                        {
                             let id = versorc_tiering::BlockId::new(
                                 l as u16,
                                 e as u16,
                                 versorc_tiering::BlockKind::RoutedExpert,
                             );
                             let off = entry.cold_payload_offset;
-                            let len = entry.cold_payload_bytes as usize;
-                            let slice = unsafe {
-                                std::slice::from_raw_parts(
-                                    vrc.raw_mmap_ptr().add(off as usize),
-                                    len,
-                                )
-                            };
+                            let len = slice.len();
                             let digest = versorc_tiering::WeightDigest::of(&[slice]);
 
                             let desc = versorc_tiering::BlockDescriptor {
@@ -1620,8 +2198,13 @@ impl DeepSeekModel {
         let is_clifford3 = vrc_model.as_ref().is_some_and(|v| {
             cfg.n_layers > cfg.n_dense_layers
                 && v.moe_expert_entry(cfg.n_dense_layers, 0)
-                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                    .is_some_and(|e| versorc_core::vrc::is_clifford_format(e.format_type))
         });
+        let detected_quant_type = vrc_model
+            .as_ref()
+            .and_then(|v| v.moe_expert_entry(cfg.n_dense_layers, 0))
+            .map(|e| e.format_type)
+            .unwrap_or(versorc_core::VRC_EXPERT_FORMAT_ASYM64);
         let versor_seed = versorc_core::vrc::VRC_CLIFFORD3_DEFAULT_SEED;
         let versor_d = build_versor_if_clifford3(is_clifford3, cfg.d_model, versor_seed);
         let versor_attn_ctx =
@@ -1633,6 +2216,10 @@ impl DeepSeekModel {
             cfg.d_ff_exp * cfg.n_shared.max(1),
             versor_seed,
         );
+
+        let init_d_model = cfg.d_model;
+        let init_d_ff_exp = cfg.d_ff_exp;
+        let init_top_k = cfg.top_k;
 
         Ok(Self {
             logits: vec![0.0f32; cfg.vocab],
@@ -1666,6 +2253,13 @@ impl DeepSeekModel {
             igpu_pipeline,
             fused_moe_pipeline,
             full_model_pipeline: None,
+            igpu_cold_moe: None,
+            #[cfg(target_os = "linux")]
+            nvme_tier3_reader: None,
+            #[cfg(target_os = "linux")]
+            nvme_tier3_scratch: parking_lot::Mutex::new(Vec::new()),
+            nvme_tier3_reads: std::sync::atomic::AtomicU64::new(0),
+            nvme_tier3_bytes: std::sync::atomic::AtomicU64::new(0),
             gpu_budget: gpu_probe,
             recent_tokens: Vec::with_capacity(128),
             kv_tokens: Vec::new(),
@@ -1683,20 +2277,469 @@ impl DeepSeekModel {
             buf_y_shared,
             buf_y_moe,
             buf_trace_ids,
+            buf_scores: vec![0.0f32; max_ctx.max(1)],
+            buf_vram_out: vec![0.0f32; init_d_model],
+            buf_exp_out: vec![0.0f32; init_d_model],
+            buf_gate: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_up: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_act: vec![0.0f32; init_d_ff_exp.max(1)],
+            buf_vram_sel: Vec::with_capacity(init_top_k),
+            buf_dram_sel: Vec::with_capacity(init_top_k),
+            buf_chunk_embds: vec![0.0f32; versorc_tiering::vram_full_model::MAX_PREFILL_BATCH * init_d_model],
+            kv_prefix_pool: Vec::with_capacity(MAX_KV_PREFIX_SLOTS),
+            kv_prefix_pool_bytes: 0,
+            kv_slot_tick: 0,
+            kv_slot_restore_hits: 0,
             is_clifford3,
+            layer_quant_type: detected_quant_type,
             versor_seed,
             versor_d,
             versor_attn_ctx,
             versor_ff_exp,
             versor_ff_dense,
             versor_ff_shexp,
+            zipf_expert_freq: Vec::new(),
+            zipf_tokens_seen: 0,
+            zipf_next_rebalance: usize::MAX,
+            zipf_swaps_total: 0,
+            zipf_rebalance_cycles: 0,
+            zipf_swap_total_ns: 0,
+            zipf_thrash_evictions: 0,
+            zipf_ever_promoted: std::collections::HashSet::new(),
+            zipf_promoted_at: Vec::new(),
+            zipf_mmap_fallbacks: 0,
+            token_embd_ram: Vec::new(),
+            kv_prefix_evictions: 0,
         })
+    }
+
+    /// Strata Engine v2 — Online Zipf Hot-Expert Promotion (MoE-Infinity adaptive placement).
+    ///
+    /// Promotes frequently activated DRAM/iGPU experts into Tier 0 dGPU VRAM, evicting the
+    /// coldest VRAM experts back to iGPU UMA DDR5 (or host mmap DRAM) with hysteresis so
+    /// hot experts stay pinned without thrashing. Updates `VramFullModelPipeline::slot_table_buf`
+    /// and `layer_has_offload` live with zero model reload.
+    pub fn rebalance_vram_zipf(&mut self) -> usize {
+        static ZIPF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ZIPF_ENABLED.get_or_init(|| {
+            std::env::var("VERSORC_ZIPF_REBALANCE")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+        });
+        if !enabled {
+            self.zipf_next_rebalance = self.zipf_tokens_seen.saturating_add(128);
+            return 0;
+        }
+        let (Some(ref full_pipe), Some(ref store), Some(ref vrc)) = (
+            &self.full_model_pipeline,
+            &self.tier_store,
+            &self.vrc_autonomous,
+        ) else {
+            return 0;
+        };
+        if !full_pipe.has_offloaded_experts || self.zipf_expert_freq.is_empty() {
+            return 0;
+        }
+
+        let n_layers = self.cfg.n_layers;
+        let n_experts = self.cfg.n_experts;
+        let vram_fmt = full_pipe.cfg.layer_quant_type;
+        let scope = std::env::var("VERSORC_ZIPF_SCOPE")
+            .unwrap_or_else(|_| "clustered".to_string())
+            .to_ascii_lowercase();
+        let max_swaps = 32usize;
+        // SLRU protected-segment tenure guard: once an expert earns VRAM promotion, protect it
+        // for `min_tenure = 512` tokens AND require 2x + 6 heat margin before ever evicting a
+        // previously-promoted expert (eliminates Zipf thrashing across 1,000+ token generations).
+        let min_tenure = 512usize;
+        let cur_tok_seen = self.zipf_tokens_seen;
+        let layer_offload_flags = full_pipe.layer_has_offload.read().clone();
+
+        let is_evict_protected = |l: usize, e: usize| -> bool {
+            let idx = l * n_experts + e;
+            let promoted_at = self.zipf_promoted_at.get(idx).copied().unwrap_or(0);
+            promoted_at > 0 && cur_tok_seen.saturating_sub(promoted_at) < min_tenure
+        };
+        let meets_hysteresis = |l_out: usize, e_out: usize, f_in: u32, f_out: u32| -> bool {
+            if self.zipf_ever_promoted.contains(&(l_out, e_out)) {
+                // Only demote a previously-promoted expert if it went completely cold vs a very hot newcomer
+                f_out == 0 && f_in >= 12
+            } else {
+                // Require clear heat advantage: at least 1.5x + 3 hits above initial static victim (and >= 4 hits)
+                f_in >= 4 && f_in >= f_out.saturating_add(f_out / 2).saturating_add(3)
+            }
+        };
+
+        let mut swap_pairs: Vec<((usize, usize), (usize, usize))> = Vec::new(); // ((evict_l, evict_e), (promote_l, promote_e))
+
+        if scope == "per_layer" {
+            for l in self.cfg.n_dense_layers..n_layers {
+                if !layer_offload_flags.get(l).copied().unwrap_or(false) {
+                    continue;
+                }
+                let mut in_vram: Vec<(usize, u32)> = Vec::new();
+                let mut in_dram: Vec<(usize, u32)> = Vec::new();
+                for e in 0..n_experts {
+                    let Some(entry) = vrc.moe_expert_entry(l, e) else {
+                        continue;
+                    };
+                    if entry.format_type != vram_fmt {
+                        continue;
+                    }
+                    let freq = self.zipf_expert_freq[l * n_experts + e];
+                    let id = versorc_tiering::BlockId::new(
+                        l as u16,
+                        e as u16,
+                        versorc_tiering::BlockKind::RoutedExpert,
+                    );
+                    if store.get_vram_slot_info(&id).is_some() {
+                        if !is_evict_protected(l, e) {
+                            in_vram.push((e, freq));
+                        }
+                    } else {
+                        in_dram.push((e, freq));
+                    }
+                }
+                in_vram.sort_by_key(|&(_, f)| f); // coldest first
+                in_dram.sort_by_key(|a| std::cmp::Reverse(a.1)); // hottest first
+                for (&(e_out, f_out), &(e_in, f_in)) in in_vram.iter().zip(in_dram.iter()) {
+                    if meets_hysteresis(l, e_out, f_in, f_out) {
+                        swap_pairs.push(((l, e_out), (l, e_in)));
+                    } else if !self.zipf_ever_promoted.contains(&(l, e_out)) {
+                        break;
+                    }
+                }
+            }
+            swap_pairs.truncate(max_swaps);
+        } else {
+            // WS-1B Clustered Zipf (default): NEVER break 100%-VRAM full layers into partial layers
+            // when the partial-offload zone already holds swappable VRAM slots. If a caller explicitly
+            // used `sequential` placement leaving 0 VRAM slots in offloaded layers, fall back to global
+            // eviction so Zipf promotion can still occur.
+            let mut protect_full_layers = scope != "global";
+            let mut in_vram: Vec<(usize, usize, u32)> = Vec::new();
+            let mut in_dram: Vec<(usize, usize, u32)> = Vec::new();
+            loop {
+                in_vram.clear();
+                in_dram.clear();
+                for l in self.cfg.n_dense_layers..n_layers {
+                    if protect_full_layers && !layer_offload_flags.get(l).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    for e in 0..n_experts {
+                        let Some(entry) = vrc.moe_expert_entry(l, e) else {
+                            continue;
+                        };
+                        if entry.format_type != vram_fmt {
+                            continue;
+                        }
+                        let freq = self.zipf_expert_freq[l * n_experts + e];
+                        let id = versorc_tiering::BlockId::new(
+                            l as u16,
+                            e as u16,
+                            versorc_tiering::BlockKind::RoutedExpert,
+                        );
+                        if store.get_vram_slot_info(&id).is_some() {
+                            if !is_evict_protected(l, e) {
+                                in_vram.push((l, e, freq));
+                            }
+                        } else {
+                            in_dram.push((l, e, freq));
+                        }
+                    }
+                }
+                if protect_full_layers && in_vram.is_empty() && !in_dram.is_empty() {
+                    protect_full_layers = false;
+                    continue;
+                }
+                break;
+            }
+            in_vram.sort_by_key(|&(_, _, f)| f); // coldest first
+            in_dram.sort_by_key(|a| std::cmp::Reverse(a.2)); // hottest first
+            for (&(l_out, e_out, f_out), &(l_in, e_in, f_in)) in
+                in_vram.iter().zip(in_dram.iter())
+            {
+                if swap_pairs.len() >= max_swaps {
+                    break;
+                }
+                if meets_hysteresis(l_out, e_out, f_in, f_out) {
+                    swap_pairs.push(((l_out, e_out), (l_in, e_in)));
+                } else if !self.zipf_ever_promoted.contains(&(l_out, e_out)) {
+                    break;
+                }
+            }
+        }
+
+        let t_swap_start = Instant::now();
+        let mut swaps_done = 0usize;
+        // WS-1A Zero-majflt Swap Path: transfer resident bytes directly between RTX 4050 VRAM
+        // (`read_vram_slot` DMA) and Radeon 680M UMA (`read_expert` coherent memcpy) without
+        // touching cold `.vrc` mmap pages synchronously on disk!
+        let mut evict_buf: Vec<u8> = Vec::new();
+        let mut promote_buf: Vec<u8> = Vec::new();
+        for ((l_out, e_out), (l_in, e_in)) in swap_pairs {
+            let (Some(in_entry), Some(out_entry)) = (
+                vrc.moe_expert_entry(l_in, e_in),
+                vrc.moe_expert_entry(l_out, e_out),
+            ) else {
+                continue;
+            };
+            let in_len = (in_entry.gate_bytes + in_entry.up_bytes + in_entry.down_bytes) as usize;
+            let out_len = (out_entry.gate_bytes + out_entry.up_bytes + out_entry.down_bytes) as usize;
+            if in_len == 0 || out_len == 0 {
+                continue;
+            }
+            let evict_id = versorc_tiering::BlockId::new(
+                l_out as u16,
+                e_out as u16,
+                versorc_tiering::BlockKind::RoutedExpert,
+            );
+            let promote_id = versorc_tiering::BlockId::new(
+                l_in as u16,
+                e_in as u16,
+                versorc_tiering::BlockKind::RoutedExpert,
+            );
+
+            // 1. Read incoming hot expert directly from iGPU UMA (0 disk faults), else Tier-3 io_uring, else mmap
+            promote_buf.resize(in_len, 0);
+            let got_promote_from_uma = if let Some(ref igpu) = self.igpu_cold_moe {
+                igpu.read_expert(l_in, e_in, &mut promote_buf).unwrap_or(false)
+            } else {
+                false
+            };
+            if !got_promote_from_uma {
+                #[cfg(target_os = "linux")]
+                let got_from_nvme = if let Some(ref nvme) = self.nvme_tier3_reader {
+                    use versorc_tiering::NvmeBackingReader;
+                    if nvme
+                        .read_nvme_range(in_entry.cold_payload_offset, in_len, &mut promote_buf)
+                        .is_ok()
+                    {
+                        self.nvme_tier3_reads
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.nvme_tier3_bytes
+                            .fetch_add(in_len as u64, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let got_from_nvme = false;
+
+                if !got_from_nvme {
+                    if let Some(mmap_bytes) = vrc.moe_expert_bytes(l_in, e_in) {
+                        if mmap_bytes.len() == in_len {
+                            promote_buf.copy_from_slice(mmap_bytes);
+                            self.zipf_mmap_fallbacks += 1;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Read outgoing cold expert directly from dGPU VRAM via DMA staging (0 disk faults)
+            let need_evict_bytes = self.igpu_cold_moe.is_some();
+            if need_evict_bytes {
+                evict_buf.resize(out_len, 0);
+                if store.read_vram_slot(evict_id, &mut evict_buf).is_err() {
+                    if let Some(mmap_bytes) = vrc.moe_expert_bytes(l_out, e_out) {
+                        if mmap_bytes.len() == out_len {
+                            evict_buf.copy_from_slice(mmap_bytes);
+                            self.zipf_mmap_fallbacks += 1;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Atomically overwrite VRAM slot with `promote_buf` and install `evict_buf` into iGPU UMA
+            if store
+                .swap_vram_slot(evict_id, promote_id, &promote_buf)
+                .is_ok()
+            {
+                if self.zipf_ever_promoted.contains(&(l_out, e_out)) {
+                    self.zipf_thrash_evictions += 1;
+                }
+                self.zipf_ever_promoted.insert((l_in, e_in));
+                let idx_in = l_in * n_experts + e_in;
+                if idx_in < self.zipf_promoted_at.len() {
+                    self.zipf_promoted_at[idx_in] = cur_tok_seen.max(1);
+                }
+                if let Some(ref igpu) = self.igpu_cold_moe {
+                    igpu.evict_expert(l_in, e_in);
+                    let _ = igpu.install_expert(l_out, e_out, &evict_buf);
+                }
+                swaps_done += 1;
+            }
+        }
+
+        if swaps_done > 0 {
+            let mut slot_u32_offsets = Vec::with_capacity(n_layers * n_experts);
+            for l in 0..n_layers {
+                for e in 0..n_experts {
+                    let id = versorc_tiering::BlockId::new(
+                        l as u16,
+                        e as u16,
+                        versorc_tiering::BlockKind::RoutedExpert,
+                    );
+                    if let Some((_, byte_off, _)) = store.get_vram_slot_info(&id) {
+                        slot_u32_offsets.push((byte_off / 4) as u32);
+                    } else {
+                        slot_u32_offsets.push(versorc_tiering::SLOT_OFFLOAD_SENTINEL);
+                    }
+                }
+            }
+            let _ = full_pipe.update_slot_table(&slot_u32_offsets);
+            self.zipf_rebalance_cycles += 1;
+            self.zipf_swaps_total += swaps_done as u64;
+            self.zipf_swap_total_ns += t_swap_start.elapsed().as_nanos() as u64;
+            self.tier_transitions += swaps_done as u64;
+        }
+
+        // Gentle exponential decay so online placement tracks domain shifts cleanly
+        for f in self.zipf_expert_freq.iter_mut() {
+            *f = (*f * 3) / 4;
+        }
+        self.zipf_next_rebalance = self.zipf_tokens_seen.saturating_add(128);
+        swaps_done
+    }
+
+    /// Enables or disables hardware `VkQueryPool` timestamping and per-token silicon sampling.
+    pub fn set_silicon_profiling(&mut self, enabled: bool) {
+        if let Some(ref full_pipe) = self.full_model_pipeline {
+            full_pipe.set_silicon_profiling(enabled);
+        }
+        if let Some(ref igpu) = self.igpu_cold_moe {
+            igpu.set_silicon_profiling(enabled);
+        }
+    }
+
+    /// Drains all captured `SiliconTokenSample` records from the GPU pipeline.
+    pub fn drain_silicon_samples(
+        &mut self,
+    ) -> Vec<versorc_tiering::vram_full_model::SiliconTokenSample> {
+        if let Some(ref full_pipe) = self.full_model_pipeline {
+            full_pipe.drain_silicon_samples()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Returns a snapshot of physical hardware geometry, tiering placement, and Zipf/KV stats.
+    pub fn silicon_hardware_summary(&self) -> SiliconHardwareSummary {
+        let total_experts = self.cfg.n_layers * self.cfg.n_experts;
+        if let Some(ref fp) = self.full_model_pipeline {
+            let vram_slots = self
+                .tier_store
+                .as_ref()
+                .map(|s| s.vram_hot_blocks())
+                .unwrap_or(total_experts);
+            let cold_experts = total_experts.saturating_sub(vram_slots);
+            SiliconHardwareSummary {
+                dgpu_name: fp.device.device_name.clone(),
+                igpu_name: self
+                    .igpu_cold_moe
+                    .as_ref()
+                    .map(|i| i.device.device_name.clone()),
+                has_offloaded_experts: fp.has_offloaded_experts,
+                vram_slots,
+                total_experts,
+                cold_experts,
+                partial_layers: fp.partial_layer_count(),
+                d_model: fp.cfg.d_model,
+                n_layers: fp.cfg.n_layers,
+                n_kv_heads: fp.cfg.n_kv_heads,
+                head_dim: fp.cfg.head_dim,
+                n_ff_exp: fp.cfg.n_ff_exp,
+                top_k: fp.cfg.top_k,
+                layer_quant_type: fp.cfg.layer_quant_type,
+                dense_weights_bytes: fp.dense_weights_bytes,
+                routers_bytes: fp.routers_bytes,
+                expert_bytes: fp.expert_bytes,
+                kv_cache_mode: format!("{:?}", fp.cfg.kv_cache_mode),
+                kv_bytes_per_tok: fp.kv_bytes_per_tok(),
+                dgpu_timestamp_valid_bits: fp.device.timestamp_valid_bits,
+                igpu_timestamp_valid_bits: self
+                    .igpu_cold_moe
+                    .as_ref()
+                    .map(|i| i.device.timestamp_valid_bits)
+                    .unwrap_or(0),
+                zipf_rebalance_cycles: self.zipf_rebalance_cycles,
+                zipf_swaps_total: self.zipf_swaps_total,
+                zipf_swap_total_ns: self.zipf_swap_total_ns,
+                zipf_thrash_evictions: self.zipf_thrash_evictions,
+                zipf_mmap_fallbacks: self.zipf_mmap_fallbacks,
+                kv_prefix_evictions: self.kv_prefix_evictions,
+                nvme_tier3_reads: self
+                    .nvme_tier3_reads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                nvme_tier3_bytes: self
+                    .nvme_tier3_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            }
+        } else {
+            SiliconHardwareSummary {
+                dgpu_name: "CPU-Only".to_string(),
+                total_experts,
+                cold_experts: total_experts,
+                d_model: self.cfg.d_model,
+                n_layers: self.cfg.n_layers,
+                n_kv_heads: self.cfg.n_kv_heads,
+                head_dim: self.cfg.head_dim,
+                n_ff_exp: self.cfg.d_ff_exp,
+                top_k: self.cfg.top_k,
+                kv_cache_mode: "Fp32Cpu".to_string(),
+                kv_bytes_per_tok: self.cfg.n_layers * 2 * self.cfg.n_kv_heads * self.cfg.head_dim * 4,
+                zipf_rebalance_cycles: self.zipf_rebalance_cycles,
+                zipf_swaps_total: self.zipf_swaps_total,
+                zipf_swap_total_ns: self.zipf_swap_total_ns,
+                zipf_thrash_evictions: self.zipf_thrash_evictions,
+                zipf_mmap_fallbacks: self.zipf_mmap_fallbacks,
+                kv_prefix_evictions: self.kv_prefix_evictions,
+                nvme_tier3_reads: self
+                    .nvme_tier3_reads
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                nvme_tier3_bytes: self
+                    .nvme_tier3_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            }
+        }
     }
 
     /// Attaches a remote distributed MoE dispatcher (powered by `versorc-libdis`).
     pub fn with_remote_dispatcher(mut self, dispatcher: ParallelDistributedMoEDispatcher) -> Self {
         self.dispatcher = Some(dispatcher);
         self
+    }
+
+    /// Attaches an `ExpertShardMap` to an autonomous `.vrc` v6 model, enabling P2P distributed
+    /// expert evaluation over `versorc-libdis` (`VMOE` wire protocol).
+    pub fn with_autonomous_shard_map(
+        mut self,
+        shard_map: crate::moe_distributed::ExpertShardMap,
+        auth_key: Option<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let vrc = self.vrc_autonomous.as_ref().cloned().ok_or_else(|| {
+            "with_autonomous_shard_map requires an autonomous .vrc v6 model".to_string()
+        })?;
+        let mut disp = crate::moe_distributed::ParallelDistributedMoEDispatcher::new_autonomous(
+            vrc, shard_map,
+        );
+        if let Some(key) = auth_key {
+            disp = disp.with_auth_key(key);
+        }
+        self.dispatcher = Some(disp);
+        Ok(self)
     }
 
     /// Bytes of one routed expert (gate + up + down), from the bank lengths.
@@ -1950,20 +2993,18 @@ impl DeepSeekModel {
             None
         };
         if let Some(shexp) = shexp_opt {
-            let layer_clifford3 = self.is_clifford3
-                || self
-                    .vrc_autonomous
-                    .as_ref()
-                    .and_then(|v| v.layer_descriptor(l))
-                    .is_some_and(|desc| {
-                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
-                    });
+            let layer_fmt = self
+                .vrc_autonomous
+                .as_ref()
+                .and_then(|v| v.layer_descriptor(l))
+                .map(|desc| desc.format_flags)
+                .unwrap_or(self.layer_quant_type);
             if eval_packed_swiglu_vrc(
                 shexp,
                 n_ff,
                 d,
                 h,
-                layer_clifford3,
+                layer_fmt,
                 self.versor_seed,
                 self.versor_d.as_ref(),
                 self.versor_ff_dense.as_ref(),
@@ -1997,20 +3038,18 @@ impl DeepSeekModel {
         };
         if let Some(shexp) = shexp_opt {
             let n_ff = self.cfg.d_ff_exp * self.cfg.n_shared.max(1);
-            let layer_clifford3 = self.is_clifford3
-                || self
-                    .vrc_autonomous
-                    .as_ref()
-                    .and_then(|v| v.layer_descriptor(l))
-                    .is_some_and(|desc| {
-                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
-                    });
+            let layer_fmt = self
+                .vrc_autonomous
+                .as_ref()
+                .and_then(|v| v.layer_descriptor(l))
+                .map(|desc| desc.format_flags)
+                .unwrap_or(self.layer_quant_type);
             if eval_packed_swiglu_vrc(
                 shexp,
                 n_ff,
                 d,
                 h,
-                layer_clifford3,
+                layer_fmt,
                 self.versor_seed,
                 self.versor_d.as_ref(),
                 self.versor_ff_shexp.as_ref(),
@@ -2055,10 +3094,10 @@ impl DeepSeekModel {
         let is_clifford3 = dram_selected.first().is_some_and(|&(expert, _)| {
             if let Some(ref vrc) = vrc_autonomous {
                 vrc.moe_expert_entry(l, expert)
-                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                    .is_some_and(|e| versorc_core::vrc::is_clifford_format(e.format_type))
             } else if let Some(ref vrc) = vrc_model {
                 vrc.moe_expert_entry(l, expert)
-                    .is_some_and(|e| e.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3)
+                    .is_some_and(|e| versorc_core::vrc::is_clifford_format(e.format_type))
             } else {
                 false
             }
@@ -2121,18 +3160,29 @@ impl DeepSeekModel {
                         let u_bytes = &bytes[g_len..g_len + u_len];
                         let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
 
-                        if format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD3 {
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-                                g_bytes, n_ff, d_padded, &h_rot, &mut gate,
+                        if versorc_core::vrc::is_clifford_format(format_type) {
+                            versorc_core::vrc::matvec_clifford_any_parallel(
+                                format_type,
+                                g_bytes,
+                                n_ff,
+                                d_padded,
+                                &h_rot,
+                                &mut gate,
                             );
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-                                u_bytes, n_ff, d_padded, &h_rot, &mut up,
+                            versorc_core::vrc::matvec_clifford_any_parallel(
+                                format_type,
+                                u_bytes,
+                                n_ff,
+                                d_padded,
+                                &h_rot,
+                                &mut up,
                             );
                             for i in 0..n_ff {
                                 act[i] = silu(gate[i]) * up[i];
                             }
                             let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
-                            versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                            versorc_core::vrc::matvec_clifford_any_parallel(
+                                format_type,
                                 d_bytes,
                                 d,
                                 ff_padded,
@@ -2181,6 +3231,615 @@ impl DeepSeekModel {
             }
         }
         dram_accum
+    }
+
+    /// Strata Engine v2 (Single-Token Cold DRAM Evaluator):
+    /// Evaluates offloaded DRAM experts directly from the zero-copy mmap VRC container using
+    /// pre-rotated (Clifford) or plain (Asym64) normed activations DMA'd from the GPU graph.
+    ///
+    /// - Reuses ONE pre-quantized AVX2 `PreparedClifford4Input` (or `block_sums` for Asym64)
+    ///   across all cold misses in the layer.
+    /// - Supports mixed-precision HOBBIT containers per expert (`entry.format_type`).
+    /// - Accumulates deterministically into `host_out[..d]` (which is pre-zeroed by caller).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_cold_experts_prerotated(
+        l: usize,
+        norm_slice: &[f32],
+        cold_misses: &[(usize, f32)],
+        vrc: &versorc_core::vrc::VrcAutonomousModel,
+        #[cfg(target_os = "linux")] nvme_tier3: Option<NvmeTier3Ctx<'_>>,
+        is_clifford3: bool,
+        n_ff: usize,
+        d: usize,
+        versor_seed: u64,
+        versor_ff: Option<&versorc_math::versor::DyadicWalshVersor>,
+        host_out: &mut [f32],
+    ) {
+        use rayon::prelude::*;
+        if cold_misses.is_empty() {
+            return;
+        }
+        let d_padded = d.div_ceil(128) * 128;
+        let ff_padded = n_ff.div_ceil(128) * 128;
+
+        let needs_c4_prep = is_clifford3
+            && cold_misses.iter().any(|&(e, _)| {
+                vrc.moe_expert_entry(l, e).is_some_and(|en| {
+                    en.format_type == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD4_DP4A
+                        || en.format_type == versorc_core::VRC_EXPERT_FORMAT_E8_DP4A
+                })
+            });
+        let prep_c4_h = if needs_c4_prep {
+            Some(versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                &norm_slice[..d_padded],
+            ))
+        } else {
+            None
+        };
+        let h_sums = if !is_clifford3 {
+            Some(versorc_core::gguf::block_sums(&norm_slice[..d]))
+        } else {
+            None
+        };
+
+        // Tier-3 NVMe async `io_uring` batch fetch into pre-allocated zero-minflt scratch slots:
+        // reads all missed expert payloads in ONE `io_uring_enter` syscall without faulting
+        // file-backed mmap pages (`majflt == 0`) AND without per-token mmap/munmap (`minflt ~ 0`).
+        #[cfg(target_os = "linux")]
+        let mut scratch_guard = nvme_tier3.map(|(_, pool, _, _)| pool.lock());
+        #[cfg(target_os = "linux")]
+        let mut nvme_slot_lens: Vec<Option<usize>> = vec![None; cold_misses.len()];
+        #[cfg(target_os = "linux")]
+        if let (Some((nvme, _, reads_ctr, bytes_ctr)), Some(ref mut pool)) =
+            (nvme_tier3, &mut scratch_guard)
+        {
+            if pool.len() < cold_misses.len() {
+                pool.resize_with(cold_misses.len(), Vec::new);
+            }
+            let mut reqs: Vec<(u64, usize, *mut u8)> = Vec::with_capacity(cold_misses.len());
+            let mut total_req_bytes = 0u64;
+            for (idx, &(expert, _)) in cold_misses.iter().enumerate() {
+                if let Some(entry) = vrc.moe_expert_entry(l, expert) {
+                    let need = (entry.gate_bytes + entry.up_bytes + entry.down_bytes) as usize;
+                    if pool[idx].len() < need {
+                        pool[idx].resize(need, 0);
+                    }
+                    reqs.push((entry.cold_payload_offset, need, pool[idx].as_mut_ptr()));
+                    total_req_bytes += need as u64;
+                    nvme_slot_lens[idx] = Some(need);
+                }
+            }
+            if !reqs.is_empty() && nvme.submit_batch_reads(&reqs).is_ok() {
+                reads_ctr.fetch_add(reqs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                bytes_ctr.fetch_add(total_req_bytes, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                nvme_slot_lens.fill(None);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let pool_ref: Option<&[Vec<u8>]> = scratch_guard.as_deref().map(|v| v.as_slice());
+
+        // When only 1..=3 cold experts miss VRAM, let each expert fan out across all Rayon cores;
+        // when >= 4 cold experts miss (e.g. a sequential-overflow layer with 8 misses), run
+        // experts in parallel AND let Gate/Up join across threads without over-fragmenting rows.
+        let use_inner_par = cold_misses.len() <= 4;
+
+        let eval_one = |(idx, &(expert, w)): (usize, &(usize, f32))| -> Vec<f32> {
+            let mut local_out = vec![0.0f32; d];
+            let Some(entry) = vrc.moe_expert_entry(l, expert) else {
+                return local_out;
+            };
+            #[cfg(target_os = "linux")]
+            let bytes_opt: Option<&[u8]> = nvme_slot_lens
+                .get(idx)
+                .copied()
+                .flatten()
+                .and_then(|need| pool_ref.and_then(|p| p.get(idx)).map(|b| &b[..need]))
+                .or_else(|| vrc.moe_expert_bytes(l, expert));
+            #[cfg(not(target_os = "linux"))]
+            let bytes_opt: Option<&[u8]> = {
+                let _ = idx;
+                vrc.moe_expert_bytes(l, expert)
+            };
+            let Some(bytes) = bytes_opt else {
+                return local_out;
+            };
+            let g_len = entry.gate_bytes as usize;
+            let u_len = entry.up_bytes as usize;
+            let d_len = entry.down_bytes as usize;
+            if bytes.len() < g_len + u_len + d_len {
+                return local_out;
+            }
+            let g_bytes = &bytes[0..g_len];
+            let u_bytes = &bytes[g_len..g_len + u_len];
+            let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
+            let fmt = entry.format_type;
+
+            let mut gate = vec![0.0f32; n_ff];
+            let mut up = vec![0.0f32; n_ff];
+            let mut act = vec![0.0f32; n_ff];
+
+            if fmt == versorc_core::VRC_EXPERT_FORMAT_E8_DP4A {
+                if let Some(ref prep_h) = prep_c4_h {
+                    if use_inner_par {
+                        versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                            g_bytes, n_ff, prep_h, &mut gate,
+                        );
+                        versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                            u_bytes, n_ff, prep_h, &mut up,
+                        );
+                    } else if cold_misses.len() >= 6 {
+                        versorc_math::quantization::matvec_e8_dp4a_prepared(
+                            g_bytes, n_ff, prep_h, &mut gate,
+                        );
+                        versorc_math::quantization::matvec_e8_dp4a_prepared(
+                            u_bytes, n_ff, prep_h, &mut up,
+                        );
+                    } else {
+                        rayon::join(
+                            || {
+                                versorc_math::quantization::matvec_e8_dp4a_prepared(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                )
+                            },
+                            || {
+                                versorc_math::quantization::matvec_e8_dp4a_prepared(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                )
+                            },
+                        );
+                    }
+                    for i in 0..n_ff {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                    let prep_act =
+                        versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                            &act_rot,
+                        );
+                    if use_inner_par {
+                        versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                            d_bytes,
+                            d,
+                            &prep_act,
+                            &mut local_out,
+                        );
+                    } else {
+                        versorc_math::quantization::matvec_e8_dp4a_prepared(
+                            d_bytes,
+                            d,
+                            &prep_act,
+                            &mut local_out,
+                        );
+                    }
+                }
+            } else if fmt == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD4_DP4A {
+                if let Some(ref prep_h) = prep_c4_h {
+                    if use_inner_par {
+                        versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                            g_bytes, n_ff, prep_h, &mut gate,
+                        );
+                        versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                            u_bytes, n_ff, prep_h, &mut up,
+                        );
+                    } else if cold_misses.len() >= 6 {
+                        versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                            g_bytes, n_ff, prep_h, &mut gate,
+                        );
+                        versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                            u_bytes, n_ff, prep_h, &mut up,
+                        );
+                    } else {
+                        rayon::join(
+                            || {
+                                versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                )
+                            },
+                            || {
+                                versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                )
+                            },
+                        );
+                    }
+                    for i in 0..n_ff {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                    let prep_act =
+                        versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                            &act_rot,
+                        );
+                    if use_inner_par {
+                        versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                            d_bytes,
+                            d,
+                            &prep_act,
+                            &mut local_out,
+                        );
+                    } else {
+                        versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                            d_bytes,
+                            d,
+                            &prep_act,
+                            &mut local_out,
+                        );
+                    }
+                }
+            } else if versorc_core::vrc::is_clifford_format(fmt) {
+                let h_rot = &norm_slice[..d_padded];
+                if use_inner_par {
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        fmt, g_bytes, n_ff, d_padded, h_rot, &mut gate,
+                    );
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        fmt, u_bytes, n_ff, d_padded, h_rot, &mut up,
+                    );
+                } else {
+                    rayon::join(
+                        || {
+                            versorc_core::vrc::matvec_clifford_any_parallel(
+                                fmt, g_bytes, n_ff, d_padded, h_rot, &mut gate,
+                            )
+                        },
+                        || {
+                            versorc_core::vrc::matvec_clifford_any_parallel(
+                                fmt, u_bytes, n_ff, d_padded, h_rot, &mut up,
+                            )
+                        },
+                    );
+                }
+                for i in 0..n_ff {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                versorc_core::vrc::matvec_clifford_any_parallel(
+                    fmt,
+                    d_bytes,
+                    d,
+                    ff_padded,
+                    &act_rot,
+                    &mut local_out,
+                );
+            } else if let Some(ref sums) = h_sums {
+                let h = &norm_slice[..d];
+                versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, sums, &mut gate);
+                versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, sums, &mut up);
+                for i in 0..n_ff {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let act_sums = versorc_core::gguf::block_sums(&act);
+                versorc_core::gguf::matvec_asym64(d_bytes, d, n_ff, &act, &act_sums, &mut local_out);
+            }
+
+            for val in local_out.iter_mut() {
+                *val *= w;
+            }
+            local_out
+        };
+
+        let partials: Vec<Vec<f32>> = if cold_misses.len() == 1 {
+            vec![eval_one((0, &cold_misses[0]))]
+        } else {
+            cold_misses.par_iter().enumerate().map(eval_one).collect()
+        };
+
+        // Deterministic accumulation order matching router Top-K order
+        for p in &partials {
+            for i in 0..d {
+                host_out[i] += p[i];
+            }
+        }
+    }
+
+    /// Strata Engine v2 (Batched Prefill Cold DRAM Evaluator):
+    /// Groups offloaded `(tok_idx, weight)` pairs by `expert_id` so each DRAM expert's weights
+    /// are streamed from DDR5 into L2/L3 cache ONCE across all tokens in the batch selecting it.
+    /// Returns the total number of cold `(tok, k)` expert evaluations performed.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn eval_cold_batch_prerotated(
+        l: usize,
+        batch_size: usize,
+        top_k: usize,
+        n_experts: usize,
+        norm_slice: &[f32],
+        active_experts: &[[u32; 4]],
+        vrc: &versorc_core::vrc::VrcAutonomousModel,
+        #[cfg(target_os = "linux")] nvme_tier3: Option<(
+            &versorc_tiering::IoUringNvmeDirectReader,
+            &std::sync::atomic::AtomicU64,
+            &std::sync::atomic::AtomicU64,
+        )>,
+        is_clifford3: bool,
+        n_ff: usize,
+        d: usize,
+        versor_seed: u64,
+        versor_ff: Option<&versorc_math::versor::DyadicWalshVersor>,
+        host_add_out: &mut [f32],
+    ) -> u64 {
+        use rayon::prelude::*;
+        let d_padded = d.div_ceil(128) * 128;
+        let ff_padded = n_ff.div_ceil(128) * 128;
+        let norm_stride = if is_clifford3 { d_padded } else { d };
+
+        let mut expert_buckets: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+        let mut tok_has_cold = vec![false; batch_size];
+        let mut cold_count = 0u64;
+
+        for (t, has_cold) in tok_has_cold.iter_mut().enumerate().take(batch_size) {
+            let base = t * top_k;
+            for k in 0..top_k {
+                let entry = active_experts[base + k];
+                if entry[0] == versorc_tiering::SLOT_OFFLOAD_SENTINEL {
+                    let e = entry[1] as usize;
+                    let w = f32::from_bits(entry[3]);
+                    if e < n_experts {
+                        expert_buckets[e].push((t, w));
+                        *has_cold = true;
+                        cold_count += 1;
+                    }
+                }
+            }
+        }
+
+        if cold_count == 0 {
+            return 0;
+        }
+
+        let groups: Vec<(usize, Vec<(usize, f32)>)> = expert_buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+
+        // Pre-prepare per-token inputs ONCE across all cold experts
+        let prep_c4_per_tok: Vec<Option<versorc_math::quantization::PreparedClifford4Input>> =
+            if is_clifford3 {
+                (0..batch_size)
+                    .into_par_iter()
+                    .map(|t| {
+                        if tok_has_cold[t] {
+                            let sl = &norm_slice[t * norm_stride..(t + 1) * norm_stride];
+                            Some(
+                                versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                                    sl,
+                                ),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        let h_sums_per_tok: Vec<Option<Vec<f32>>> = if !is_clifford3 {
+            (0..batch_size)
+                .map(|t| {
+                    if tok_has_cold[t] {
+                        let sl = &norm_slice[t * norm_stride..t * norm_stride + d];
+                        Some(versorc_core::gguf::block_sums(sl))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let use_inner_par = groups.len() < 8;
+
+        #[cfg(target_os = "linux")]
+        let nvme_group_payloads: Vec<Option<Vec<u8>>> = if let Some((nvme, reads_ctr, bytes_ctr)) =
+            nvme_tier3
+        {
+            let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(groups.len());
+            let mut reqs: Vec<(u64, usize, *mut u8)> = Vec::with_capacity(groups.len());
+            let mut total_req_bytes = 0u64;
+            for (expert, _) in &groups {
+                if let Some(entry) = vrc.moe_expert_entry(l, *expert) {
+                    let need = (entry.gate_bytes + entry.up_bytes + entry.down_bytes) as usize;
+                    let mut buf = vec![0u8; need];
+                    reqs.push((entry.cold_payload_offset, need, buf.as_mut_ptr()));
+                    total_req_bytes += need as u64;
+                    bufs.push(Some(buf));
+                } else {
+                    bufs.push(None);
+                }
+            }
+            if !reqs.is_empty() && nvme.submit_batch_reads(&reqs).is_ok() {
+                reads_ctr.fetch_add(reqs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                bytes_ctr.fetch_add(total_req_bytes, std::sync::atomic::Ordering::Relaxed);
+                bufs
+            } else {
+                vec![None; groups.len()]
+            }
+        } else {
+            vec![None; groups.len()]
+        };
+
+        // Evaluate each unique cold expert in parallel across Ryzen cores, streaming its
+        // weights once across all tokens in `tok_weights`.
+        let per_group_contribs: Vec<Vec<(usize, Vec<f32>)>> = groups
+            .par_iter()
+            .enumerate()
+            .map(|(g_idx, (expert, tok_weights))| {
+                let Some(entry) = vrc.moe_expert_entry(l, *expert) else {
+                    return Vec::new();
+                };
+                #[cfg(target_os = "linux")]
+                let bytes_opt: Option<&[u8]> = nvme_group_payloads
+                    .get(g_idx)
+                    .and_then(|o| o.as_deref())
+                    .or_else(|| vrc.moe_expert_bytes(l, *expert));
+                #[cfg(not(target_os = "linux"))]
+                let bytes_opt: Option<&[u8]> = {
+                    let _ = g_idx;
+                    vrc.moe_expert_bytes(l, *expert)
+                };
+                let Some(bytes) = bytes_opt else {
+                    return Vec::new();
+                };
+                let g_len = entry.gate_bytes as usize;
+                let u_len = entry.up_bytes as usize;
+                let d_len = entry.down_bytes as usize;
+                if bytes.len() < g_len + u_len + d_len {
+                    return Vec::new();
+                }
+                let g_bytes = &bytes[0..g_len];
+                let u_bytes = &bytes[g_len..g_len + u_len];
+                let d_bytes = &bytes[g_len + u_len..g_len + u_len + d_len];
+                let fmt = entry.format_type;
+
+                let mut gate = vec![0.0f32; n_ff];
+                let mut up = vec![0.0f32; n_ff];
+                let mut act = vec![0.0f32; n_ff];
+                let mut contribs = Vec::with_capacity(tok_weights.len());
+
+                for &(t, w) in tok_weights {
+                    let mut local_out = vec![0.0f32; d];
+                    if fmt == versorc_core::VRC_EXPERT_FORMAT_E8_DP4A {
+                        if let Some(Some(ref prep_h)) = prep_c4_per_tok.get(t) {
+                            if use_inner_par {
+                                versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                );
+                                versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                );
+                            } else {
+                                versorc_math::quantization::matvec_e8_dp4a_prepared(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                );
+                                versorc_math::quantization::matvec_e8_dp4a_prepared(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                );
+                            }
+                            for i in 0..n_ff {
+                                act[i] = silu(gate[i]) * up[i];
+                            }
+                            let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                            let prep_act =
+                                versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                                    &act_rot,
+                                );
+                            if use_inner_par {
+                                versorc_core::vrc::matvec_e8_dp4a_prepared_parallel(
+                                    d_bytes,
+                                    d,
+                                    &prep_act,
+                                    &mut local_out,
+                                );
+                            } else {
+                                versorc_math::quantization::matvec_e8_dp4a_prepared(
+                                    d_bytes,
+                                    d,
+                                    &prep_act,
+                                    &mut local_out,
+                                );
+                            }
+                        }
+                    } else if fmt == versorc_core::VRC_EXPERT_FORMAT_CLIFFORD4_DP4A {
+                        if let Some(Some(ref prep_h)) = prep_c4_per_tok.get(t) {
+                            if use_inner_par {
+                                versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                );
+                                versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                );
+                            } else {
+                                versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                                    g_bytes, n_ff, prep_h, &mut gate,
+                                );
+                                versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                                    u_bytes, n_ff, prep_h, &mut up,
+                                );
+                            }
+                            for i in 0..n_ff {
+                                act[i] = silu(gate[i]) * up[i];
+                            }
+                            let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                            let prep_act =
+                                versorc_math::quantization::PreparedClifford4Input::from_prerotated(
+                                    &act_rot,
+                                );
+                            if use_inner_par {
+                                versorc_core::vrc::matvec_clifford4_dp4a_prepared_parallel(
+                                    d_bytes,
+                                    d,
+                                    &prep_act,
+                                    &mut local_out,
+                                );
+                            } else {
+                                versorc_math::quantization::matvec_clifford4_dp4a_prepared(
+                                    d_bytes,
+                                    d,
+                                    &prep_act,
+                                    &mut local_out,
+                                );
+                            }
+                        }
+                    } else if versorc_core::vrc::is_clifford_format(fmt) {
+                        let h_rot = &norm_slice[t * norm_stride..(t + 1) * norm_stride];
+                        versorc_core::vrc::matvec_clifford_any_parallel(
+                            fmt, g_bytes, n_ff, d_padded, h_rot, &mut gate,
+                        );
+                        versorc_core::vrc::matvec_clifford_any_parallel(
+                            fmt, u_bytes, n_ff, d_padded, h_rot, &mut up,
+                        );
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        let act_rot = clifford3_rotate_input(&act, versor_ff, versor_seed);
+                        versorc_core::vrc::matvec_clifford_any_parallel(
+                            fmt,
+                            d_bytes,
+                            d,
+                            ff_padded,
+                            &act_rot,
+                            &mut local_out,
+                        );
+                    } else if let Some(Some(ref sums)) = h_sums_per_tok.get(t) {
+                        let h = &norm_slice[t * norm_stride..t * norm_stride + d];
+                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, sums, &mut gate);
+                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, sums, &mut up);
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        let act_sums = versorc_core::gguf::block_sums(&act);
+                        versorc_core::gguf::matvec_asym64(
+                            d_bytes,
+                            d,
+                            n_ff,
+                            &act,
+                            &act_sums,
+                            &mut local_out,
+                        );
+                    }
+                    for val in local_out.iter_mut() {
+                        *val *= w;
+                    }
+                    contribs.push((t, local_out));
+                }
+                contribs
+            })
+            .collect();
+
+        // Deterministic accumulation into `host_add_out[tok_idx * d .. (tok_idx + 1) * d]`
+        for grp in &per_group_contribs {
+            for (t, vec_out) in grp {
+                let dst = &mut host_add_out[t * d..(t + 1) * d];
+                for i in 0..d {
+                    dst[i] += vec_out[i];
+                }
+            }
+        }
+
+        cold_count
     }
 
     fn vrc_expert_entry_layout(
@@ -2402,6 +4061,8 @@ impl DeepSeekModel {
     }
 
     /// `sum_i w_i * down_i(SiLU(gate_i(h)) * up_i(h))` over the routed top-k.
+    /// Reuses pre-allocated scratchpad buffers (`buf_vram_sel`, `buf_dram_sel`, `buf_vram_out`,
+    /// `buf_exp_out`, `buf_gate`, `buf_up`, `buf_act`) to avoid per-layer heap churn.
     fn routed_experts(
         &mut self,
         l: usize,
@@ -2416,26 +4077,45 @@ impl DeepSeekModel {
         let h_sums = versorc_core::gguf::block_sums(h);
 
         if self.vrc_autonomous.is_some() || self.vrc_model.is_some() {
-            // Partition routed experts into VRAM and DRAM sets
-            let (vram_selected, dram_selected) =
-                if let (Some(_), Some(s)) = (&self.gpu_pipeline, &store_opt) {
-                    selected.iter().cloned().partition(|&(expert, _)| {
-                        let id = versorc_tiering::BlockId::new(
-                            l as u16,
-                            expert as u16,
-                            versorc_tiering::BlockKind::RoutedExpert,
-                        );
-                        s.get_tier(&id) == Some(versorc_tiering::MemoryTier::VramHot)
-                    })
-                } else {
-                    (Vec::new(), selected.to_vec())
-                };
+            let mut vram_selected = std::mem::take(&mut self.buf_vram_sel);
+            let mut dram_selected = std::mem::take(&mut self.buf_dram_sel);
+            let mut vram_out = std::mem::take(&mut self.buf_vram_out);
+            vram_selected.clear();
+            dram_selected.clear();
+            if vram_out.len() != d {
+                vram_out.resize(d, 0.0);
+            } else {
+                vram_out.fill(0.0);
+            }
 
-            let mut vram_out = vec![0.0f32; d];
+            let hybrid_gpu_supported = !matches!(
+                self.layer_quant_type,
+                versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3_G64
+                    | versorc_core::VRC_TENSOR_FORMAT_CLIFFORD4_DP4A
+            );
+            if let (Some(_), Some(s)) = (
+                self.gpu_pipeline.as_ref().filter(|_| hybrid_gpu_supported),
+                &store_opt,
+            ) {
+                for &(expert, w) in selected {
+                    let id = versorc_tiering::BlockId::new(
+                        l as u16,
+                        expert as u16,
+                        versorc_tiering::BlockKind::RoutedExpert,
+                    );
+                    if s.get_tier(&id) == Some(versorc_tiering::MemoryTier::VramHot) {
+                        vram_selected.push((expert, w));
+                    } else {
+                        dram_selected.push((expert, w));
+                    }
+                }
+            } else {
+                dram_selected.extend_from_slice(selected);
+            }
 
-            let dram_out: Vec<f32> = if !vram_selected.is_empty() && !dram_selected.is_empty() {
+            if !vram_selected.is_empty() && !dram_selected.is_empty() {
                 // Colibri Concurrency: Overlap GPU VRAM dispatches and CPU DRAM parallel kernels
-                let ((), res_dram) = rayon::join(
+                let ((), dram_out) = rayon::join(
                     || {
                         Self::eval_vram_experts(
                             l,
@@ -2469,7 +4149,9 @@ impl DeepSeekModel {
                         )
                     },
                 );
-                res_dram
+                for i in 0..d {
+                    out[i] = vram_out[i] + dram_out[i];
+                }
             } else if !vram_selected.is_empty() {
                 Self::eval_vram_experts(
                     l,
@@ -2485,9 +4167,9 @@ impl DeepSeekModel {
                     self.versor_seed,
                     &mut vram_out,
                 );
-                vec![0.0f32; d]
-            } else {
-                Self::eval_dram_experts_parallel(
+                out.copy_from_slice(&vram_out);
+            } else if !dram_selected.is_empty() {
+                let dram_out = Self::eval_dram_experts_parallel(
                     l,
                     h,
                     &h_sums,
@@ -2500,112 +4182,133 @@ impl DeepSeekModel {
                     self.versor_seed,
                     self.versor_d.as_ref(),
                     self.versor_ff_exp.as_ref(),
-                )
-            };
-
-            for i in 0..d {
-                out[i] = vram_out[i] + dram_out[i];
+                );
+                out.copy_from_slice(&dram_out);
             }
+
+            self.buf_vram_sel = vram_selected;
+            self.buf_dram_sel = dram_selected;
+            self.buf_vram_out = vram_out;
             return Ok(());
         }
 
-        // Pure GGUF Fallback (for non-VRC legacy models)
-        let mut exp_out = vec![0.0f32; d];
-        for &(expert, w) in selected {
-            let (g_info, _) =
-                self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
-            let (u_info, _) = self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
-            let (d_info, _) =
-                self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
+        // Pure GGUF Fallback (for non-VRC legacy models) — reuses pre-allocated scratchpads
+        let mut exp_out = std::mem::take(&mut self.buf_exp_out);
+        let mut gate = std::mem::take(&mut self.buf_gate);
+        let mut up = std::mem::take(&mut self.buf_up);
+        let mut act = std::mem::take(&mut self.buf_act);
+        if exp_out.len() != d {
+            exp_out.resize(d, 0.0);
+        }
+        if gate.len() != n_ff {
+            gate.resize(n_ff, 0.0);
+        }
+        if up.len() != n_ff {
+            up.resize(n_ff, 0.0);
+        }
+        if act.len() != n_ff {
+            act.resize(n_ff, 0.0);
+        }
 
-            let is_vrc = g_info.tensor_type == versorc_core::vrc::VRC_EXPERT_FORMAT_ASYM64;
-
-            let g_len = g_info.size_bytes;
-            let u_len = u_info.size_bytes;
-            let d_len = d_info.size_bytes;
-
-            let mut gate = vec![0.0f32; n_ff];
-            let mut up = vec![0.0f32; n_ff];
-
-            if let Some(ref store) = store_opt {
-                let id = versorc_tiering::BlockId::new(
-                    l as u16,
-                    expert as u16,
-                    versorc_tiering::BlockKind::RoutedExpert,
-                );
-                let _ = store.read_expert(id, &mut self.expert_scratch)?;
-
-                let g_bytes = &self.expert_scratch[0..g_len];
-                let u_bytes = &self.expert_scratch[g_len..g_len + u_len];
-                let d_bytes = &self.expert_scratch[g_len + u_len..g_len + u_len + d_len];
-
-                if is_vrc {
-                    versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
-                    versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
-                    let mut act = vec![0.0f32; n_ff];
-                    for i in 0..n_ff {
-                        act[i] = silu(gate[i]) * up[i];
-                    }
-                    let act_sums = versorc_core::gguf::block_sums(&act);
-                    versorc_core::gguf::matvec_asym64(
-                        d_bytes,
-                        d,
-                        n_ff,
-                        &act,
-                        &act_sums,
-                        &mut exp_out,
-                    );
-                } else {
-                    gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
-                    gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
-
-                    let mut act = vec![0.0f32; n_ff];
-                    for i in 0..n_ff {
-                        act[i] = silu(gate[i]) * up[i];
-                    }
-                    gguf_matvec_in_place(&d_info, d_bytes, &act, &mut exp_out, None)?;
-                }
-            } else {
-                let (_, g_bytes) =
+        let res = (|| -> Result<(), String> {
+            for &(expert, w) in selected {
+                let (g_info, _) =
                     self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
-                let (_, u_bytes) =
+                let (u_info, _) =
                     self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
-                let (_, d_bytes) =
+                let (d_info, _) =
                     self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
 
-                if is_vrc {
-                    versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
-                    versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
-                    let mut act = vec![0.0f32; n_ff];
-                    for i in 0..n_ff {
-                        act[i] = silu(gate[i]) * up[i];
-                    }
-                    let act_sums = versorc_core::gguf::block_sums(&act);
-                    versorc_core::gguf::matvec_asym64(
-                        d_bytes,
-                        d,
-                        n_ff,
-                        &act,
-                        &act_sums,
-                        &mut exp_out,
-                    );
-                } else {
-                    gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
-                    gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
+                let is_vrc = g_info.tensor_type == versorc_core::vrc::VRC_EXPERT_FORMAT_ASYM64;
 
-                    let mut act = vec![0.0f32; n_ff];
-                    for i in 0..n_ff {
-                        act[i] = silu(gate[i]) * up[i];
+                let g_len = g_info.size_bytes;
+                let u_len = u_info.size_bytes;
+                let d_len = d_info.size_bytes;
+
+                gate.fill(0.0);
+                up.fill(0.0);
+                exp_out.fill(0.0);
+
+                if let Some(ref store) = store_opt {
+                    let id = versorc_tiering::BlockId::new(
+                        l as u16,
+                        expert as u16,
+                        versorc_tiering::BlockKind::RoutedExpert,
+                    );
+                    let _ = store.read_expert(id, &mut self.expert_scratch)?;
+
+                    let g_bytes = &self.expert_scratch[0..g_len];
+                    let u_bytes = &self.expert_scratch[g_len..g_len + u_len];
+                    let d_bytes = &self.expert_scratch[g_len + u_len..g_len + u_len + d_len];
+
+                    if is_vrc {
+                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
+                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        let act_sums = versorc_core::gguf::block_sums(&act);
+                        versorc_core::gguf::matvec_asym64(
+                            d_bytes,
+                            d,
+                            n_ff,
+                            &act,
+                            &act_sums,
+                            &mut exp_out,
+                        );
+                    } else {
+                        gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
+                        gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        gguf_matvec_in_place(&d_info, d_bytes, &act, &mut exp_out, None)?;
                     }
-                    gguf_matvec_in_place(&d_info, d_bytes, &act, &mut exp_out, None)?;
+                } else {
+                    let (_, g_bytes) =
+                        self.expert_view(&format!("blk.{}.ffn_gate_exps.weight", l), expert)?;
+                    let (_, u_bytes) =
+                        self.expert_view(&format!("blk.{}.ffn_up_exps.weight", l), expert)?;
+                    let (_, d_bytes) =
+                        self.expert_view(&format!("blk.{}.ffn_down_exps.weight", l), expert)?;
+
+                    if is_vrc {
+                        versorc_core::gguf::matvec_asym64(g_bytes, n_ff, d, h, &h_sums, &mut gate);
+                        versorc_core::gguf::matvec_asym64(u_bytes, n_ff, d, h, &h_sums, &mut up);
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        let act_sums = versorc_core::gguf::block_sums(&act);
+                        versorc_core::gguf::matvec_asym64(
+                            d_bytes,
+                            d,
+                            n_ff,
+                            &act,
+                            &act_sums,
+                            &mut exp_out,
+                        );
+                    } else {
+                        gguf_matvec_in_place(&g_info, g_bytes, h, &mut gate, None)?;
+                        gguf_matvec_in_place(&u_info, u_bytes, h, &mut up, None)?;
+                        for i in 0..n_ff {
+                            act[i] = silu(gate[i]) * up[i];
+                        }
+                        gguf_matvec_in_place(&d_info, d_bytes, &act, &mut exp_out, None)?;
+                    }
+                }
+
+                for i in 0..d {
+                    out[i] += w * exp_out[i];
                 }
             }
+            Ok(())
+        })();
 
-            for i in 0..d {
-                out[i] += w * exp_out[i];
-            }
-        }
-        Ok(())
+        self.buf_exp_out = exp_out;
+        self.buf_gate = gate;
+        self.buf_up = up;
+        self.buf_act = act;
+        res
     }
 
     /// Full forward for one token at `pos`; leaves the result in `self.logits`.
@@ -2636,59 +4339,241 @@ impl DeepSeekModel {
         }
         self.kv_tokens.push(token);
 
-        // 100% VRAM Single-Submit Full-Model Fast Path
+        // 100% VRAM & Strata v2 Partial-VRAM Full-Model Fast Path
+        let mut fast_path_rebalance = false;
+        let mut fast_path_done = false;
         if self.gpu_pipeline.is_some()
             && self.fused_moe_pipeline.is_some()
             && self.dispatcher.is_none()
-            && std::env::var("VERSORC_DS_NOKV").is_err()
+            && !ds_nokv_enabled()
         {
             if let (Some(ref full_pipe), Some(ref vrc)) =
                 (&self.full_model_pipeline, &self.vrc_autonomous)
             {
                 if pos < full_pipe.cfg.max_seq_len {
-                    let raw_emb = vrc.token_embd_bytes();
+                    let raw_emb = if !self.token_embd_ram.is_empty() {
+                        self.token_embd_ram.as_slice()
+                    } else {
+                        vrc.token_embd_bytes()
+                    };
                     let bpr = d * 2; // FP16
                     let rows = vrc.header.vocab_size as usize;
                     let tid = (token as usize).min(rows.saturating_sub(1));
                     let chunk = &raw_emb[tid * bpr..(tid + 1) * bpr];
                     dequantize_tensor_chunk_into(1, chunk, d, &mut self.buf_x)?;
+                    if self.cfg.embedding_scale != 1.0 {
+                        for v in self.buf_x.iter_mut() {
+                            *v *= self.cfg.embedding_scale;
+                        }
+                    }
 
                     if compute_logits && self.logits.len() != rows {
                         self.logits.resize(rows, 0.0);
                     }
 
                     let t_gpu = Instant::now();
-                    full_pipe.forward_full_token(
-                        &self.buf_x,
-                        pos,
-                        compute_logits,
-                        &mut self.logits,
-                        &mut self.buf_trace_ids,
-                    )?;
+                    let mut dram_hits_total = 0u64;
+                    let mut dram_dur_total = std::time::Duration::ZERO;
+                    if full_pipe.has_offloaded_experts {
+                        let is_c3 = full_pipe.cfg.is_clifford3;
+                        let n_ff_exp = self.cfg.d_ff_exp;
+                        let v_seed = self.versor_seed;
+                        let v_ff = self.versor_ff_exp.as_ref();
+                        let igpu_cold = self.igpu_cold_moe.as_deref();
+                        #[cfg(target_os = "linux")]
+                        let nvme_tier3 = self.nvme_tier3_reader.as_deref().map(|r| {
+                            (
+                                r,
+                                &self.nvme_tier3_scratch,
+                                &self.nvme_tier3_reads,
+                                &self.nvme_tier3_bytes,
+                            )
+                        });
+                        let mut fallback_misses: Vec<(usize, f32)> = Vec::with_capacity(16);
+                        let mut uma_hits_tok: u32 = 0;
+                        let nvme_bytes_start = self
+                            .nvme_tier3_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        full_pipe.forward_full_token_hybrid(
+                            &self.buf_x,
+                            pos,
+                            compute_logits,
+                            &mut self.logits,
+                            &mut self.buf_trace_ids,
+                            None,
+                            |l, norm_slice, cold_misses, host_out| {
+                                let t_cold = Instant::now();
+                                if let Some(igpu_pipe) = igpu_cold {
+                                    match igpu_pipe.eval_cold_token(
+                                        l,
+                                        norm_slice,
+                                        cold_misses,
+                                        host_out,
+                                        &mut fallback_misses,
+                                    ) {
+                                        Ok(n_igpu) => {
+                                            uma_hits_tok += n_igpu as u32;
+                                            if !fallback_misses.is_empty() {
+                                                Self::eval_cold_experts_prerotated(
+                                                    l,
+                                                    norm_slice,
+                                                    &fallback_misses,
+                                                    vrc,
+                                                    #[cfg(target_os = "linux")]
+                                                    nvme_tier3,
+                                                    is_c3,
+                                                    n_ff_exp,
+                                                    d,
+                                                    v_seed,
+                                                    v_ff,
+                                                    host_out,
+                                                );
+                                            }
+                                        }
+                                        Err(_) => {
+                                            Self::eval_cold_experts_prerotated(
+                                                l,
+                                                norm_slice,
+                                                cold_misses,
+                                                vrc,
+                                                #[cfg(target_os = "linux")]
+                                                nvme_tier3,
+                                                is_c3,
+                                                n_ff_exp,
+                                                d,
+                                                v_seed,
+                                                v_ff,
+                                                host_out,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    Self::eval_cold_experts_prerotated(
+                                        l,
+                                        norm_slice,
+                                        cold_misses,
+                                        vrc,
+                                        #[cfg(target_os = "linux")]
+                                        nvme_tier3,
+                                        is_c3,
+                                        n_ff_exp,
+                                        d,
+                                        v_seed,
+                                        v_ff,
+                                        host_out,
+                                    );
+                                }
+                                dram_hits_total += cold_misses.len() as u64;
+                                dram_dur_total += t_cold.elapsed();
+                            },
+                        )?;
+                        let nvme_bytes_tok = self
+                            .nvme_tier3_bytes
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .saturating_sub(nvme_bytes_start);
+                        let igpu_ns = igpu_cold
+                            .map(|p| p.take_accumulated_gpu_shader_ns())
+                            .unwrap_or(0);
+                        full_pipe.attach_last_cold_tier_metrics(
+                            igpu_ns,
+                            uma_hits_tok,
+                            nvme_bytes_tok,
+                        );
+                    } else {
+                        full_pipe.forward_full_token(
+                            &self.buf_x,
+                            pos,
+                            compute_logits,
+                            &mut self.logits,
+                            &mut self.buf_trace_ids,
+                        )?;
+                    }
                     let gpu_dur = t_gpu.elapsed();
 
+                    if compute_logits && self.cfg.logit_scale != 1.0 && self.cfg.logit_scale > 0.0 {
+                        let inv_logit_scale = 1.0 / self.cfg.logit_scale;
+                        for l in self.logits.iter_mut() {
+                            *l *= inv_logit_scale;
+                        }
+                    }
+
                     let total_active = (n_layers * self.cfg.top_k) as u64;
+                    let vram_hits = total_active.saturating_sub(dram_hits_total);
                     if let Some(ref store) = self.tier_store {
-                        let per_exp = gpu_dur / (total_active.max(1) as u32);
-                        store.record_vram_hits_batch(total_active, per_exp);
+                        if vram_hits > 0 {
+                            let per_exp = gpu_dur / (vram_hits as u32);
+                            store.record_vram_hits_batch(vram_hits, per_exp);
+                        }
+                        if dram_hits_total > 0 {
+                            let per_cold = dram_dur_total / (dram_hits_total as u32);
+                            for _ in 0..dram_hits_total {
+                                store.record_dram_hit(per_cold);
+                            }
+                        }
                     }
                     self.pool_hits += total_active;
 
+                    let n_experts = self.cfg.n_experts;
+                    let has_freq = self.zipf_expert_freq.len() >= n_layers * n_experts;
                     for l in 0..n_layers {
                         let base = l * self.cfg.top_k;
                         for k in 0..self.cfg.top_k {
                             let e = self.buf_trace_ids[base + k] as usize;
                             self.expert_trace.push((l, e));
+                            if has_freq && e < n_experts {
+                                let idx = l * n_experts + e;
+                                self.zipf_expert_freq[idx] =
+                                    self.zipf_expert_freq[idx].saturating_add(1);
+                            }
                         }
                     }
-
-                    return Ok(());
+                    if full_pipe.has_offloaded_experts {
+                        self.zipf_tokens_seen += 1;
+                        if self.zipf_tokens_seen >= self.zipf_next_rebalance {
+                            fast_path_rebalance = true;
+                        }
+                    }
+                    fast_path_done = true;
                 }
             }
         }
+        if fast_path_done {
+            if fast_path_rebalance {
+                let _ = self.rebalance_vram_zipf();
+            }
+            return Ok(());
+        }
 
+        // Reuse pre-allocated scratchpad buffers (zero heap allocation in steady-state decode)
+        let mut x = std::mem::take(&mut self.buf_x);
+        let mut normed = std::mem::take(&mut self.buf_normed);
+        let mut q = std::mem::take(&mut self.buf_q);
+        let mut k = std::mem::take(&mut self.buf_k);
+        let mut v = std::mem::take(&mut self.buf_v);
+        let mut ctx = std::mem::take(&mut self.buf_ctx);
+        let mut proj = std::mem::take(&mut self.buf_proj);
+        let mut ffn = std::mem::take(&mut self.buf_ffn);
+        let mut y_shared = std::mem::take(&mut self.buf_y_shared);
+        let mut y_moe = std::mem::take(&mut self.buf_y_moe);
+        let mut scores = std::mem::take(&mut self.buf_scores);
+
+        let q_dim = nh * hd;
+        if x.len() != d { x.resize(d, 0.0); } else { x.fill(0.0); }
+        if normed.len() != d { normed.resize(d, 0.0); }
+        if q.len() != q_dim { q.resize(q_dim, 0.0); }
+        if k.len() != kv_dim { k.resize(kv_dim, 0.0); }
+        if v.len() != kv_dim { v.resize(kv_dim, 0.0); }
+        if ctx.len() != q_dim { ctx.resize(q_dim, 0.0); }
+        if proj.len() != d { proj.resize(d, 0.0); }
+        if ffn.len() != d { ffn.resize(d, 0.0); }
+        if y_shared.len() != d { y_shared.resize(d, 0.0); }
+        if y_moe.len() != d { y_moe.resize(d, 0.0); }
+        if scores.len() < pos + 1 {
+            scores.resize(pos + 1, 0.0);
+        }
+
+        let res = (|| -> Result<(), String> {
         // 1. embedding row
-        let mut x = vec![0.0f32; d];
         if let Some(ref vrc) = self.vrc_autonomous {
             let raw_emb = vrc.token_embd_bytes();
             let bpr = d * 2; // FP16
@@ -2710,16 +4595,11 @@ impl DeepSeekModel {
         }
 
         if self.cfg.embedding_scale != 1.0 {
-            for v in x.iter_mut() {
-                *v *= self.cfg.embedding_scale;
+            for val in x.iter_mut() {
+                *val *= self.cfg.embedding_scale;
             }
         }
 
-        // Predictive lookahead: routing for layer L depends on layer L-1's output, so a
-        // true one-layer lookahead is impossible in a sequential decoder. What is
-        // available is the previous token's routing, which is sticky across adjacent
-        // tokens (the arbiter measures ~98% reuse). Kick those pages off now so the
-        // per-layer miss later is a minor fault, not a disk read.
         if self.prefetch {
             for l in self.cfg.n_dense_layers..n_layers {
                 let ids = self.prev_routing[l].clone();
@@ -2727,17 +4607,10 @@ impl DeepSeekModel {
             }
         }
 
-        let mut normed = vec![0.0f32; d];
-        let mut q = vec![0.0f32; d];
-        let mut k = vec![0.0f32; kv_dim];
-        let mut v = vec![0.0f32; kv_dim];
-        let mut ctx = vec![0.0f32; d];
-        let mut proj = vec![0.0f32; d];
-        let mut ffn = vec![0.0f32; d];
-        let mut y_moe = vec![0.0f32; d];
-        let mut scores = vec![0.0f32; pos + 1];
-
         let has_avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+        let nokv = ds_nokv_enabled();
+        let diag = ds_diag_enabled();
+        let scores_active = &mut scores[..=pos];
         for l in 0..n_layers {
             // ---- attention
             if let Some(ref vrc) = self.vrc_autonomous {
@@ -2750,29 +4623,32 @@ impl DeepSeekModel {
                 let k_bytes = vrc.layer_attn_k(l).ok_or("Missing layer attn_k in vrc")?;
                 let v_bytes = vrc.layer_attn_v(l).ok_or("Missing layer attn_v in vrc")?;
 
-                let is_attn_clifford3 = self.is_clifford3
-                    || vrc.layer_descriptor(l).is_some_and(|desc| {
-                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
-                    });
-                if is_attn_clifford3 {
+                let attn_fmt = vrc
+                    .layer_descriptor(l)
+                    .map(|desc| desc.format_flags)
+                    .unwrap_or(self.layer_quant_type);
+                if versorc_core::vrc::is_clifford_format(attn_fmt) {
                     let normed_rot =
                         clifford3_rotate_input(&normed, self.versor_d.as_ref(), self.versor_seed);
                     let d_padded = d.div_ceil(128) * 128;
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        attn_fmt,
                         q_bytes,
                         nh * hd,
                         d_padded,
                         &normed_rot,
                         &mut q,
                     );
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        attn_fmt,
                         k_bytes,
                         nkv * hd,
                         d_padded,
                         &normed_rot,
                         &mut k,
                     );
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        attn_fmt,
                         v_bytes,
                         nkv * hd,
                         d_padded,
@@ -2840,6 +4716,10 @@ impl DeepSeekModel {
             self.rope(&mut q, nh, pos);
             self.rope(&mut k, nkv, pos);
 
+            if self.k_cache.len() < self.cfg.n_layers {
+                self.k_cache = vec![vec![0.0f32; self.max_ctx * kv_dim]; self.cfg.n_layers];
+                self.v_cache = vec![vec![0.0f32; self.max_ctx * kv_dim]; self.cfg.n_layers];
+            }
             let kc = &mut self.k_cache[l];
             let vc = &mut self.v_cache[l];
             kc[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
@@ -2850,16 +4730,12 @@ impl DeepSeekModel {
                 .cfg
                 .attention_scale
                 .unwrap_or_else(|| 1.0 / (hd as f32).sqrt());
-            let attend_to = if std::env::var("VERSORC_DS_NOKV").is_ok() {
-                pos
-            } else {
-                0
-            };
+            let attend_to = if nokv { pos } else { 0 };
             let gqa_ratio = (nh / nkv).max(1);
             for h in 0..nh {
                 let kvh = h / gqa_ratio;
                 let qb = h * hd;
-                for (rel_t, score_slot) in scores[attend_to..=pos].iter_mut().enumerate() {
+                for (rel_t, score_slot) in scores_active[attend_to..=pos].iter_mut().enumerate() {
                     let t = attend_to + rel_t;
                     let kb = t * kv_dim + kvh * hd;
                     #[cfg(target_arch = "x86_64")]
@@ -2884,17 +4760,17 @@ impl DeepSeekModel {
                     };
                     *score_slot = s * scale;
                 }
-                for s in scores.iter_mut().take(attend_to) {
+                for s in scores_active.iter_mut().take(attend_to) {
                     *s = f32::NEG_INFINITY;
                 }
-                let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mx = scores_active.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let mut sum = 0.0f32;
-                for s in scores.iter_mut() {
+                for s in scores_active.iter_mut() {
                     *s = (*s - mx).exp();
                     sum += *s;
                 }
                 let inv = 1.0 / sum;
-                for (rel_t, &score) in scores[attend_to..=pos].iter().enumerate() {
+                for (rel_t, &score) in scores_active[attend_to..=pos].iter().enumerate() {
                     let t = attend_to + rel_t;
                     let p = score * inv;
                     let vb = t * kv_dim + kvh * hd;
@@ -2923,19 +4799,19 @@ impl DeepSeekModel {
                 let out_bytes = vrc
                     .layer_attn_out(l)
                     .ok_or("Missing layer attn_out in vrc")?;
-                let is_out_clifford3 = self.is_clifford3
-                    || vrc.layer_descriptor(l).is_some_and(|desc| {
-                        desc.format_flags == versorc_core::VRC_TENSOR_FORMAT_CLIFFORD3
-                    });
-                if is_out_clifford3 {
+                let out_fmt = vrc
+                    .layer_descriptor(l)
+                    .map(|desc| desc.format_flags)
+                    .unwrap_or(self.layer_quant_type);
+                if versorc_core::vrc::is_clifford_format(out_fmt) {
                     let ctx_rot = clifford3_rotate_input(
                         &ctx,
                         self.versor_attn_ctx.as_ref(),
                         self.versor_seed,
                     );
                     let ctx_padded = (nh * hd).div_ceil(128) * 128;
-                    versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2(
-                        out_bytes, d, ctx_padded, &ctx_rot, &mut proj,
+                    versorc_core::vrc::matvec_clifford_any_parallel(
+                        out_fmt, out_bytes, d, ctx_padded, &ctx_rot, &mut proj,
                     );
                 } else {
                     let ctx_sums = versorc_core::gguf::block_sums(&ctx);
@@ -2967,15 +4843,11 @@ impl DeepSeekModel {
                 rms_norm(&x, &fn_w, self.cfg.eps, &mut normed);
             }
 
-            if std::env::var("VERSORC_DS_DIAG").is_ok() && (l == 0 || l == 14 || l == 27) {
-                let n: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if diag && (l == 0 || l == 14 || l == 27) {
+                let n: f32 = x.iter().map(|val| val * val).sum::<f32>().sqrt();
                 eprintln!("  [diag] pos {} layer {} |x|_2 = {:.4}", pos, l, n);
             }
             if self.prefetch && l + 1 < n_layers {
-                // Draft oracle (Slowly Evolving Embeddings): layer L+1's router is
-                // evaluated on x_attn^(L) normalised by layer L+1's own ffn_norm, i.e.
-                // one full FFN before the true routing input exists. The prediction is
-                // approximate; Recall@6 below measures how approximate, per layer.
                 let next = l + 1;
                 let draft_state = match self.tensor(&format!("blk.{}.ffn_norm.weight", next)) {
                     Ok((_, raw)) => match self.dequant_norm(raw, d) {
@@ -3018,12 +4890,11 @@ impl DeepSeekModel {
                     x[i] += ffn[i] * self.cfg.residual_scale;
                 }
             } else {
-                let mut y_shared = vec![0.0f32; d];
+                y_shared.fill(0.0);
                 if self.cfg.n_shared > 0 {
                     self.shared_experts(l, &normed, &mut y_shared)?;
                 }
 
-                let router_name = format!("blk.{}.ffn_gate_inp.weight", l);
                 let selected = if let Some(ref vrc) = self.vrc_autonomous {
                     let r_bytes = vrc
                         .moe_router_bytes(l)
@@ -3059,6 +4930,7 @@ impl DeepSeekModel {
                                 self.cfg.norm_topk_prob,
                             )?
                         } else {
+                            let router_name = format!("blk.{}.ffn_gate_inp.weight", l);
                             let (r_info, r_raw) = self.tensor(&router_name)?;
                             let rows_n = r_info.dims[1] as usize;
                             let router: &[f32] = unsafe {
@@ -3074,6 +4946,7 @@ impl DeepSeekModel {
                             )?
                         }
                     } else {
+                        let router_name = format!("blk.{}.ffn_gate_inp.weight", l);
                         let (r_info, r_raw) = self.tensor(&router_name)?;
                         let rows_n = r_info.dims[1] as usize;
                         let router: &[f32] = unsafe {
@@ -3089,6 +4962,7 @@ impl DeepSeekModel {
                         )?
                     }
                 } else {
+                    let router_name = format!("blk.{}.ffn_gate_inp.weight", l);
                     let (r_info, r_raw) = self.tensor(&router_name)?;
                     let rows_n = r_info.dims[1] as usize;
                     let router: &[f32] = unsafe {
@@ -3105,18 +4979,16 @@ impl DeepSeekModel {
                 };
 
                 let ids: Vec<usize> = selected.iter().map(|(e, _)| *e).collect();
-                self.prev_routing[l] = ids.clone();
-                // Recall@k of the early draft against the exact selection.
+                self.prev_routing[l].clear();
+                self.prev_routing[l].extend_from_slice(&ids);
                 if self.draft_pred[l].len() == ids.len() {
                     let hits = self.draft_pred[l]
                         .iter()
-                        .filter(|d| ids.contains(d))
+                        .filter(|d_id| ids.contains(d_id))
                         .count() as u64;
                     self.recall_hits[l] += hits;
                     self.recall_total[l] += ids.len() as u64;
                 }
-                // SLRU decides residency: resident experts are evaluated directly; only
-                // non-resident ones get a disk hint. plan_and_record returns both lists.
                 let plan = self.placement.as_mut().map(|p| {
                     let keys: Vec<(ExpertKey, f32)> = selected
                         .iter()
@@ -3124,10 +4996,6 @@ impl DeepSeekModel {
                         .collect();
                     p.plan_and_record(pos as u64, &keys)
                 });
-                // Measured: gating WILLNEED on logical residency regressed faults
-                // (4729 vs ~2687 majflt/tok) because an arbiter-"resident" expert is
-                // not a physically-resident page on this RAM-starved host. Keep the
-                // blanket hint (all six) but record the logical hit/fetch split.
                 self.prefetch_experts(l, &ids);
                 if let Some(ref p) = plan {
                     self.pool_hits += p.hits.len() as u64;
@@ -3265,12 +5133,26 @@ impl DeepSeekModel {
                     &normed_sums,
                     &mut self.logits,
                 );
+            } else if versorc_core::vrc::is_clifford_format(embd_format) {
+                let normed_rot =
+                    clifford3_rotate_input(&normed, self.versor_d.as_ref(), self.versor_seed);
+                let d_padded = d.div_ceil(128) * 128;
+                versorc_core::vrc::matvec_clifford_any_parallel(
+                    embd_format,
+                    out_bytes,
+                    n_vocab,
+                    d_padded,
+                    &normed_rot,
+                    &mut self.logits,
+                );
             } else if embd_format == versorc_core::vrc::VRC_TENSOR_FORMAT_FP16 {
-                let u16_slice = unsafe {
-                    std::slice::from_raw_parts(out_bytes.as_ptr() as *const u16, n_vocab * d)
-                };
+                let u16_slice: &[u16] = bytemuck::try_cast_slice(out_bytes)
+                    .map_err(|e| format!("FP16 output.weight alignment/size error: {}", e))?;
+                if u16_slice.len() < n_vocab * d {
+                    return Err("FP16 output.weight truncated in autonomous vrc".into());
+                }
                 versorc_core::gguf::matvec_f16_f32_parallel(
-                    u16_slice,
+                    &u16_slice[..n_vocab * d],
                     &normed,
                     &mut self.logits,
                     n_vocab,
@@ -3297,15 +5179,34 @@ impl DeepSeekModel {
         };
         let (out_info, _) = self.tensor(out_name)?;
         let n_vocab = out_info.dims[1] as usize;
-        let mut logits = vec![0.0f32; n_vocab];
-        self.matvec(out_name, &normed, &mut logits)?;
-        if self.cfg.logit_scale != 1.0 {
+        let mut logits = std::mem::take(&mut self.logits);
+        if logits.len() != n_vocab {
+            logits.resize(n_vocab, 0.0);
+        } else {
+            logits.fill(0.0);
+        }
+        let mat_res = self.matvec(out_name, &normed, &mut logits);
+        if mat_res.is_ok() && self.cfg.logit_scale != 1.0 {
             for l in logits.iter_mut() {
                 *l /= self.cfg.logit_scale;
             }
         }
         self.logits = logits;
-        Ok(())
+        mat_res
+        })();
+
+        self.buf_x = x;
+        self.buf_normed = normed;
+        self.buf_q = q;
+        self.buf_k = k;
+        self.buf_v = v;
+        self.buf_ctx = ctx;
+        self.buf_proj = proj;
+        self.buf_ffn = ffn;
+        self.buf_y_shared = y_shared;
+        self.buf_y_moe = y_moe;
+        self.buf_scores = scores;
+        res
     }
 
     fn dequant_norm(&self, raw: &[u8], d: usize) -> Result<Vec<f32>, String> {
@@ -3385,7 +5286,147 @@ impl DeepSeekModel {
         })
     }
 
-    /// Resets KV cache and trace counters for a fresh conversation.
+    /// Returns `(active_slots, bytes_used, total_restore_hits)` for the multi-slot KV prefix pool.
+    pub fn kv_prefix_pool_stats(&self) -> (usize, usize, u64) {
+        (
+            self.kv_prefix_pool.len(),
+            self.kv_prefix_pool_bytes,
+            self.kv_slot_restore_hits,
+        )
+    }
+
+    fn save_active_kv_to_pool(&mut self) {
+        let seq_len = self.kv_tokens.len();
+        if seq_len < MIN_KV_SNAPSHOT_TOKENS {
+            return;
+        }
+        let use_vram = self.full_model_pipeline.is_some()
+            && self.gpu_pipeline.is_some()
+            && self.fused_moe_pipeline.is_some()
+            && self.dispatcher.is_none()
+            && !ds_nokv_enabled();
+
+        let (payload, bytes) = if use_vram {
+            let Some(ref full_pipe) = self.full_model_pipeline else {
+                return;
+            };
+            if seq_len > full_pipe.cfg.max_seq_len {
+                return;
+            }
+            let est = full_pipe.kv_prefix_snapshot_bytes(seq_len);
+            if est > MAX_KV_PREFIX_POOL_BYTES {
+                return;
+            }
+            match full_pipe.snapshot_kv_prefix(seq_len) {
+                Ok(buf) => {
+                    let len = buf.len();
+                    (KvSnapshotPayload::VramF16(buf), len)
+                }
+                Err(e) => {
+                    eprintln!("[WARN] KV prefix VRAM snapshot skipped: {}", e);
+                    return;
+                }
+            }
+        } else {
+            let kv_dim = self.cfg.kv_dim();
+            let per_layer_elems = seq_len * kv_dim;
+            let est = self.cfg.n_layers * 2 * per_layer_elems * std::mem::size_of::<f32>();
+            if est > MAX_KV_PREFIX_POOL_BYTES {
+                return;
+            }
+            let mut k_layers = Vec::with_capacity(self.cfg.n_layers);
+            let mut v_layers = Vec::with_capacity(self.cfg.n_layers);
+            for l in 0..self.cfg.n_layers {
+                if self.k_cache[l].len() < per_layer_elems
+                    || self.v_cache[l].len() < per_layer_elems
+                {
+                    return;
+                }
+                k_layers.push(self.k_cache[l][..per_layer_elems].to_vec());
+                v_layers.push(self.v_cache[l][..per_layer_elems].to_vec());
+            }
+            (KvSnapshotPayload::CpuF32 { k_layers, v_layers }, est)
+        };
+
+        // Deduplicate existing slot with identical tokens or strictly shorter prefix of current tokens
+        let mut idx = 0;
+        while idx < self.kv_prefix_pool.len() {
+            let existing = &self.kv_prefix_pool[idx];
+            let dominated = existing.tokens.len() <= self.kv_tokens.len()
+                && self.kv_tokens.starts_with(&existing.tokens);
+            if dominated {
+                self.kv_prefix_pool_bytes =
+                    self.kv_prefix_pool_bytes.saturating_sub(existing.bytes);
+                self.kv_prefix_pool.swap_remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
+        // Enforce slot count and RAM ceiling via LRU eviction
+        while self.kv_prefix_pool.len() >= MAX_KV_PREFIX_SLOTS
+            || (self.kv_prefix_pool_bytes + bytes > MAX_KV_PREFIX_POOL_BYTES
+                && !self.kv_prefix_pool.is_empty())
+        {
+            if let Some((lru_idx, _)) = self
+                .kv_prefix_pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used_tick)
+            {
+                let evicted = self.kv_prefix_pool.swap_remove(lru_idx);
+                self.kv_prefix_pool_bytes =
+                    self.kv_prefix_pool_bytes.saturating_sub(evicted.bytes);
+                self.kv_prefix_evictions += 1;
+            } else {
+                break;
+            }
+        }
+
+        self.kv_slot_tick += 1;
+        self.kv_prefix_pool_bytes += bytes;
+        self.kv_prefix_pool.push(KvPrefixSlot {
+            tokens: self.kv_tokens.clone(),
+            payload,
+            bytes,
+            last_used_tick: self.kv_slot_tick,
+        });
+    }
+
+    fn restore_kv_slot_from_pool(&mut self, slot_idx: usize) -> Result<(), String> {
+        let Some(slot) = self.kv_prefix_pool.get(slot_idx) else {
+            return Err("invalid KV prefix slot index".to_string());
+        };
+        let seq_len = slot.tokens.len();
+        match &slot.payload {
+            KvSnapshotPayload::VramF16(bytes) => {
+                let full_pipe = self
+                    .full_model_pipeline
+                    .as_ref()
+                    .ok_or_else(|| "VRAM full-model pipeline unavailable for KV restore".to_string())?;
+                full_pipe.restore_kv_prefix(seq_len, bytes)?;
+            }
+            KvSnapshotPayload::CpuF32 { k_layers, v_layers } => {
+                let kv_dim = self.cfg.kv_dim();
+                let elems = seq_len * kv_dim;
+                for l in 0..self.cfg.n_layers {
+                    if self.k_cache[l].len() < elems || self.v_cache[l].len() < elems {
+                        return Err("CPU KV cache capacity smaller than snapshot".to_string());
+                    }
+                    self.k_cache[l][..elems].copy_from_slice(&k_layers[l][..elems]);
+                    self.v_cache[l][..elems].copy_from_slice(&v_layers[l][..elems]);
+                }
+            }
+        }
+        self.kv_slot_tick += 1;
+        self.kv_slot_restore_hits += 1;
+        let restored_tokens = self.kv_prefix_pool[slot_idx].tokens.clone();
+        self.kv_prefix_pool[slot_idx].last_used_tick = self.kv_slot_tick;
+        self.kv_tokens = restored_tokens;
+        Ok(())
+    }
+
+    /// Resets KV cache, multi-slot prefix pool, and trace counters for a fresh conversation.
     pub fn reset_cache(&mut self) {
         for k in &mut self.k_cache {
             k.fill(0.0);
@@ -3402,16 +5443,19 @@ impl DeepSeekModel {
         }
         self.recent_tokens.clear();
         self.kv_tokens.clear();
+        self.kv_prefix_pool.clear();
+        self.kv_prefix_pool_bytes = 0;
     }
 
-    /// Prefills `tokens` reusing any matching prefix already present in `self.kv_tokens`.
-    /// Skips re-computation of tokens already loaded in KV-cache (Radix/Prefix Caching).
+    /// Prefills `tokens` reusing any matching prefix already present in `self.kv_tokens`
+    /// or cached inside the multi-slot LRU `kv_prefix_pool` (Radix/Prefix Caching).
     /// Returns `(next_pos, reused_prefix_count)`.
     pub fn prefill_cached(&mut self, tokens: &[u32]) -> Result<(usize, usize), String> {
         self.prefill_cached_with_progress(tokens, |_, _| true)
     }
 
-    /// Prefills `tokens` reusing prefix cache, invoking `on_progress(processed, total)` periodically.
+    /// Prefills `tokens` reusing active KV cache or restoring the best matching slot from
+    /// `kv_prefix_pool`, invoking `on_progress(processed, total)` periodically.
     pub fn prefill_cached_with_progress<F>(
         &mut self,
         tokens: &[u32],
@@ -3425,18 +5469,61 @@ impl DeepSeekModel {
         }
         let target_prefill_len = tokens.len().saturating_sub(1);
         if target_prefill_len == 0 {
+            if self.kv_tokens.len() >= MIN_KV_SNAPSHOT_TOKENS {
+                self.save_active_kv_to_pool();
+            }
             self.kv_tokens.clear();
             self.recent_tokens.clear();
             return Ok((0, 0));
         }
 
-        // 1. Calculate common prefix with current KV-cache
-        let max_common = target_prefill_len.min(self.kv_tokens.len());
-        let common_prefix = self.kv_tokens[..max_common]
+        let target_slice = &tokens[..target_prefill_len];
+
+        // 1. Measure active prefix match and best pooled-slot prefix match
+        let active_common = common_prefix_len(&self.kv_tokens, target_slice);
+        let best_pooled = self
+            .kv_prefix_pool
             .iter()
-            .zip(&tokens[..max_common])
-            .take_while(|(a, b)| a == b)
-            .count();
+            .enumerate()
+            .map(|(i, slot)| (i, common_prefix_len(&slot.tokens, target_slice)))
+            .max_by_key(|&(_, len)| len);
+
+        let should_restore = best_pooled.is_some_and(|(_, best_len)| best_len > active_common);
+        let active_diverged = self.kv_tokens.len() >= MIN_KV_SNAPSHOT_TOKENS
+            && active_common + MIN_KV_SNAPSHOT_TOKENS <= self.kv_tokens.len();
+
+        // Protect the target restore slot from LRU eviction while saving the active conversation
+        if let Some((target_idx, _)) = best_pooled.filter(|&(_, len)| len > active_common) {
+            self.kv_slot_tick += 1;
+            self.kv_prefix_pool[target_idx].last_used_tick = self.kv_slot_tick;
+        }
+
+        // Snapshot active conversation before overwriting it with a divergent or pooled prefix
+        if should_restore || active_diverged {
+            self.save_active_kv_to_pool();
+        }
+
+        let common_prefix = if should_restore {
+            // Re-locate best matching slot after potential pool upsert/eviction
+            if let Some((slot_idx, best_len)) = self
+                .kv_prefix_pool
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| (i, common_prefix_len(&slot.tokens, target_slice)))
+                .max_by_key(|&(_, len)| len)
+                .filter(|&(_, len)| len > active_common)
+            {
+                if self.restore_kv_slot_from_pool(slot_idx).is_ok() {
+                    best_len
+                } else {
+                    active_common
+                }
+            } else {
+                active_common
+            }
+        } else {
+            active_common
+        };
 
         // 2. Truncate kv_tokens to the common prefix
         self.kv_tokens.truncate(common_prefix);
@@ -3447,20 +5534,30 @@ impl DeepSeekModel {
         self.recent_tokens
             .extend_from_slice(&tokens[history_start..common_prefix]);
 
-        // 4. Prefill only newly appended tokens
+        // 4. Prefill only newly appended tokens (batched Vulkan GEMM path when VRAM full-model is active)
         let mut pos = common_prefix;
-        for &t in &tokens[common_prefix..target_prefill_len] {
-            if pos >= self.max_ctx {
-                return Err(format!(
-                    "Prompt position {} exceeds max context {}",
-                    pos, self.max_ctx
-                ));
-            }
-            self.forward_with_logits(t, pos, false)?;
-            self.recent_tokens.push(t);
-            pos += 1;
-            if !on_progress(pos, target_prefill_len) {
-                return Err("Prefill cancelled".to_string());
+        let new_tokens = &tokens[common_prefix..target_prefill_len];
+        if let Some(new_pos) = self.try_prefill_vram_batched(
+            new_tokens,
+            pos,
+            target_prefill_len,
+            &mut on_progress,
+        )? {
+            pos = new_pos;
+        } else {
+            for &t in new_tokens {
+                if pos >= self.max_ctx {
+                    return Err(format!(
+                        "Prompt position {} exceeds max context {}",
+                        pos, self.max_ctx
+                    ));
+                }
+                self.forward_with_logits(t, pos, false)?;
+                self.recent_tokens.push(t);
+                pos += 1;
+                if !on_progress(pos, target_prefill_len) {
+                    return Err("Prefill cancelled".to_string());
+                }
             }
         }
 
@@ -3472,22 +5569,253 @@ impl DeepSeekModel {
         Ok((pos, common_prefix))
     }
 
+    /// Batched Vulkan prefill helper: processes prompt chunks of up to `MAX_PREFILL_BATCH` (32)
+    /// tokens per single `vkQueueSubmit` using tiled GEMM (`asym64_gemm_batched.comp`) and
+    /// concurrent causal SDPA / MoE dispatches. Returns `Ok(None)` if the VRAM full-model fast
+    /// path is unavailable, allowing seamless fallback to token-by-token prefill.
+    fn try_prefill_vram_batched<F>(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        total_target: usize,
+        on_progress: &mut F,
+    ) -> Result<Option<usize>, String>
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
+        if tokens.len() <= 1
+            || self.gpu_pipeline.is_none()
+            || self.fused_moe_pipeline.is_none()
+            || self.dispatcher.is_some()
+            || ds_nokv_enabled()
+        {
+            return Ok(None);
+        }
+
+        let (full_pipe, vrc) = match (&self.full_model_pipeline, &self.vrc_autonomous) {
+            (Some(fp), Some(v)) => (fp.clone(), v.clone()),
+            _ => return Ok(None),
+        };
+
+        if start_pos + tokens.len() > self.max_ctx
+            || start_pos + tokens.len() > full_pipe.cfg.max_seq_len
+        {
+            return Err(format!(
+                "Prompt length {} at start_pos {} exceeds max context {} (vram max {})",
+                tokens.len(),
+                start_pos,
+                self.max_ctx,
+                full_pipe.cfg.max_seq_len
+            ));
+        }
+
+        // Maintain physical 1:1 KV cache token map up to start_pos
+        if start_pos <= self.kv_tokens.len() {
+            self.kv_tokens.truncate(start_pos);
+        } else {
+            self.kv_tokens.resize(start_pos, 0);
+        }
+
+        let d = self.cfg.d_model;
+        let bpr = d * 2; // FP16 embeddings
+        let rows = vrc.header.vocab_size as usize;
+        let raw_emb = if !self.token_embd_ram.is_empty() {
+            self.token_embd_ram.as_slice()
+        } else {
+            vrc.token_embd_bytes()
+        };
+        let max_batch = versorc_tiering::vram_full_model::MAX_PREFILL_BATCH;
+        let needed_chunk = max_batch * d;
+        if self.buf_chunk_embds.len() < needed_chunk {
+            self.buf_chunk_embds.resize(needed_chunk, 0.0);
+        }
+        let mut pos = start_pos;
+
+        for chunk in tokens.chunks(max_batch) {
+            let b = chunk.len();
+            for (i, &tok) in chunk.iter().enumerate() {
+                let tid = (tok as usize).min(rows.saturating_sub(1));
+                let emb_slice = &raw_emb[tid * bpr..(tid + 1) * bpr];
+                let dst = &mut self.buf_chunk_embds[i * d..(i + 1) * d];
+                dequantize_tensor_chunk_into(1, emb_slice, d, dst)?;
+                if self.cfg.embedding_scale != 1.0 {
+                    for v in dst.iter_mut() {
+                        *v *= self.cfg.embedding_scale;
+                    }
+                }
+            }
+
+            let t_gpu = Instant::now();
+            let mut dram_hits_total = 0u64;
+            let mut dram_dur_total = std::time::Duration::ZERO;
+            if full_pipe.has_offloaded_experts {
+                let is_c3 = full_pipe.cfg.is_clifford3;
+                let n_ff_exp = self.cfg.d_ff_exp;
+                let top_k = self.cfg.top_k;
+                let n_experts = self.cfg.n_experts;
+                let v_seed = self.versor_seed;
+                let v_ff = self.versor_ff_exp.as_ref();
+                let igpu_cold = self.igpu_cold_moe.as_deref();
+                #[cfg(target_os = "linux")]
+                let nvme_tier3 = self.nvme_tier3_reader.as_deref().map(|r| {
+                    (r, &self.nvme_tier3_reads, &self.nvme_tier3_bytes)
+                });
+                let zipf_freq = &mut self.zipf_expert_freq;
+                let mut fallback_ae: Vec<[u32; 4]> = Vec::new();
+                full_pipe.forward_prefill_chunk_hybrid(
+                    &self.buf_chunk_embds[..b * d],
+                    pos,
+                    b,
+                    |l, batch_n, norm_slice, ae_slice, host_add_out| {
+                        let t_cold = Instant::now();
+                        let misses = if let Some(igpu_pipe) = igpu_cold {
+                            match igpu_pipe.eval_cold_batch(
+                                l,
+                                batch_n,
+                                norm_slice,
+                                ae_slice,
+                                host_add_out,
+                                &mut fallback_ae,
+                            ) {
+                                Ok((igpu_cnt, fb_cnt)) => {
+                                    if fb_cnt > 0 {
+                                        let _ = Self::eval_cold_batch_prerotated(
+                                            l,
+                                            batch_n,
+                                            top_k,
+                                            n_experts,
+                                            norm_slice,
+                                            &fallback_ae,
+                                            &vrc,
+                                            #[cfg(target_os = "linux")]
+                                            nvme_tier3,
+                                            is_c3,
+                                            n_ff_exp,
+                                            d,
+                                            v_seed,
+                                            v_ff,
+                                            host_add_out,
+                                        );
+                                    }
+                                    igpu_cnt + fb_cnt
+                                }
+                                Err(_) => Self::eval_cold_batch_prerotated(
+                                    l,
+                                    batch_n,
+                                    top_k,
+                                    n_experts,
+                                    norm_slice,
+                                    ae_slice,
+                                    &vrc,
+                                    #[cfg(target_os = "linux")]
+                                    nvme_tier3,
+                                    is_c3,
+                                    n_ff_exp,
+                                    d,
+                                    v_seed,
+                                    v_ff,
+                                    host_add_out,
+                                ),
+                            }
+                        } else {
+                            Self::eval_cold_batch_prerotated(
+                                l,
+                                batch_n,
+                                top_k,
+                                n_experts,
+                                norm_slice,
+                                ae_slice,
+                                &vrc,
+                                #[cfg(target_os = "linux")]
+                                nvme_tier3,
+                                is_c3,
+                                n_ff_exp,
+                                d,
+                                v_seed,
+                                v_ff,
+                                host_add_out,
+                            )
+                        };
+                        dram_hits_total += misses;
+                        dram_dur_total += t_cold.elapsed();
+                        // Track cold miss frequencies during prefill so Zipf promotes hot prompt experts
+                        if zipf_freq.len() >= (l + 1) * n_experts {
+                            let layer_base = l * n_experts;
+                            for entry in ae_slice.iter().take(batch_n * top_k) {
+                                if entry[0] == versorc_tiering::SLOT_OFFLOAD_SENTINEL {
+                                    let e = entry[1] as usize;
+                                    if e < n_experts {
+                                        let idx = layer_base + e;
+                                        zipf_freq[idx] = zipf_freq[idx].saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )?;
+                self.zipf_tokens_seen += b;
+            } else {
+                full_pipe.forward_prefill_chunk(&self.buf_chunk_embds[..b * d], pos, b)?;
+            }
+            let gpu_dur = t_gpu.elapsed();
+
+            self.kv_tokens.extend_from_slice(chunk);
+            self.recent_tokens.extend_from_slice(chunk);
+
+            let total_active = (b * self.cfg.n_layers * self.cfg.top_k) as u64;
+            let vram_hits = total_active.saturating_sub(dram_hits_total);
+            if let Some(ref store) = self.tier_store {
+                if vram_hits > 0 {
+                    let per_exp = gpu_dur / (vram_hits as u32);
+                    store.record_vram_hits_batch(vram_hits, per_exp);
+                }
+                if dram_hits_total > 0 {
+                    let per_cold = dram_dur_total / (dram_hits_total as u32);
+                    for _ in 0..dram_hits_total {
+                        store.record_dram_hit(per_cold);
+                    }
+                }
+            }
+            self.pool_hits += total_active;
+
+            pos += b;
+            if !on_progress(pos, total_target) {
+                return Err("Prefill cancelled".to_string());
+            }
+        }
+
+        if full_pipe.has_offloaded_experts && self.zipf_tokens_seen >= self.zipf_next_rebalance {
+            let _ = self.rebalance_vram_zipf();
+        }
+
+        Ok(Some(pos))
+    }
+
     /// Prefills `tokens` starting at `start_pos` without evaluating the LM Head (`compute_logits = false`).
     /// Used when the caller will subsequently pass the next token into `step_generate`.
     pub fn prefill_at(&mut self, tokens: &[u32], start_pos: usize) -> Result<usize, String> {
         let mut pos = start_pos;
-        for &t in tokens.iter() {
-            if pos >= self.max_ctx {
-                return Err(format!(
-                    "Prompt length {} at start_pos {} exceeds max context {}",
-                    tokens.len(),
-                    start_pos,
-                    self.max_ctx
-                ));
+        if let Some(new_pos) = self.try_prefill_vram_batched(
+            tokens,
+            start_pos,
+            start_pos + tokens.len(),
+            &mut |_, _| true,
+        )? {
+            pos = new_pos;
+        } else {
+            for &t in tokens.iter() {
+                if pos >= self.max_ctx {
+                    return Err(format!(
+                        "Prompt length {} at start_pos {} exceeds max context {}",
+                        tokens.len(),
+                        start_pos,
+                        self.max_ctx
+                    ));
+                }
+                self.forward_with_logits(t, pos, false)?;
+                self.recent_tokens.push(t);
+                pos += 1;
             }
-            self.forward_with_logits(t, pos, false)?;
-            self.recent_tokens.push(t);
-            pos += 1;
         }
         if self.recent_tokens.len() > 256 {
             let excess = self.recent_tokens.len() - 256;
@@ -3624,5 +5952,637 @@ mod tests {
         let dot_norm: f32 = q.iter().zip(k.iter()).map(|(a, b)| a * b).sum();
         let logit_norm = dot_norm / (128.0f32).sqrt();
         assert!((logit_norm - (128.0f32).sqrt()).abs() < 0.1); // Scaled within healthy numerical range
+    }
+
+    #[test]
+    fn test_open_autonomous_ingests_non_zero_blake3_digest_and_verifies_tier_promotion() {
+        use versorc_core::vrc::{
+            clifford3_matrix_bytes, VrcAutonomousDenseLayerPayload, VrcAutonomousHeader,
+            VrcAutonomousWriter, VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcLayerDenseDescriptor,
+            VrcMoeExpertPayload, VrcMoeLayerPayload, VrcTokenizerHeader,
+            VRC_CLIFFORD3_DEFAULT_SEED, VRC_EXPERT_FORMAT_CLIFFORD3, VRC_FLAG_AUTONOMOUS_CLIFFORD3,
+            VRC_FLAG_AUTONOMOUS_MOE, VRC_MAGIC_V6, VRC_TENSOR_FORMAT_CLIFFORD3,
+            VRC_TENSOR_FORMAT_FP16, VRC_VERSION_6,
+        };
+
+        let temp_dir = std::env::temp_dir();
+        let vrc_path = temp_dir.join("test_autonomous_blake3_digest.vrc");
+
+        let d_model = 128u32;
+        let n_layers = 1u32;
+        let n_heads = 2u32;
+        let n_kv_heads = 2u32;
+        let head_dim = 64u32;
+        let moe_expert_dim = 128u32;
+        let n_experts = 2u32;
+
+        let header = VrcAutonomousHeader {
+            magic: VRC_MAGIC_V6,
+            version: VRC_VERSION_6,
+            flags: VRC_FLAG_AUTONOMOUS_MOE | VRC_FLAG_AUTONOMOUS_CLIFFORD3,
+            vocab_size: 4,
+            tokenizer_offset: 0,
+            global_tensors_offset: 0,
+            layer_table_offset: 0,
+            moe_strata_offset: 0,
+            total_file_bytes: 0,
+            header_blake3_prefix: 0,
+            d_model,
+            n_layers,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            ffn_hidden_dim: 128,
+            moe_expert_dim,
+            n_experts,
+            n_experts_active: 1,
+            n_shared_experts: 0,
+            rope_freq_base: 10000.0,
+            rms_norm_eps: 1e-5,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            attention_scale: 0.0,
+            logit_scale: 1.0,
+        };
+
+        let tok_header = VrcTokenizerHeader {
+            string_pool_bytes: 4,
+            string_offsets_offset: 0,
+            string_pool_offset: 0,
+            merges_table_offset: 0,
+            token_scores_offset: 0,
+            vocab_size: 4,
+            n_merges: 0,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 0,
+            tokenizer_type: 0,
+        };
+
+        let global_tensors = VrcGlobalTensorsHeader {
+            token_embd_offset: 0,
+            token_embd_bytes: 0,
+            output_norm_offset: 0,
+            output_norm_bytes: 0,
+            output_weight_offset: 0,
+            output_weight_bytes: 0,
+            embd_format: VRC_TENSOR_FORMAT_FP16,
+            output_format: VRC_TENSOR_FORMAT_CLIFFORD3,
+            versor_seed: VRC_CLIFFORD3_DEFAULT_SEED,
+        };
+
+        let mat_bytes = clifford3_matrix_bytes(128, 128);
+        let dense = vec![VrcAutonomousDenseLayerPayload {
+            layer_idx: 0,
+            attn_norm: vec![1.0; 128],
+            attn_q: vec![0x11; mat_bytes],
+            attn_k: vec![0x22; mat_bytes],
+            attn_v: vec![0x33; mat_bytes],
+            attn_out: vec![0x44; mat_bytes],
+            ffn_norm: vec![1.0; 128],
+            qk_norm: Vec::new(),
+            format_flags: VRC_TENSOR_FORMAT_CLIFFORD3,
+        }];
+
+        let moe = vec![VrcMoeLayerPayload {
+            layer_idx: 0,
+            n_experts: 2,
+            top_k: 1,
+            d_ff_exp: 128,
+            router_weights: vec![0u8; 2 * 128 * 4],
+            shexp_payload: Vec::new(),
+            routing_scale: 1.0,
+            norm_topk_prob: true,
+            experts: vec![
+                VrcMoeExpertPayload {
+                    expert_idx: 0,
+                    gate_asym64: vec![0xA1; mat_bytes],
+                    up_asym64: vec![0xB2; mat_bytes],
+                    down_asym64: vec![0xC3; mat_bytes],
+                    format_type: VRC_EXPERT_FORMAT_CLIFFORD3,
+                },
+                VrcMoeExpertPayload {
+                    expert_idx: 1,
+                    gate_asym64: vec![0xD4; mat_bytes],
+                    up_asym64: vec![0xE5; mat_bytes],
+                    down_asym64: vec![0xF6; mat_bytes],
+                    format_type: VRC_EXPERT_FORMAT_CLIFFORD3,
+                },
+            ],
+        }];
+
+        let merges: Vec<VrcBpeMergeEntry> = Vec::new();
+        let _ = std::mem::size_of::<VrcLayerDenseDescriptor>();
+        VrcAutonomousWriter::write_to_file(
+            &vrc_path,
+            header,
+            tok_header,
+            &[0, 1, 2, 3, 4],
+            b"abcd",
+            &merges,
+            &[0.0; 4],
+            global_tensors,
+            &vec![0u8; 4 * 128 * 2],
+            &vec![1.0f32; 128],
+            &vec![0u8; clifford3_matrix_bytes(4, 128)],
+            &dense,
+            Some(&moe),
+        )
+        .expect("write v6");
+
+        let model = DeepSeekModel::open_autonomous(vrc_path.to_str().unwrap(), 32, false)
+            .expect("open_autonomous");
+        let store = model.tier_store().expect("tier_store present");
+        let id0 = versorc_tiering::BlockId::new(0, 0, versorc_tiering::BlockKind::RoutedExpert);
+
+        // Demote expert 0 to ZRAM (Tier 2) and read it back to trigger BLAKE3 digest verification
+        let raw_exp0 = model
+            .vrc_autonomous
+            .as_ref()
+            .unwrap()
+            .moe_expert_bytes(0, 0)
+            .unwrap();
+        let expected_digest = versorc_tiering::WeightDigest::of(&[raw_exp0]);
+        assert_ne!(
+            expected_digest,
+            versorc_tiering::WeightDigest([0u8; 32]),
+            "BLAKE3 digest of expert 0 must be non-zero"
+        );
+
+        let desc0 = versorc_tiering::BlockDescriptor {
+            id: id0,
+            gate_bytes: mat_bytes as u32,
+            up_bytes: mat_bytes as u32,
+            down_bytes: mat_bytes as u32,
+            down_ggml_type: VRC_EXPERT_FORMAT_CLIFFORD3,
+            digest: expected_digest,
+        };
+        store
+            .ingest_block(desc0, raw_exp0, versorc_tiering::MemoryTier::ZramCool)
+            .expect("ingest ZramCool");
+
+        let mut out_buf = vec![0u8; raw_exp0.len()];
+        let n = store
+            .read_expert(id0, &mut out_buf)
+            .expect("read_expert from ZramCool with BLAKE3 check");
+        assert_eq!(n, raw_exp0.len());
+        assert_eq!(&out_buf[..], raw_exp0);
+
+        let _ = std::fs::remove_file(vrc_path);
+    }
+
+    #[test]
+    fn test_vram_full_model_pipeline_clifford3_vs_cpu_parity() {
+        use versorc_core::gguf::f32_to_f16_bits;
+        use versorc_core::vrc::{
+            VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousWriter,
+            VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload,
+            VrcTokenizerHeader, VRC_CLIFFORD3_DEFAULT_SEED, VRC_EXPERT_FORMAT_CLIFFORD3,
+            VRC_FLAG_AUTONOMOUS_CLIFFORD3, VRC_FLAG_AUTONOMOUS_MOE,
+            VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT, VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB,
+            VRC_MAGIC_V6, VRC_TENSOR_FORMAT_CLIFFORD3, VRC_TENSOR_FORMAT_FP16, VRC_VERSION_6,
+        };
+        use versorc_math::quantization::Clifford3BitCacheLine64;
+        use versorc_math::versor::DyadicWalshVersor;
+
+        let d_model = 128usize;
+        let d_ff = 128usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab_size = 16usize;
+        let seed = VRC_CLIFFORD3_DEFAULT_SEED;
+
+        let pack_c3 = |weights: &[f32], rows: usize, cols: usize| -> Vec<u8> {
+            let versor = DyadicWalshVersor::new(cols, seed);
+            let mut row_buf = vec![0.0f32; cols];
+            let mut lines = Vec::with_capacity(rows * (cols / 128));
+            for src_row in weights.chunks_exact(cols) {
+                row_buf.copy_from_slice(src_row);
+                versor.apply_in_place(&mut row_buf);
+                for chunk in row_buf.as_chunks::<128>().0 {
+                    lines.push(Clifford3BitCacheLine64::pack_128(chunk));
+                }
+            }
+            Clifford3BitCacheLine64::slice_as_bytes(&lines).to_vec()
+        };
+
+        let make_weights = |rows: usize, cols: usize, offset: usize| -> Vec<f32> {
+            (0..(rows * cols))
+                .map(|i| (((i + offset) as f32) * 0.071).sin() * 0.06)
+                .collect()
+        };
+
+        let temp_dir = std::env::temp_dir();
+        let vrc_path = temp_dir.join("test_vram_full_model_clifford3_parity.vrc");
+
+        let header = VrcAutonomousHeader {
+            magic: VRC_MAGIC_V6,
+            version: VRC_VERSION_6,
+            flags: VRC_FLAG_AUTONOMOUS_MOE
+                | VRC_FLAG_AUTONOMOUS_CLIFFORD3
+                | VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT
+                | VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB,
+            vocab_size: vocab_size as u32,
+            tokenizer_offset: 0,
+            global_tensors_offset: 0,
+            layer_table_offset: 0,
+            moe_strata_offset: 0,
+            total_file_bytes: 0,
+            header_blake3_prefix: 0,
+            d_model: d_model as u32,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 64,
+            ffn_hidden_dim: d_ff as u32,
+            moe_expert_dim: d_ff as u32,
+            n_experts: n_experts as u32,
+            n_experts_active: top_k as u32,
+            n_shared_experts: 0,
+            rope_freq_base: 10000.0,
+            rms_norm_eps: 1e-5,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            attention_scale: 0.0,
+            logit_scale: 1.0,
+        };
+
+        let tok_header = VrcTokenizerHeader {
+            string_pool_bytes: vocab_size as u64,
+            string_offsets_offset: 0,
+            string_pool_offset: 0,
+            merges_table_offset: 0,
+            token_scores_offset: 0,
+            vocab_size: vocab_size as u32,
+            n_merges: 0,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 0,
+            tokenizer_type: 0,
+        };
+
+        let global_tensors = VrcGlobalTensorsHeader {
+            token_embd_offset: 0,
+            token_embd_bytes: 0,
+            output_norm_offset: 0,
+            output_norm_bytes: 0,
+            output_weight_offset: 0,
+            output_weight_bytes: 0,
+            embd_format: VRC_TENSOR_FORMAT_FP16,
+            output_format: VRC_TENSOR_FORMAT_CLIFFORD3,
+            versor_seed: seed,
+        };
+
+        let dense = vec![VrcAutonomousDenseLayerPayload {
+            layer_idx: 0,
+            attn_norm: vec![1.0; d_model],
+            attn_q: pack_c3(&make_weights(d_model, d_model, 11), d_model, d_model),
+            attn_k: pack_c3(&make_weights(d_model, d_model, 22), d_model, d_model),
+            attn_v: pack_c3(&make_weights(d_model, d_model, 33), d_model, d_model),
+            attn_out: pack_c3(&make_weights(d_model, d_model, 44), d_model, d_model),
+            ffn_norm: vec![1.0; d_model],
+            qk_norm: Vec::new(),
+            format_flags: VRC_TENSOR_FORMAT_CLIFFORD3,
+        }];
+
+        let router_f32: Vec<f32> = (0..(n_experts * d_model))
+            .map(|i| ((i as f32) * 0.13).cos() * 0.2)
+            .collect();
+        let router_bytes: Vec<u8> = router_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let mut experts = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            experts.push(VrcMoeExpertPayload {
+                expert_idx: e as u32,
+                gate_asym64: pack_c3(&make_weights(d_ff, d_model, 100 + e * 30), d_ff, d_model),
+                up_asym64: pack_c3(&make_weights(d_ff, d_model, 110 + e * 30), d_ff, d_model),
+                down_asym64: pack_c3(&make_weights(d_model, d_ff, 120 + e * 30), d_model, d_ff),
+                format_type: VRC_EXPERT_FORMAT_CLIFFORD3,
+            });
+        }
+
+        let moe = vec![VrcMoeLayerPayload {
+            layer_idx: 0,
+            n_experts: n_experts as u32,
+            top_k: top_k as u32,
+            d_ff_exp: d_ff as u32,
+            router_weights: router_bytes,
+            shexp_payload: Vec::new(),
+            routing_scale: 1.0,
+            norm_topk_prob: true,
+            experts,
+        }];
+
+        let mut emb_bytes = Vec::with_capacity(vocab_size * d_model * 2);
+        for i in 0..(vocab_size * d_model) {
+            let v = ((i as f32) * 0.053).sin() * 0.4;
+            emb_bytes.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        let lm_head_bytes = pack_c3(&make_weights(vocab_size, d_model, 500), vocab_size, d_model);
+        let str_offsets: Vec<u32> = (0..=(vocab_size as u32)).collect();
+        let str_pool = vec![b'a'; vocab_size];
+        let merges: Vec<VrcBpeMergeEntry> = Vec::new();
+        let scores = vec![0.0f32; vocab_size];
+
+        VrcAutonomousWriter::write_to_file(
+            &vrc_path,
+            header,
+            tok_header,
+            &str_offsets,
+            &str_pool,
+            &merges,
+            &scores,
+            global_tensors,
+            &emb_bytes,
+            &vec![1.0f32; d_model],
+            &lm_head_bytes,
+            &dense,
+            Some(&moe),
+        )
+        .expect("write v6 clifford3 for full-model GPU test");
+
+        let mut model_gpu = DeepSeekModel::open_autonomous(vrc_path.to_str().unwrap(), 32, false)
+            .expect("open_autonomous");
+        let has_full_gpu = model_gpu.full_model_pipeline.is_some();
+        println!(
+            "[Test VramFullModelPipeline Clifford3] full_model_pipeline active = {}",
+            has_full_gpu
+        );
+
+        model_gpu.forward(2, 0).expect("forward gpu");
+        let logits_gpu = model_gpu.logits.clone();
+        let trace_gpu = model_gpu.expert_trace.clone();
+
+        // Force CPU fallback on a second instance and compare exact parity
+        let mut model_cpu = DeepSeekModel::open_autonomous(vrc_path.to_str().unwrap(), 32, false)
+            .expect("open_autonomous cpu");
+        model_cpu.full_model_pipeline = None;
+        model_cpu.fused_moe_pipeline = None;
+        model_cpu.gpu_pipeline = None;
+        model_cpu.igpu_pipeline = None;
+
+        model_cpu.forward(2, 0).expect("forward cpu");
+        let logits_cpu = model_cpu.logits.clone();
+        let trace_cpu = model_cpu.expert_trace.clone();
+
+        assert_eq!(
+            trace_gpu, trace_cpu,
+            "GPU vs CPU routed expert IDs must match"
+        );
+        let cos = versorc_core::gguf::vrc_asym64::cosine(&logits_gpu, &logits_cpu);
+        let max_err = logits_gpu
+            .iter()
+            .zip(logits_cpu.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "[Test VramFullModelPipeline Clifford3] cos={:.6}, max_err={:.6}",
+            cos, max_err
+        );
+        assert!(
+            cos > 0.9999 && max_err < 1e-3,
+            "Full-model GPU Clifford3 parity failed: cos={}, max_err={}",
+            cos,
+            max_err
+        );
+
+        let _ = std::fs::remove_file(vrc_path);
+    }
+
+    #[test]
+    fn test_kv_prefix_pool_cpu_roundtrip_and_lru_eviction() {
+        use versorc_core::gguf::{f32_to_f16_bits, quantize_asym64_refined};
+        use versorc_core::vrc::{
+            VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousWriter,
+            VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload,
+            VrcTokenizerHeader, VRC_EXPERT_FORMAT_ASYM64, VRC_FLAG_AUTONOMOUS_MOE,
+            VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT, VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB,
+            VRC_MAGIC_V6, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_FP16, VRC_VERSION_6,
+        };
+
+        let tmp = std::env::temp_dir();
+        let vrc_path = tmp.join(format!(
+            "versorc_kv_pool_cpu_test_{}.vrc",
+            std::process::id()
+        ));
+
+        let d_model = 128usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 2usize;
+        let head_dim = 64usize;
+        let d_ff = 128usize;
+        let n_experts = 4usize;
+        let top_k = 2usize;
+        let vocab_size = 64usize;
+
+        let make_weights = |rows: usize, cols: usize, offset: usize| -> Vec<f32> {
+            (0..(rows * cols))
+                .map(|i| (((i + offset) as f32) * 0.037).sin() * 0.25)
+                .collect()
+        };
+        let pack_asym = |w: &[f32], cols: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            for row in w.chunks_exact(cols) {
+                out.extend_from_slice(&quantize_asym64_refined(row, 1).expect("asym64 quant"));
+            }
+            out
+        };
+
+        let header = VrcAutonomousHeader {
+            magic: VRC_MAGIC_V6,
+            version: VRC_VERSION_6,
+            flags: VRC_FLAG_AUTONOMOUS_MOE
+                | VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT
+                | VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB,
+            n_layers: 1,
+            d_model: d_model as u32,
+            n_heads: n_heads as u32,
+            n_kv_heads: n_kv_heads as u32,
+            head_dim: head_dim as u32,
+            ffn_hidden_dim: d_ff as u32,
+            moe_expert_dim: d_ff as u32,
+            n_experts: n_experts as u32,
+            n_experts_active: top_k as u32,
+            n_shared_experts: 0,
+            vocab_size: vocab_size as u32,
+            header_blake3_prefix: 0,
+            rope_freq_base: 10000.0,
+            rms_norm_eps: 1e-5,
+            tokenizer_offset: 0,
+            global_tensors_offset: 0,
+            layer_table_offset: 0,
+            moe_strata_offset: 0,
+            total_file_bytes: 0,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            attention_scale: 0.0,
+            logit_scale: 1.0,
+        };
+        let tok_header = VrcTokenizerHeader {
+            vocab_size: vocab_size as u32,
+            n_merges: 0,
+            string_pool_bytes: vocab_size as u64,
+            string_offsets_offset: 0,
+            string_pool_offset: 0,
+            merges_table_offset: 0,
+            token_scores_offset: 0,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 0,
+            tokenizer_type: 0,
+        };
+        let global_tensors = VrcGlobalTensorsHeader {
+            token_embd_offset: 0,
+            token_embd_bytes: 0,
+            output_norm_offset: 0,
+            output_norm_bytes: 0,
+            output_weight_offset: 0,
+            output_weight_bytes: 0,
+            embd_format: VRC_TENSOR_FORMAT_FP16,
+            output_format: VRC_TENSOR_FORMAT_ASYM64,
+            versor_seed: 0,
+        };
+        let dense = vec![VrcAutonomousDenseLayerPayload {
+            layer_idx: 0,
+            attn_norm: vec![1.0; d_model],
+            attn_q: pack_asym(&make_weights(d_model, d_model, 1), d_model),
+            attn_k: pack_asym(&make_weights(d_model, d_model, 2), d_model),
+            attn_v: pack_asym(&make_weights(d_model, d_model, 3), d_model),
+            attn_out: pack_asym(&make_weights(d_model, d_model, 4), d_model),
+            ffn_norm: vec![1.0; d_model],
+            qk_norm: Vec::new(),
+            format_flags: VRC_TENSOR_FORMAT_ASYM64,
+        }];
+        let router_f32: Vec<f32> = (0..(n_experts * d_model))
+            .map(|i| ((i as f32) * 0.11).cos() * 0.2)
+            .collect();
+        let router_bytes: Vec<u8> = router_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut experts = Vec::with_capacity(n_experts);
+        for e in 0..n_experts {
+            experts.push(VrcMoeExpertPayload {
+                expert_idx: e as u32,
+                gate_asym64: pack_asym(&make_weights(d_ff, d_model, 10 + e * 7), d_model),
+                up_asym64: pack_asym(&make_weights(d_ff, d_model, 20 + e * 7), d_model),
+                down_asym64: pack_asym(&make_weights(d_model, d_ff, 30 + e * 7), d_ff),
+                format_type: VRC_EXPERT_FORMAT_ASYM64,
+            });
+        }
+        let moe = vec![VrcMoeLayerPayload {
+            layer_idx: 0,
+            n_experts: n_experts as u32,
+            top_k: top_k as u32,
+            d_ff_exp: d_ff as u32,
+            router_weights: router_bytes,
+            shexp_payload: Vec::new(),
+            routing_scale: 1.0,
+            norm_topk_prob: true,
+            experts,
+        }];
+        let mut emb_bytes = Vec::with_capacity(vocab_size * d_model * 2);
+        for i in 0..(vocab_size * d_model) {
+            let v = ((i as f32) * 0.041).sin() * 0.35;
+            emb_bytes.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        let lm_head_bytes = pack_asym(&make_weights(vocab_size, d_model, 99), d_model);
+        let str_offsets: Vec<u32> = (0..=(vocab_size as u32)).collect();
+        let str_pool = vec![b'x'; vocab_size];
+        let merges: Vec<VrcBpeMergeEntry> = Vec::new();
+        let scores = vec![0.0f32; vocab_size];
+
+        VrcAutonomousWriter::write_to_file(
+            &vrc_path,
+            header,
+            tok_header,
+            &str_offsets,
+            &str_pool,
+            &merges,
+            &scores,
+            global_tensors,
+            &emb_bytes,
+            &vec![1.0f32; d_model],
+            &lm_head_bytes,
+            &dense,
+            Some(&moe),
+        )
+        .expect("write synthetic vrc for cpu kv pool test");
+
+        let mut model =
+            DeepSeekModel::open_autonomous(vrc_path.to_str().unwrap(), 64, false).expect("open");
+        // Force deterministic CPU path to exercise CpuF32 KV snapshots and LRU eviction
+        model.full_model_pipeline = None;
+        model.fused_moe_pipeline = None;
+        model.gpu_pipeline = None;
+        model.igpu_pipeline = None;
+
+        let conv_a: Vec<u32> = (0..25u32).map(|i| 2 + (i % 15)).collect();
+        let conv_b: Vec<u32> = (0..21u32).map(|i| 20 + (i % 15)).collect();
+
+        // 1. Prefill conv_a (24 prefix tokens + 1 final probe)
+        let (pos_a, reused_a) = model.prefill_cached(&conv_a).expect("prefill conv_a");
+        assert_eq!((pos_a, reused_a), (24, 0));
+        model
+            .forward_with_logits(conv_a[24], 24, true)
+            .expect("probe conv_a");
+        let logits_a_ref = model.logits.clone();
+
+        // 2. Interleave divergent conv_b -> conv_a must be snapshotted into pool
+        let (pos_b, reused_b) = model.prefill_cached(&conv_b).expect("prefill conv_b");
+        assert_eq!((pos_b, reused_b), (20, 0));
+        let (slots_after_b, bytes_after_b, hits_after_b) = model.kv_prefix_pool_stats();
+        assert_eq!(slots_after_b, 1);
+        assert!(bytes_after_b > 0);
+        assert_eq!(hits_after_b, 0);
+
+        // 3. Return to conv_a -> must restore all 24 prefix tokens from pool with zero recompute
+        let (pos_a2, reused_a2) = model.prefill_cached(&conv_a).expect("restore conv_a");
+        assert_eq!((pos_a2, reused_a2), (24, 24));
+        let (slots_after_restore, _, hits_after_restore) = model.kv_prefix_pool_stats();
+        assert_eq!(slots_after_restore, 2); // conv_a and conv_b both stored
+        assert_eq!(hits_after_restore, 1);
+
+        model
+            .forward_with_logits(conv_a[24], 24, true)
+            .expect("probe restored conv_a");
+        assert_eq!(
+            model.logits, logits_a_ref,
+            "CPU KV prefix restore must produce bitwise-identical logits"
+        );
+
+        // 4. Push 5 additional distinct conversations -> verify LRU caps pool at MAX_KV_PREFIX_SLOTS (4)
+        for c in 0..5u32 {
+            let conv: Vec<u32> = (0..19u32)
+                .map(|i| ((c * 7 + i + 3) % (vocab_size as u32 - 2)) + 2)
+                .collect();
+            let _ = model.prefill_cached(&conv).expect("prefill distinct conv");
+        }
+        let (slots_final, bytes_final, _) = model.kv_prefix_pool_stats();
+        assert!(
+            slots_final <= MAX_KV_PREFIX_SLOTS,
+            "KV prefix pool exceeded MAX_KV_PREFIX_SLOTS ({}): {}",
+            MAX_KV_PREFIX_SLOTS,
+            slots_final
+        );
+        assert!(bytes_final <= MAX_KV_PREFIX_POOL_BYTES);
+
+        // 5. Explicitly verify oldest-slot restore protection when pool is at capacity (4 slots)
+        let oldest_tokens = model
+            .kv_prefix_pool
+            .iter()
+            .min_by_key(|s| s.last_used_tick)
+            .expect("pool non-empty")
+            .tokens
+            .clone();
+        let mut oldest_query = oldest_tokens.clone();
+        oldest_query.push(5);
+        let (_, reused_oldest) = model
+            .prefill_cached(&oldest_query)
+            .expect("restore oldest slot at capacity");
+        assert_eq!(
+            reused_oldest,
+            oldest_tokens.len(),
+            "Target restore slot must not be evicted before restoration when pool is full"
+        );
+
+        let _ = std::fs::remove_file(vrc_path);
     }
 }

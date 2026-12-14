@@ -49,7 +49,7 @@ pub use mamba::{MambaConfig, MambaLayerState, MambaSsmLayer};
 pub use sampler::{
     sample_greedy, sample_token, sample_token_constrained, sample_top_p, FastRng, SamplingParams,
 };
-pub use tokenizer::VersorCTokenizer;
+pub use tokenizer::{Utf8StreamDecoder, VersorCTokenizer};
 pub use transformer::{rms_norm, VersorCTransformer};
 
 /// # Stable surface for the planned `versorc-py` (PyO3) crate

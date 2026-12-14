@@ -197,9 +197,7 @@ pub struct MoeLayerResult {
     pub faults: PageFaults,
 }
 
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
+use versorc_core::math::silu;
 
 /// Builds a 2-D tensor descriptor for expert `e` inside a stacked bank.
 ///

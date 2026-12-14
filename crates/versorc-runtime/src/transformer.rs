@@ -18,19 +18,8 @@ use std::sync::Arc;
 use versorc_core::GgufMmapTensorReader;
 
 /// Computes Root Mean Square Normalization (RMSNorm) with scaling weights.
-#[inline(always)]
-pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    debug_assert_eq!(x.len(), weight.len());
-    debug_assert_eq!(x.len(), out.len());
-
-    let d = x.len();
-    let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
-    let scale = 1.0 / (sum_sq / d as f32 + eps).sqrt();
-
-    for i in 0..d {
-        out[i] = x[i] * scale * weight[i];
-    }
-}
+/// Re-exported from the single canonical implementation in `versorc_core::math`.
+pub use versorc_core::math::rms_norm;
 
 /// Pure-Rust End-to-End Transformer Context for Autoregressive Serving.
 /// Token-level stage accumulator. `attn_*` and `lm_head` are exact `Instant`

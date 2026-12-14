@@ -293,10 +293,10 @@ impl GqaAttentionLayer {
 
             // Compute attention scores for all positions t in 0..seq_len
             let mut max_score = f32::NEG_INFINITY;
-            for t in 0..seq_len {
+            for (t, slot) in self.scores_buf.iter_mut().enumerate().take(seq_len) {
                 let k_t = kv_cache.get_k(kv_h, t);
                 let score = versorc_core::gguf::matvec::dot_product_f32(q_slice, k_t) * scale;
-                self.scores_buf[t] = score;
+                *slot = score;
                 if score > max_score {
                     max_score = score;
                 }
@@ -304,9 +304,9 @@ impl GqaAttentionLayer {
 
             // Numerically stable Softmax
             let mut sum_exp = 0.0f32;
-            for t in 0..seq_len {
-                let exp_val = (self.scores_buf[t] - max_score).exp();
-                self.scores_buf[t] = exp_val;
+            for slot in self.scores_buf.iter_mut().take(seq_len) {
+                let exp_val = (*slot - max_score).exp();
+                *slot = exp_val;
                 sum_exp += exp_val;
             }
             let inv_sum = 1.0 / sum_exp.max(1e-9);
@@ -314,8 +314,8 @@ impl GqaAttentionLayer {
             // Accumulate weighted V context
             let head_out = &mut self.attn_out_buf[h * d_head..(h + 1) * d_head];
             head_out.fill(0.0);
-            for t in 0..seq_len {
-                let weight = self.scores_buf[t] * inv_sum;
+            for (t, &score) in self.scores_buf.iter().enumerate().take(seq_len) {
+                let weight = score * inv_sum;
                 let v_t = kv_cache.get_v(kv_h, t);
                 for i in 0..d_head {
                     head_out[i] += weight * v_t[i];
@@ -465,27 +465,27 @@ impl GqaAttentionLayer {
                 let q_slice = &q_tok[h * d_head..(h + 1) * d_head];
 
                 let mut max_score = f32::NEG_INFINITY;
-                for t in 0..seq_len {
+                for (t, slot) in self.scores_buf.iter_mut().enumerate().take(seq_len) {
                     let k_t = kv_cache.get_k(kv_h, t);
                     let score = versorc_core::gguf::matvec::dot_product_f32(q_slice, k_t) * scale;
-                    self.scores_buf[t] = score;
+                    *slot = score;
                     if score > max_score {
                         max_score = score;
                     }
                 }
 
                 let mut sum_exp = 0.0f32;
-                for t in 0..seq_len {
-                    let exp_val = (self.scores_buf[t] - max_score).exp();
-                    self.scores_buf[t] = exp_val;
+                for slot in self.scores_buf.iter_mut().take(seq_len) {
+                    let exp_val = (*slot - max_score).exp();
+                    *slot = exp_val;
                     sum_exp += exp_val;
                 }
                 let inv_sum = 1.0 / sum_exp.max(1e-9);
 
                 let head_out = &mut attn_out_tok[h * d_head..(h + 1) * d_head];
                 head_out.fill(0.0);
-                for t in 0..seq_len {
-                    let weight = self.scores_buf[t] * inv_sum;
+                for (t, &score) in self.scores_buf.iter().enumerate().take(seq_len) {
+                    let weight = score * inv_sum;
                     let v_t = kv_cache.get_v(kv_h, t);
                     for i in 0..d_head {
                         head_out[i] += weight * v_t[i];

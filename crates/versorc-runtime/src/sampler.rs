@@ -303,16 +303,17 @@ pub fn sample_top_p(logits: &[f32], temperature: f32, top_p: f32, rng_unit: f32)
         return 0;
     }
 
-    // Fast filter: only collect candidates within 16.0 nats of max_val (exp(-16) = 1.1e-7),
-    // while computing exact sum_prob across all tokens.
-    let logit_cutoff = max_val - 16.0 * temperature;
+    // Fast filter: skip calling libm `expf()` on the ~99.9% of vocabulary entries more than
+    // 20 nats below `max_val` (`exp(-20) = 2.06e-9`; total dropped tail across 50k vocab < 1e-4).
+    // This avoids ~49,000 scalar `expf()` / subnormal underflow stalls per token at low temperature.
+    let logit_cutoff = max_val - 20.0 * temperature;
     let mut sum_prob = 0.0f32;
     let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(256);
 
     for (idx, &v) in logits.iter().enumerate() {
-        let p = ((v - max_val) * inv_temp).exp();
-        sum_prob += p;
         if v >= logit_cutoff {
+            let p = ((v - max_val) * inv_temp).exp();
+            sum_prob += p;
             candidates.push((idx as u32, p));
         }
     }

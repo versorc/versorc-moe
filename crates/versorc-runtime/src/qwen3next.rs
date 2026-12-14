@@ -150,18 +150,8 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Root Mean Square Layer Normalization.
-pub fn rms_norm(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
-    let mut sum_sq = 0.0f32;
-    for &v in x {
-        sum_sq += v * v;
-    }
-    let mean_sq = sum_sq / (x.len() as f32) + eps;
-    let inv = 1.0 / mean_sq.sqrt();
-    for i in 0..x.len() {
-        out[i] = x[i] * inv * w[i];
-    }
-}
+/// Root Mean Square Layer Normalization (re-exported from `versorc_core::math`).
+pub use versorc_core::math::rms_norm;
 
 /// Head-wise RMSNorm normalizing chunks of dimension `head_dim`.
 pub fn head_rms_norm(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize, eps: f32) {
@@ -1289,9 +1279,9 @@ impl Qwen3NextModel {
                     }
 
                     let mut sum_exp = 0.0f32;
-                    for p in 0..=pos {
-                        let e = (self.buf_attn_scores[p] - max_s).exp();
-                        self.buf_attn_scores[p] = e;
+                    for slot in self.buf_attn_scores.iter_mut().take(pos + 1) {
+                        let e = (*slot - max_s).exp();
+                        *slot = e;
                         sum_exp += e;
                     }
                     let inv_sum = 1.0 / sum_exp.max(1e-12);
@@ -1440,9 +1430,9 @@ impl Qwen3NextModel {
                 }
 
                 let mut sum_exp = 0.0f32;
-                for p in 0..=pos {
-                    let e = (self.buf_attn_scores[p] - max_s).exp();
-                    self.buf_attn_scores[p] = e;
+                for slot in self.buf_attn_scores.iter_mut().take(pos + 1) {
+                    let e = (*slot - max_s).exp();
+                    *slot = e;
                     sum_exp += e;
                 }
                 let inv_sum = 1.0 / sum_exp.max(1e-12);
