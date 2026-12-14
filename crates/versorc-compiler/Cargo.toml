@@ -7,7 +7,6 @@ license = "Apache-2.0"
 description = "VersorC Ahead-Of-Time (AOT) Model Compiler: GGUF to 64-byte aligned .vrc container crystallization with INT4 quantization and hardware ILP knapsack budget solver."
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["compiler", "aot", "gguf", "quantization", "vrc"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -16,6 +15,7 @@ categories = ["command-line-utilities", "development-tools"]
 moe = []
 
 [dependencies]
+bytemuck = { version = "1.18", features = ["derive"] }
 versorc-core = { path = "../versorc-core", version = "0.0.1" }
 versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.0.1" }
 versorc-math = { workspace = true }

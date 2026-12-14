@@ -4,7 +4,7 @@
 //
 // Solves: W_ridge = (X^T X + lambda I)^-1 X^T Y
 // Exact Cholesky (LL^T) factorization with full-rank activation subspace calibration.
-// Zero mock data, zero heuristics, strictly full-rank (N >= 2 * d_model).
+// Full-rank analytical solver (N >= 2 * d_model) without static heuristics.
 // ============================================================================
 
 /// Solves a symmetric positive definite system A * X = B using Cholesky Decomposition (LL^T).

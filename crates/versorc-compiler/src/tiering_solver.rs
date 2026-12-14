@@ -280,7 +280,7 @@ pub fn solve_multitier_gap(
 }
 
 // ============================================================================
-// UNIT TESTS (Zero Mock Data)
+// UNIT TESTS
 // ============================================================================
 
 #[cfg(test)]
@@ -350,12 +350,17 @@ mod tests {
         assert!(solution.layer_hot_counts.iter().all(|&c| c > 5 && c < 25));
 
         // 4. Minimum quota (5% of 100 = 5 neurons) must be respected on every layer
-        for l in 0..total_layers {
+        for (l, &hot_count) in solution
+            .layer_hot_counts
+            .iter()
+            .enumerate()
+            .take(total_layers)
+        {
             assert!(
-                solution.layer_hot_counts[l] >= 5,
+                hot_count >= 5,
                 "Layer {} violated minimum baseline hot quota: {}",
                 l,
-                solution.layer_hot_counts[l]
+                hot_count
             );
         }
     }

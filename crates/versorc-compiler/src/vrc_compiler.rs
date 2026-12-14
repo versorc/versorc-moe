@@ -40,14 +40,11 @@ fn align_vec_64(buf: &mut Vec<u8>) {
     }
 }
 
-#[inline(always)]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
-}
+use versorc_core::math::silu;
 
 #[inline]
 fn u64s_as_bytes(words: &[u64]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) }
+    bytemuck::cast_slice(words)
 }
 
 fn load_layer_matrix(
@@ -116,6 +113,36 @@ impl VrcCompiler {
     ) -> Result<(), String> {
         crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(
             input_gguf, output_vrc, codec_mode,
+        )
+    }
+
+    pub fn compile_autonomous_with_codec_and_seed<P: AsRef<Path>, Q: AsRef<Path>>(
+        input_gguf: P,
+        output_vrc: Q,
+        codec_mode: crate::autonomous_compiler::VrcCodecMode,
+        custom_versor_seed: Option<u64>,
+    ) -> Result<(), String> {
+        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec_and_seed(
+            input_gguf,
+            output_vrc,
+            codec_mode,
+            custom_versor_seed,
+        )
+    }
+
+    pub fn compile_autonomous_with_mixed_codecs<P: AsRef<Path>, Q: AsRef<Path>>(
+        input_gguf: P,
+        output_vrc: Q,
+        codec_mode: crate::autonomous_compiler::VrcCodecMode,
+        cold_override: Option<(usize, crate::autonomous_compiler::VrcCodecMode)>,
+        custom_versor_seed: Option<u64>,
+    ) -> Result<(), String> {
+        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_mixed_codecs(
+            input_gguf,
+            output_vrc,
+            codec_mode,
+            cold_override,
+            custom_versor_seed,
         )
     }
 
@@ -295,8 +322,8 @@ impl VrcCompiler {
             );
 
             let mut per_layer = Vec::with_capacity(total_layers);
-            for l in 0..total_layers {
-                let hot: Vec<usize> = solution.hot_neuron_mask[l]
+            for mask in solution.hot_neuron_mask.iter().take(total_layers) {
+                let hot: Vec<usize> = mask
                     .iter()
                     .enumerate()
                     .filter(|(_, &is_h)| is_h)
@@ -542,10 +569,7 @@ impl VrcCompiler {
                     let total_el = (info.dims[0] * info.dims[1]) as usize;
                     let mut r_f32 = vec![0.0f32; total_el];
                     dequantize_tensor_chunk_into(info.tensor_type, raw, total_el, &mut r_f32)?;
-                    let r_u8 = unsafe {
-                        std::slice::from_raw_parts(r_f32.as_ptr() as *const u8, total_el * 4)
-                    };
-                    r_u8.to_vec()
+                    bytemuck::cast_slice(&r_f32).to_vec()
                 } else {
                     Vec::new()
                 };
@@ -979,13 +1003,7 @@ impl VrcCompiler {
         w_ridge_floats.extend_from_slice(&w_ridge_matrix);
         w_ridge_floats.extend_from_slice(&w_bias);
 
-        let w_ridge_bytes = unsafe {
-            std::slice::from_raw_parts(
-                w_ridge_floats.as_ptr() as *const u8,
-                w_ridge_floats.len() * std::mem::size_of::<f32>(),
-            )
-        }
-        .to_vec();
+        let w_ridge_bytes = bytemuck::cast_slice(&w_ridge_floats).to_vec();
 
         // 4. Cluster table (permutation + geometric centroid PUF signatures)
         let mut cluster_table_u32 = Vec::new();
@@ -1029,13 +1047,7 @@ impl VrcCompiler {
                 cluster_table_u32.push((word >> 32) as u32);
             }
         }
-        let cluster_table_bytes = unsafe {
-            std::slice::from_raw_parts(
-                cluster_table_u32.as_ptr() as *const u8,
-                cluster_table_u32.len() * std::mem::size_of::<u32>(),
-            )
-        }
-        .to_vec();
+        let cluster_table_bytes = bytemuck::cast_slice(&cluster_table_u32).to_vec();
 
         // 5. Cold stratum: 2-bit gate/up codes and INT4 down nibbles.
         //    Layout matches `COLD_ENCODING_INT8_2BIT_INT4`: codes are stored as two
@@ -1194,43 +1206,19 @@ impl VrcCompiler {
         align_vec_64(&mut cold_payload);
 
         let gate_bp0_off = cold_payload.len();
-        let gate_bp0_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_gate.bitplane_0.as_ptr() as *const u8,
-                binarized_gate.bitplane_0.len() * 8,
-            )
-        };
-        cold_payload.extend_from_slice(gate_bp0_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_gate.bitplane_0));
         align_vec_64(&mut cold_payload);
 
         let gate_bp1_off = cold_payload.len();
-        let gate_bp1_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_gate.bitplane_1.as_ptr() as *const u8,
-                binarized_gate.bitplane_1.len() * 8,
-            )
-        };
-        cold_payload.extend_from_slice(gate_bp1_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_gate.bitplane_1));
         align_vec_64(&mut cold_payload);
 
         let up_bp0_off = cold_payload.len();
-        let up_bp0_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_up.bitplane_0.as_ptr() as *const u8,
-                binarized_up.bitplane_0.len() * 8,
-            )
-        };
-        cold_payload.extend_from_slice(up_bp0_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_up.bitplane_0));
         align_vec_64(&mut cold_payload);
 
         let up_bp1_off = cold_payload.len();
-        let up_bp1_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_up.bitplane_1.as_ptr() as *const u8,
-                binarized_up.bitplane_1.len() * 8,
-            )
-        };
-        cold_payload.extend_from_slice(up_bp1_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_up.bitplane_1));
         align_vec_64(&mut cold_payload);
 
         let down_off = cold_payload.len();
@@ -1238,47 +1226,15 @@ impl VrcCompiler {
         align_vec_64(&mut cold_payload);
 
         let scales_off = cold_payload.len();
-        let gate_scales_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_gate.row_scales.as_ptr() as *const u8,
-                binarized_gate.row_scales.len() * 4,
-            )
-        };
-        cold_payload.extend_from_slice(gate_scales_slice);
-
-        let up_scales_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_up.row_scales.as_ptr() as *const u8,
-                binarized_up.row_scales.len() * 4,
-            )
-        };
-        cold_payload.extend_from_slice(up_scales_slice);
-
-        let down_scales_slice = unsafe {
-            std::slice::from_raw_parts(
-                cold_down_scales.as_ptr() as *const u8,
-                cold_down_scales.len() * 4,
-            )
-        };
-        cold_payload.extend_from_slice(down_scales_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_gate.row_scales));
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_up.row_scales));
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&cold_down_scales));
 
         // Per-64-weight-block scales for the 2-bit gate/up rows, appended after the
         // row scales (offsets are derivable: 3*n_cold row scales, then
         // n_cold*words_per_row block scales each for gate and up).
-        let gate_blk_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_gate.block_scales.as_ptr() as *const u8,
-                binarized_gate.block_scales.len() * 4,
-            )
-        };
-        cold_payload.extend_from_slice(gate_blk_slice);
-        let up_blk_slice = unsafe {
-            std::slice::from_raw_parts(
-                binarized_up.block_scales.as_ptr() as *const u8,
-                binarized_up.block_scales.len() * 4,
-            )
-        };
-        cold_payload.extend_from_slice(up_blk_slice);
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_gate.block_scales));
+        cold_payload.extend_from_slice(bytemuck::cast_slice(&binarized_up.block_scales));
         align_vec_64(&mut cold_payload);
 
         let cold_header = VrcColdPayloadHeader {
@@ -1299,13 +1255,7 @@ impl VrcCompiler {
             _pad: [0u8; 8],
         };
 
-        let header_bytes = unsafe {
-            std::slice::from_raw_parts(
-                &cold_header as *const VrcColdPayloadHeader as *const u8,
-                header_len,
-            )
-        };
-        cold_payload[..header_len].copy_from_slice(header_bytes);
+        cold_payload[..header_len].copy_from_slice(bytemuck::bytes_of(&cold_header));
 
         let cold_payload_len = cold_payload.len();
 
