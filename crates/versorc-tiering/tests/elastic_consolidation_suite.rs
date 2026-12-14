@@ -1,5 +1,5 @@
 //! Empirical verification of Elastic Dynamic Tier Consolidation & Knapsack Density Packing.
-//! Strict adherence to RULE[user_global]: zero mock data, real kernel telemetry and real hardware.
+//! Empirical verification using real kernel telemetry and physical hardware budgets.
 
 use std::sync::Arc;
 use versorc_tiering::{

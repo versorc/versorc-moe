@@ -465,21 +465,7 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
             self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences: {}", e))?;
-
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit], self.fence)
-                .map_err(|e| format!("queue_submit: {}", e))?;
-
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|e| format!("wait_for_fences: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, 2_000_000_000)?;
 
             Ok(())
         }
@@ -592,21 +578,7 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
             self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences: {}", e))?;
-
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit], self.fence)
-                .map_err(|e| format!("queue_submit: {}", e))?;
-
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|e| format!("wait_for_fences: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, 2_000_000_000)?;
 
             let mut out = vec![0.0f32; q_dim];
             std::ptr::copy_nonoverlapping(self.ctx_ptr as *const f32, out.as_mut_ptr(), q_dim);
@@ -709,21 +681,7 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
             self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences: {}", e))?;
-
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit], self.fence)
-                .map_err(|e| format!("queue_submit: {}", e))?;
-
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|e| format!("wait_for_fences: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, 2_000_000_000)?;
 
             Ok(())
         }
@@ -829,21 +787,7 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
             self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences: {}", e))?;
-
-            let submit = vk::SubmitInfo::default()
-                .command_buffers(std::slice::from_ref(&self.command_buffer));
-            self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit], self.fence)
-                .map_err(|e| format!("queue_submit: {}", e))?;
-
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, 2_000_000_000)
-                .map_err(|e| format!("wait_for_fences: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, 2_000_000_000)?;
 
             Ok(())
         }

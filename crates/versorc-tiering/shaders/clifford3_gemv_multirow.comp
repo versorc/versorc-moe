@@ -1,0 +1,127 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN CLIFFORD3 PRIMITIVE: ZERO-CONFLICT uvec4 + FSEL GEMV SHADER
+// License: Apache-2.0
+//
+// Specialized zero-branch Clifford3 (4.00 bpw) multi-row GEMV:
+//   - 2x 128-bit coalesced `uvec4` (LDG.128) weight loads per 64-element block
+//   - Bank-conflict-free transposed `shared vec4 s_x[16][32]` (8x higher LDS.128
+//     throughput vs stride-16 vec4 layout)
+//   - Pure dual-issue FP32 `FSEL` (`mix` with `bvec4`) 3-bit Lloyd-Max decode
+//     (zero shared-memory LUT bank conflicts, zero I2F conversions)
+//   - Single workgroup barrier (eliminates dead Asym64 `s_x_sum` + 2nd barrier)
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;            // Padded column count (multiple of 128, <= 2048)
+    uint n_rows;             // Output row count
+    uint quant_type;         // 6 = Clifford3
+    float routing_weight;    // Output multiplier
+    uint out_offset;         // Output element offset
+    uint weights_offset_u32; // Must be multiple of 4 (16-byte aligned)
+    uint accumulate;         // 0 = store, 1 = accumulate (+=)
+    uint _pad2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uvec4 weights_uvec4[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputAccumulator {
+    float y_out[];
+};
+
+// Bank-conflict-free transposed layout: s_x[vec4_in_block][block_idx]
+// Across 32 lanes reading s_x[sub][b], lane b hits banks (4*b)..(4*b+3) -> 0 conflicts!
+shared vec4 s_x[16][32];
+shared float s_fallback[4][32];
+
+vec4 decode_c3_sel4(uvec4 c) {
+    bvec4 b0 = notEqual(c & 1u, uvec4(0u));
+    bvec4 b1 = notEqual(c & 2u, uvec4(0u));
+    vec4 low  = mix(vec4(0.245086297), vec4(0.756041412), b0);
+    vec4 high = mix(vec4(1.343918204), vec4(2.152014256), b0);
+    vec4 mag  = mix(low, high, b1);
+    return uintBitsToFloat(floatBitsToUint(mag) ^ ((c & 4u) << 29u));
+}
+
+float dot_c3_word64(uint w_lo, uint w_hi, uint b, uint sub_base) {
+    vec4 x0 = s_x[sub_base + 0u][b];
+    vec4 x1 = s_x[sub_base + 1u][b];
+    vec4 x2 = s_x[sub_base + 2u][b];
+    vec4 x3 = s_x[sub_base + 3u][b];
+
+    vec4 q0 = decode_c3_sel4(uvec4(w_lo, w_lo >> 3u, w_lo >> 6u, w_lo >> 9u) & 7u);
+    vec4 q1 = decode_c3_sel4(uvec4(w_lo >> 12u, w_lo >> 15u, w_lo >> 18u, w_lo >> 21u) & 7u);
+    uint code10 = ((w_lo >> 30u) & 3u) | ((w_hi & 1u) << 2u);
+    vec4 q2 = decode_c3_sel4(uvec4((w_lo >> 24u) & 7u, (w_lo >> 27u) & 7u, code10, (w_hi >> 1u) & 7u));
+    vec4 q3 = decode_c3_sel4(uvec4(w_hi >> 4u, w_hi >> 7u, w_hi >> 10u, w_hi >> 13u) & 7u);
+
+    float scale = uintBitsToFloat(w_hi & 0xFFFF0000u);
+    return scale * ((dot(q0, x0) + dot(q1, x1)) + (dot(q2, x2) + dot(q3, x3)));
+}
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + b;
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+
+    // 1. Single cooperative preload into conflict-free transposed s_x[sub][blk]
+    for (uint i = linear_tid; i < n_vec4; i += 128u) {
+        s_x[i & 15u][i >> 4u] = x_vec4[i];
+    }
+    barrier();
+
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    float block_dot = 0.0;
+
+    if (row_idx < pc.n_rows && b < n_blocks) {
+        uint row_v4_base = (pc.weights_offset_u32 >> 2u) + row_idx * (n_blocks * 2u);
+        uint v4_idx = row_v4_base + b * 2u;
+        uvec4 qa = weights_uvec4[v4_idx];
+        uvec4 qb = weights_uvec4[v4_idx + 1u];
+
+        block_dot =
+            (dot_c3_word64(qa.x, qa.y, b, 0u) + dot_c3_word64(qa.z, qa.w, b, 4u)) +
+            (dot_c3_word64(qb.x, qb.y, b, 8u) + dot_c3_word64(qb.z, qb.w, b, 12u));
+    }
+
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(block_dot);
+        if (b == 0u && row_idx < pc.n_rows) {
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    } else {
+        s_fallback[warp_y][b] = block_dot;
+        barrier();
+        if (b == 0u && row_idx < pc.n_rows) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < n_blocks; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    }
+}

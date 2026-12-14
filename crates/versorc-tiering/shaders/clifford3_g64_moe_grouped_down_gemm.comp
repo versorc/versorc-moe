@@ -1,0 +1,181 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN CLIFFORD3-G64 PREFILL: GROUPED MOE DOWN GEMM (TILE_M=8)
+// License: Apache-2.0
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_ff;
+    uint top_k;
+    uint quant_type;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ArenaWeights {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer ActInput {
+    vec4 act_vec4[];
+};
+
+layout(std430, binding = 2) readonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 3) readonly buffer SortedPairs {
+    uint sorted_pairs[];
+};
+
+layout(std430, binding = 4) readonly buffer TileDescriptors {
+    uvec4 tile_descs[];
+};
+
+layout(std430, binding = 5) readonly buffer TileMeta {
+    uint tile_meta[];
+};
+
+layout(std430, binding = 6) writeonly buffer MoeDownOut {
+    float moe_down_out[];
+};
+
+shared vec4 s_act[8][4][32];
+shared uint s_pair[8];
+shared float s_weight[8];
+shared float s_fallback[8][32];
+
+vec4 decode_c3_g64_4(uint mag8, uint sign4) {
+    uvec4 m = uvec4(mag8, mag8 >> 2u, mag8 >> 4u, mag8 >> 6u) & 3u;
+    bvec4 b0 = notEqual(m & 1u, uvec4(0u));
+    bvec4 b1 = notEqual(m & 2u, uvec4(0u));
+    vec4 low  = mix(vec4(0.245086297), vec4(0.756041412), b0);
+    vec4 high = mix(vec4(1.343918204), vec4(2.152014256), b0);
+    vec4 mag  = mix(low, high, b1);
+    uvec4 s = (uvec4(sign4, sign4 >> 1u, sign4 >> 2u, sign4 >> 3u) & 1u) << 31u;
+    return uintBitsToFloat(floatBitsToUint(mag) ^ s);
+}
+
+void write_down_out(uint m, uint row_idx, uint warp_y, uint lane, float val) {
+    uint out_idx = s_pair[m] * pc.d_model + row_idx;
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(val);
+        if (lane == 0u && row_idx < pc.d_model) {
+            moe_down_out[out_idx] = total_dot * s_weight[m];
+        }
+    } else {
+        s_fallback[warp_y][lane] = val;
+        barrier();
+        if (lane == 0u && row_idx < pc.d_model) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < 32u; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            moe_down_out[out_idx] = total_dot * s_weight[m];
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint tile_idx = gl_WorkGroupID.y;
+    if (tile_idx >= tile_meta[0]) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + lane;
+    uint row_idx = gl_WorkGroupID.x * 8u + warp_y;
+
+    uvec4 tdesc = tile_descs[tile_idx];
+    uint down_offset_u32 = tdesc.z;
+    uint pair_start = tdesc.w >> 8u;
+    uint m_count = tdesc.w & 0xFFu;
+
+    if (linear_tid < m_count) {
+        uint p = sorted_pairs[pair_start + linear_tid];
+        s_pair[linear_tid] = p;
+        s_weight[linear_tid] = uintBitsToFloat(active_experts[p].w);
+    }
+    barrier();
+
+    uint n_vec4 = pc.n_ff / 4u;
+    uint n_blocks = pc.n_ff / 64u;
+    uint n_pairs = n_blocks >> 1u;
+    uint blk_local = lane >> 2u;
+    uint sub = lane & 3u;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    uint m_start = linear_tid >> 7u;
+    uint v_idx   = linear_tid & 127u;
+    uint l_dst   = v_idx >> 2u;
+    uint k_dst   = v_idx & 3u;
+    uint row_u32_base = down_offset_u32 + row_idx * (n_pairs * 13u);
+
+    for (uint k_blk_base = 0u; k_blk_base < n_blocks; k_blk_base += 8u) {
+        uint tile_blocks = min(8u, n_blocks - k_blk_base);
+        uint tile_vec4 = tile_blocks * 16u;
+        uint global_vec4_base = k_blk_base * 16u;
+
+        if (v_idx < tile_vec4) {
+            for (uint m = m_start; m < m_count; m += 2u) {
+                s_act[m][k_dst][l_dst] = act_vec4[s_pair[m] * n_vec4 + global_vec4_base + v_idx];
+            }
+        }
+        barrier();
+
+        if (row_idx < pc.d_model && blk_local < tile_blocks) {
+            uint blk = k_blk_base + blk_local;
+            uint pair_idx = blk >> 1u;
+            uint is_hi = blk & 1u;
+            uint pair_base = row_u32_base + pair_idx * 13u;
+            uint scales_packed = weights_u32[pair_base];
+            float scale = uintBitsToFloat((is_hi == 0u) ? (scales_packed << 16u) : (scales_packed & 0xFFFF0000u));
+
+            uint grp_base = pair_base + 1u + is_hi * 6u;
+            uint mw = weights_u32[grp_base + sub];
+            uint sw = weights_u32[grp_base + 4u + (sub >> 1u)] >> ((sub & 1u) * 16u);
+
+            vec4 q0 = decode_c3_g64_4(mw,         sw);
+            vec4 q1 = decode_c3_g64_4(mw >> 8u,   sw >> 4u);
+            vec4 q2 = decode_c3_g64_4(mw >> 16u,  sw >> 8u);
+            vec4 q3 = decode_c3_g64_4(mw >> 24u,  sw >> 12u);
+
+            if (m_count == 8u) {
+                a0 += scale * ((dot(q0, s_act[0][0][lane]) + dot(q1, s_act[0][1][lane])) + (dot(q2, s_act[0][2][lane]) + dot(q3, s_act[0][3][lane])));
+                a1 += scale * ((dot(q0, s_act[1][0][lane]) + dot(q1, s_act[1][1][lane])) + (dot(q2, s_act[1][2][lane]) + dot(q3, s_act[1][3][lane])));
+                a2 += scale * ((dot(q0, s_act[2][0][lane]) + dot(q1, s_act[2][1][lane])) + (dot(q2, s_act[2][2][lane]) + dot(q3, s_act[2][3][lane])));
+                a3 += scale * ((dot(q0, s_act[3][0][lane]) + dot(q1, s_act[3][1][lane])) + (dot(q2, s_act[3][2][lane]) + dot(q3, s_act[3][3][lane])));
+                a4 += scale * ((dot(q0, s_act[4][0][lane]) + dot(q1, s_act[4][1][lane])) + (dot(q2, s_act[4][2][lane]) + dot(q3, s_act[4][3][lane])));
+                a5 += scale * ((dot(q0, s_act[5][0][lane]) + dot(q1, s_act[5][1][lane])) + (dot(q2, s_act[5][2][lane]) + dot(q3, s_act[5][3][lane])));
+                a6 += scale * ((dot(q0, s_act[6][0][lane]) + dot(q1, s_act[6][1][lane])) + (dot(q2, s_act[6][2][lane]) + dot(q3, s_act[6][3][lane])));
+                a7 += scale * ((dot(q0, s_act[7][0][lane]) + dot(q1, s_act[7][1][lane])) + (dot(q2, s_act[7][2][lane]) + dot(q3, s_act[7][3][lane])));
+            } else {
+                a0 += scale * ((dot(q0, s_act[0][0][lane]) + dot(q1, s_act[0][1][lane])) + (dot(q2, s_act[0][2][lane]) + dot(q3, s_act[0][3][lane])));
+                if (m_count > 1u) a1 += scale * ((dot(q0, s_act[1][0][lane]) + dot(q1, s_act[1][1][lane])) + (dot(q2, s_act[1][2][lane]) + dot(q3, s_act[1][3][lane])));
+                if (m_count > 2u) a2 += scale * ((dot(q0, s_act[2][0][lane]) + dot(q1, s_act[2][1][lane])) + (dot(q2, s_act[2][2][lane]) + dot(q3, s_act[2][3][lane])));
+                if (m_count > 3u) a3 += scale * ((dot(q0, s_act[3][0][lane]) + dot(q1, s_act[3][1][lane])) + (dot(q2, s_act[3][2][lane]) + dot(q3, s_act[3][3][lane])));
+                if (m_count > 4u) a4 += scale * ((dot(q0, s_act[4][0][lane]) + dot(q1, s_act[4][1][lane])) + (dot(q2, s_act[4][2][lane]) + dot(q3, s_act[4][3][lane])));
+                if (m_count > 5u) a5 += scale * ((dot(q0, s_act[5][0][lane]) + dot(q1, s_act[5][1][lane])) + (dot(q2, s_act[5][2][lane]) + dot(q3, s_act[5][3][lane])));
+                if (m_count > 6u) a6 += scale * ((dot(q0, s_act[6][0][lane]) + dot(q1, s_act[6][1][lane])) + (dot(q2, s_act[6][2][lane]) + dot(q3, s_act[6][3][lane])));
+            }
+        }
+        barrier();
+    }
+
+    write_down_out(0u, row_idx, warp_y, lane, a0);
+    if (m_count > 1u) write_down_out(1u, row_idx, warp_y, lane, a1);
+    if (m_count > 2u) write_down_out(2u, row_idx, warp_y, lane, a2);
+    if (m_count > 3u) write_down_out(3u, row_idx, warp_y, lane, a3);
+    if (m_count > 4u) write_down_out(4u, row_idx, warp_y, lane, a4);
+    if (m_count > 5u) write_down_out(5u, row_idx, warp_y, lane, a5);
+    if (m_count > 6u) write_down_out(6u, row_idx, warp_y, lane, a6);
+    if (m_count > 7u) write_down_out(7u, row_idx, warp_y, lane, a7);
+}

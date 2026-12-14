@@ -1,0 +1,234 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE PREFILL PRIMITIVE: 8-ROW ZERO-SPILL TILE_M=8 GEMM
+// License: Apache-2.0
+//
+// Evaluates Y[B, N] = X[B, K] * W[N, K]^T for batched prefill (B > 1).
+//   - 8 warps (256 threads) per WG -> 8 output rows share the SAME 16 KiB
+//     conflict-free `s_x[8][4][32]` tile (2x less global X traffic & 2x warp
+//     occupancy vs 4-row WG!)
+//   - Explicit scalar accumulators `a0..a7` -> ZERO local-memory spills!
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_rows;
+    uint quant_type;
+    float routing_weight;
+    uint out_offset;
+    uint weights_offset_u32;
+    uint accumulate;
+    uint batch_size;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputMatrix {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputMatrix {
+    float y_out[];
+};
+
+shared vec4 s_x[8][4][32];
+shared float s_x_sum[8][8];
+shared float s_fallback[8][32];
+
+vec4 decode_c3_sel4(uvec4 c) {
+    bvec4 b0 = notEqual(c & 1u, uvec4(0u));
+    bvec4 b1 = notEqual(c & 2u, uvec4(0u));
+    vec4 low  = mix(vec4(0.245086297), vec4(0.756041412), b0);
+    vec4 high = mix(vec4(1.343918204), vec4(2.152014256), b0);
+    vec4 mag  = mix(low, high, b1);
+    return uintBitsToFloat(floatBitsToUint(mag) ^ ((c & 4u) << 29u));
+}
+
+void write_token_out(uint m, uint tok_base, uint row_idx, uint warp_y, uint lane, float val) {
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(val);
+        if (lane == 0u && row_idx < pc.n_rows) {
+            uint target_idx = (tok_base + m) * pc.n_rows + pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    } else {
+        s_fallback[warp_y][lane] = val;
+        barrier();
+        if (lane == 0u && row_idx < pc.n_rows) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < 32u; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            uint target_idx = (tok_base + m) * pc.n_rows + pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y; // 0..7
+    uint linear_tid = warp_y * 32u + lane;
+
+    uint row_idx = gl_WorkGroupID.x * 8u + warp_y;
+    uint batch_sz = (pc.batch_size > 0u) ? pc.batch_size : 1u;
+    uint tok_base = gl_WorkGroupID.y * 8u;
+    if (tok_base >= batch_sz) {
+        return;
+    }
+    uint m_count = min(8u, batch_sz - tok_base);
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+    uint blk_local = lane >> 2u; // 0..7
+    uint sub = lane & 3u;        // 0..3
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+    uint m_start = linear_tid >> 7u; // 0 or 1
+    uint v_idx   = linear_tid & 127u;
+    uint l_dst   = v_idx >> 2u;
+    uint k_dst   = v_idx & 3u;
+
+    for (uint k_blk_base = 0u; k_blk_base < n_blocks; k_blk_base += 8u) {
+        uint tile_blocks = min(8u, n_blocks - k_blk_base);
+        uint tile_vec4 = tile_blocks * 16u;
+        uint global_vec4_base = k_blk_base * 16u;
+
+        // 1. 256-thread cooperative load of X tile into conflict-free s_x
+        if (v_idx < tile_vec4) {
+            for (uint m = m_start; m < m_count; m += 2u) {
+                s_x[m][k_dst][l_dst] = x_vec4[(tok_base + m) * n_vec4 + global_vec4_base + v_idx];
+            }
+        }
+        barrier();
+
+        // 2. Cooperative precomputation of Asym64 block sums
+        if (pc.quant_type != 1u && pc.quant_type != 6u) {
+            if (linear_tid < 64u) {
+                uint sm = linear_tid >> 3u;
+                uint sb = linear_tid & 7u;
+                if (sm < m_count && sb < tile_blocks) {
+                    uint l0 = sb * 4u;
+                    vec4 sum_a = (s_x[sm][0u][l0 + 0u] + s_x[sm][1u][l0 + 0u]) + (s_x[sm][2u][l0 + 0u] + s_x[sm][3u][l0 + 0u]);
+                    vec4 sum_b = (s_x[sm][0u][l0 + 1u] + s_x[sm][1u][l0 + 1u]) + (s_x[sm][2u][l0 + 1u] + s_x[sm][3u][l0 + 1u]);
+                    vec4 sum_c = (s_x[sm][0u][l0 + 2u] + s_x[sm][1u][l0 + 2u]) + (s_x[sm][2u][l0 + 2u] + s_x[sm][3u][l0 + 2u]);
+                    vec4 sum_d = (s_x[sm][0u][l0 + 3u] + s_x[sm][1u][l0 + 3u]) + (s_x[sm][2u][l0 + 3u] + s_x[sm][3u][l0 + 3u]);
+                    vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
+                    s_x_sum[sm][sb] = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+                }
+            }
+            barrier();
+        }
+
+        // 3. Load & decode 16 weights ONCE, accumulate across up to 8 tokens
+        if (row_idx < pc.n_rows && blk_local < tile_blocks) {
+            uint blk_global = k_blk_base + blk_local;
+            vec4 q0, q1, q2, q3;
+            float d_scale = 1.0;
+            float m_bias = 0.0;
+
+            if (pc.quant_type == 1u) {
+                uint u_base = pc.weights_offset_u32 + row_idx * (pc.d_model / 2u) + (blk_global * 32u) + sub * 8u;
+                vec2 h0 = unpackHalf2x16(weights_u32[u_base + 0u]);
+                vec2 h1 = unpackHalf2x16(weights_u32[u_base + 1u]);
+                vec2 h2 = unpackHalf2x16(weights_u32[u_base + 2u]);
+                vec2 h3 = unpackHalf2x16(weights_u32[u_base + 3u]);
+                vec2 h4 = unpackHalf2x16(weights_u32[u_base + 4u]);
+                vec2 h5 = unpackHalf2x16(weights_u32[u_base + 5u]);
+                vec2 h6 = unpackHalf2x16(weights_u32[u_base + 6u]);
+                vec2 h7 = unpackHalf2x16(weights_u32[u_base + 7u]);
+                q0 = vec4(h0.x, h0.y, h1.x, h1.y);
+                q1 = vec4(h2.x, h2.y, h3.x, h3.y);
+                q2 = vec4(h4.x, h4.y, h5.x, h5.y);
+                q3 = vec4(h6.x, h6.y, h7.x, h7.y);
+            } else if (pc.quant_type == 6u) {
+                uint w_base = pc.weights_offset_u32 + row_idx * (n_blocks * 8u) + blk_global * 8u + sub * 2u;
+                uint w_lo = weights_u32[w_base + 0u];
+                uint w_hi = weights_u32[w_base + 1u];
+                q0 = decode_c3_sel4(uvec4(w_lo, w_lo >> 3u, w_lo >> 6u, w_lo >> 9u) & 7u);
+                q1 = decode_c3_sel4(uvec4(w_lo >> 12u, w_lo >> 15u, w_lo >> 18u, w_lo >> 21u) & 7u);
+                uint code10 = ((w_lo >> 30u) & 3u) | ((w_hi & 1u) << 2u);
+                q2 = decode_c3_sel4(uvec4((w_lo >> 24u) & 7u, (w_lo >> 27u) & 7u, code10, (w_hi >> 1u) & 7u));
+                q3 = decode_c3_sel4(uvec4(w_hi >> 4u, w_hi >> 7u, w_hi >> 10u, w_hi >> 13u) & 7u);
+                d_scale = uintBitsToFloat(w_hi & 0xFFFF0000u);
+            } else {
+                uint block_base = pc.weights_offset_u32 + row_idx * (n_blocks * 9u) + blk_global * 9u;
+                vec2 dm = unpackHalf2x16(weights_u32[block_base]);
+                d_scale = dm.x;
+                m_bias = (sub == 0u) ? dm.y : 0.0;
+                uint pa = weights_u32[block_base + 1u + sub * 2u];
+                uint pb = weights_u32[block_base + 2u + sub * 2u];
+                q0 = vec4(float(pa & 0x0Fu), float((pa >> 4u) & 0x0Fu), float((pa >> 8u) & 0x0Fu), float((pa >> 12u) & 0x0Fu));
+                q1 = vec4(float((pa >> 16u) & 0x0Fu), float((pa >> 20u) & 0x0Fu), float((pa >> 24u) & 0x0Fu), float((pa >> 28u) & 0x0Fu));
+                q2 = vec4(float(pb & 0x0Fu), float((pb >> 4u) & 0x0Fu), float((pb >> 8u) & 0x0Fu), float((pb >> 12u) & 0x0Fu));
+                q3 = vec4(float((pb >> 16u) & 0x0Fu), float((pb >> 20u) & 0x0Fu), float((pb >> 24u) & 0x0Fu), float((pb >> 28u) & 0x0Fu));
+            }
+
+            if (m_count == 8u) {
+                a0 += d_scale * ((dot(q0, s_x[0][0][lane]) + dot(q1, s_x[0][1][lane])) + (dot(q2, s_x[0][2][lane]) + dot(q3, s_x[0][3][lane])));
+                a1 += d_scale * ((dot(q0, s_x[1][0][lane]) + dot(q1, s_x[1][1][lane])) + (dot(q2, s_x[1][2][lane]) + dot(q3, s_x[1][3][lane])));
+                a2 += d_scale * ((dot(q0, s_x[2][0][lane]) + dot(q1, s_x[2][1][lane])) + (dot(q2, s_x[2][2][lane]) + dot(q3, s_x[2][3][lane])));
+                a3 += d_scale * ((dot(q0, s_x[3][0][lane]) + dot(q1, s_x[3][1][lane])) + (dot(q2, s_x[3][2][lane]) + dot(q3, s_x[3][3][lane])));
+                a4 += d_scale * ((dot(q0, s_x[4][0][lane]) + dot(q1, s_x[4][1][lane])) + (dot(q2, s_x[4][2][lane]) + dot(q3, s_x[4][3][lane])));
+                a5 += d_scale * ((dot(q0, s_x[5][0][lane]) + dot(q1, s_x[5][1][lane])) + (dot(q2, s_x[5][2][lane]) + dot(q3, s_x[5][3][lane])));
+                a6 += d_scale * ((dot(q0, s_x[6][0][lane]) + dot(q1, s_x[6][1][lane])) + (dot(q2, s_x[6][2][lane]) + dot(q3, s_x[6][3][lane])));
+                a7 += d_scale * ((dot(q0, s_x[7][0][lane]) + dot(q1, s_x[7][1][lane])) + (dot(q2, s_x[7][2][lane]) + dot(q3, s_x[7][3][lane])));
+                if (m_bias != 0.0) {
+                    a0 += m_bias * s_x_sum[0][blk_local];
+                    a1 += m_bias * s_x_sum[1][blk_local];
+                    a2 += m_bias * s_x_sum[2][blk_local];
+                    a3 += m_bias * s_x_sum[3][blk_local];
+                    a4 += m_bias * s_x_sum[4][blk_local];
+                    a5 += m_bias * s_x_sum[5][blk_local];
+                    a6 += m_bias * s_x_sum[6][blk_local];
+                    a7 += m_bias * s_x_sum[7][blk_local];
+                }
+            } else {
+                a0 += d_scale * ((dot(q0, s_x[0][0][lane]) + dot(q1, s_x[0][1][lane])) + (dot(q2, s_x[0][2][lane]) + dot(q3, s_x[0][3][lane])));
+                if (m_count > 1u) a1 += d_scale * ((dot(q0, s_x[1][0][lane]) + dot(q1, s_x[1][1][lane])) + (dot(q2, s_x[1][2][lane]) + dot(q3, s_x[1][3][lane])));
+                if (m_count > 2u) a2 += d_scale * ((dot(q0, s_x[2][0][lane]) + dot(q1, s_x[2][1][lane])) + (dot(q2, s_x[2][2][lane]) + dot(q3, s_x[2][3][lane])));
+                if (m_count > 3u) a3 += d_scale * ((dot(q0, s_x[3][0][lane]) + dot(q1, s_x[3][1][lane])) + (dot(q2, s_x[3][2][lane]) + dot(q3, s_x[3][3][lane])));
+                if (m_count > 4u) a4 += d_scale * ((dot(q0, s_x[4][0][lane]) + dot(q1, s_x[4][1][lane])) + (dot(q2, s_x[4][2][lane]) + dot(q3, s_x[4][3][lane])));
+                if (m_count > 5u) a5 += d_scale * ((dot(q0, s_x[5][0][lane]) + dot(q1, s_x[5][1][lane])) + (dot(q2, s_x[5][2][lane]) + dot(q3, s_x[5][3][lane])));
+                if (m_count > 6u) a6 += d_scale * ((dot(q0, s_x[6][0][lane]) + dot(q1, s_x[6][1][lane])) + (dot(q2, s_x[6][2][lane]) + dot(q3, s_x[6][3][lane])));
+                if (m_bias != 0.0) {
+                    a0 += m_bias * s_x_sum[0][blk_local];
+                    if (m_count > 1u) a1 += m_bias * s_x_sum[1][blk_local];
+                    if (m_count > 2u) a2 += m_bias * s_x_sum[2][blk_local];
+                    if (m_count > 3u) a3 += m_bias * s_x_sum[3][blk_local];
+                    if (m_count > 4u) a4 += m_bias * s_x_sum[4][blk_local];
+                    if (m_count > 5u) a5 += m_bias * s_x_sum[5][blk_local];
+                    if (m_count > 6u) a6 += m_bias * s_x_sum[6][blk_local];
+                }
+            }
+        }
+        barrier();
+    }
+
+    write_token_out(0u, tok_base, row_idx, warp_y, lane, a0);
+    if (m_count > 1u) write_token_out(1u, tok_base, row_idx, warp_y, lane, a1);
+    if (m_count > 2u) write_token_out(2u, tok_base, row_idx, warp_y, lane, a2);
+    if (m_count > 3u) write_token_out(3u, tok_base, row_idx, warp_y, lane, a3);
+    if (m_count > 4u) write_token_out(4u, tok_base, row_idx, warp_y, lane, a4);
+    if (m_count > 5u) write_token_out(5u, tok_base, row_idx, warp_y, lane, a5);
+    if (m_count > 6u) write_token_out(6u, tok_base, row_idx, warp_y, lane, a6);
+    if (m_count > 7u) write_token_out(7u, tok_base, row_idx, warp_y, lane, a7);
+}

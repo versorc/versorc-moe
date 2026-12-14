@@ -1,0 +1,189 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// ============================================================================
+// VERSORC VULKAN GEOMETRIC KV-CACHE: TURBOQUANT64 (36 B / 64 = 4.50 BPW)
+// License: Apache-2.0
+//
+// Exact GPU implementation of `versorc_math::TurboQuantBlock64` coupled with
+// an in-register 64-point Dyadic Walsh-Hadamard Versor (zero shared memory!):
+//   1. Warp-32 in-register 64-pt orthogonal FWHT Versor rotation (`H^T H = I`)
+//   2. 3-bit Lloyd-Max base codes + 1-bit QJL residual sign
+//   3. Exact 2x2 Gram least-squares scale projection `(alpha1, alpha2)` in FP16
+//   4. 8x hardware `subgroupBallot` bit-planar packing -> 9 x u32 (36 B / 64)
+//
+// Cuts KV-Cache VRAM & GDDR6 traffic by 71.9% (3.56x vs FP16)!
+// Dispatch: (kv_dim / 64, batch_size, 1) with local_size = (32, 2, 1):
+//   - warp y=0 packs 64 K elements
+//   - warp y=1 packs 64 V elements
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;
+    uint kv_dim;
+    uint max_seq_len;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InK {
+    float in_k[];
+};
+
+layout(std430, binding = 1) readonly buffer InV {
+    float in_v[];
+};
+
+layout(std430, binding = 2) writeonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 3) readonly buffer PosBuf {
+    uint cur_pos[];
+};
+
+const float LM_B0 = 0.5005506;
+const float LM_B1 = 1.0499945;
+const float LM_B2 = 1.7479745;
+const float LM_C[4] = float[4](0.2450942, 0.7560070, 1.3439820, 2.1519670);
+
+float rademacher64(uint i) {
+    uint h = (i * 0x9E3779B1u) ^ 0x56455253u;
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+float fwht32_warp(float v, uint lane) {
+    float p;
+    p = subgroupShuffleXor(v, 1u);  v = ((lane & 1u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 2u);  v = ((lane & 2u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 4u);  v = ((lane & 4u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 8u);  v = ((lane & 8u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 16u); v = ((lane & 16u) == 0u) ? (v + p) : (p - v);
+    return v;
+}
+
+void fwht64_fwd(inout float a, inout float b, uint lane) {
+    a *= rademacher64(lane);
+    b *= rademacher64(lane + 32u);
+    a = fwht32_warp(a, lane);
+    b = fwht32_warp(b, lane);
+    float a_new = (a + b) * 0.125;
+    float b_new = (a - b) * 0.125;
+    a = a_new;
+    b = b_new;
+}
+
+float warp32_sum(float v) {
+    if (gl_SubgroupSize == 64u) {
+        float h0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? v : 0.0);
+        float h1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? v : 0.0);
+        return (gl_SubgroupInvocationID < 32u) ? h0 : h1;
+    }
+    return subgroupAdd(v);
+}
+
+uint warp32_ballot(bool cond) {
+    uvec4 b = subgroupBallot(cond);
+    if (gl_SubgroupSize == 64u) {
+        return (gl_SubgroupInvocationID < 32u) ? b.x : b.y;
+    }
+    return b.x;
+}
+
+void quantize_elem(
+    float w,
+    float std_dev,
+    float inv_std,
+    out uint mag,
+    out bool neg,
+    out bool res_pos,
+    out float u,
+    out float vs
+) {
+    float norm = w * inv_std;
+    neg = (norm < 0.0);
+    float a = abs(norm);
+    mag = (a < LM_B0) ? 0u : ((a < LM_B1) ? 1u : ((a < LM_B2) ? 2u : 3u));
+    float c = LM_C[mag];
+    u = neg ? -c : c;
+    float r = w - u * std_dev;
+    res_pos = (r >= 0.0);
+    vs = res_pos ? 1.0 : -1.0;
+}
+
+void main() {
+    uint blk = gl_WorkGroupID.x;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x; // 0..31
+    uint is_v = gl_LocalInvocationID.y; // 0=K, 1=V
+
+    uint n_blocks = pc.kv_dim / 64u;
+    if (blk >= n_blocks) {
+        return;
+    }
+
+    uint base_pos = (pc.pos == 0xFFFFFFFFu) ? cur_pos[0] : pc.pos;
+    uint pos_t = base_pos + tok_idx;
+    uint in_base = tok_idx * pc.kv_dim + blk * 64u;
+
+    float a = (is_v == 0u) ? in_k[in_base + lane] : in_v[in_base + lane];
+    float b = (is_v == 0u) ? in_k[in_base + 32u + lane] : in_v[in_base + 32u + lane];
+
+    // 1. In-register 64-point Dyadic Walsh-Hadamard Versor rotation
+    fwht64_fwd(a, b, lane);
+
+    // 2. Group RMS scale across 64 rotated elements
+    float sum_sq = warp32_sum(a * a + b * b);
+    float std_dev = sqrt(sum_sq * (1.0 / 64.0));
+    float inv_std = (std_dev > 1e-12) ? (1.0 / std_dev) : 0.0;
+
+    // 3. 3-bit Lloyd-Max + 1-bit QJL quantization on both halves
+    uint mag0, mag1;
+    bool neg0, neg1, rp0, rp1;
+    float u0, u1, vs0, vs1;
+    quantize_elem(a, std_dev, inv_std, mag0, neg0, rp0, u0, vs0);
+    quantize_elem(b, std_dev, inv_std, mag1, neg1, rp1, u1, vs1);
+
+    // 4. Exact joint 2x2 Gram least-squares projection (alpha1, alpha2)
+    float g11  = warp32_sum(u0 * u0 + u1 * u1);
+    float g12  = warp32_sum(u0 * vs0 + u1 * vs1);
+    float rhs1 = warp32_sum(a * u0 + b * u1);
+    float rhs2 = warp32_sum(a * vs0 + b * vs1);
+    float det  = g11 * 64.0 - g12 * g12;
+    float alpha1 = (std_dev <= 1e-12) ? 0.0 : ((abs(det) > 1e-12) ? ((rhs1 * 64.0 - rhs2 * g12) / det) : std_dev);
+    float alpha2 = (std_dev <= 1e-12) ? 0.0 : ((abs(det) > 1e-12) ? ((rhs2 * g11 - rhs1 * g12) / det) : 0.0);
+
+    // 5. Warp-level bit-planar packing via 8 hardware subgroupBallots
+    uint b0_lo = warp32_ballot((mag0 & 1u) != 0u);
+    uint b0_hi = warp32_ballot((mag1 & 1u) != 0u);
+    uint b1_lo = warp32_ballot((mag0 & 2u) != 0u);
+    uint b1_hi = warp32_ballot((mag1 & 2u) != 0u);
+    uint sg_lo = warp32_ballot(neg0);
+    uint sg_hi = warp32_ballot(neg1);
+    uint rs_lo = warp32_ballot(rp0);
+    uint rs_hi = warp32_ballot(rp1);
+
+    if (lane == 0u) {
+        uint kv_u32_dim = n_blocks * 9u;
+        uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+        uint half_stride = (is_v == 0u) ? 0u : (pc.max_seq_len * kv_u32_dim);
+        uint dst = pc.layer_idx * layer_u32_stride + half_stride + pos_t * kv_u32_dim + blk * 9u;
+
+        kv_u32[dst + 0u] = packHalf2x16(vec2(alpha1, alpha2));
+        kv_u32[dst + 1u] = b0_lo;
+        kv_u32[dst + 2u] = b0_hi;
+        kv_u32[dst + 3u] = b1_lo;
+        kv_u32[dst + 4u] = b1_hi;
+        kv_u32[dst + 5u] = sg_lo;
+        kv_u32[dst + 6u] = sg_hi;
+        kv_u32[dst + 7u] = rs_lo;
+        kv_u32[dst + 8u] = rs_hi;
+    }
+}

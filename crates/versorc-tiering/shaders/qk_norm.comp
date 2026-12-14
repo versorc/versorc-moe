@@ -37,8 +37,9 @@ void main() {
     }
 
     uint tid = gl_LocalInvocationID.x;
-    uint base = h * pc.head_dim;
-    uint g_base = pc.gamma_offset_f32 + base;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint base = (tok_idx * pc.n_heads + h) * pc.head_dim;
+    uint g_base = pc.gamma_offset_f32 + h * pc.head_dim;
 
     float thread_sum = 0.0;
     for (uint i = tid; i < pc.head_dim; i += gl_WorkGroupSize.x) {

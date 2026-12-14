@@ -228,7 +228,9 @@ impl ThermalCoolingGovernor {
             let ids: Vec<BlockId> = self.entries.keys().copied().collect();
             for id in ids {
                 let (pinned, last_access, size_bytes, tier, mut temp, mut hits) = {
-                    let e = self.entries.get(&id).unwrap();
+                    let Some(e) = self.entries.get(&id) else {
+                        continue;
+                    };
                     (
                         e.pinned,
                         e.last_access_tick,
@@ -252,9 +254,12 @@ impl ThermalCoolingGovernor {
                     _ => None,
                 };
 
-                let e = self.entries.get_mut(&id).unwrap();
-                e.temperature = temp;
-                e.window_hits = hits;
+                if let Some(e) = self.entries.get_mut(&id) {
+                    e.temperature = temp;
+                    e.window_hits = hits;
+                } else {
+                    continue;
+                }
 
                 if let Some(pref_tier) = preferred_demotion {
                     // Anti-Thermal-Inversion Cascade: if preferred cooler tier is full, cascade down to ZramCool or NvmeCold
@@ -268,18 +273,19 @@ impl ThermalCoolingGovernor {
                         t >= pref_tier
                             && can_fit_tier(&self.used_bytes, &self.budgets, t, size_bytes)
                     }) {
-                        let e = self.entries.get_mut(&id).unwrap();
-                        e.tier = next_tier;
-                        self.used_bytes[tier as usize] =
-                            self.used_bytes[tier as usize].saturating_sub(size_bytes);
-                        self.used_bytes[next_tier as usize] =
-                            self.used_bytes[next_tier as usize].saturating_add(size_bytes);
-                        transitions.push(TierTransition {
-                            id,
-                            from: tier,
-                            to: next_tier,
-                            bytes: size_bytes,
-                        });
+                        if let Some(e) = self.entries.get_mut(&id) {
+                            e.tier = next_tier;
+                            self.used_bytes[tier as usize] =
+                                self.used_bytes[tier as usize].saturating_sub(size_bytes);
+                            self.used_bytes[next_tier as usize] =
+                                self.used_bytes[next_tier as usize].saturating_add(size_bytes);
+                            transitions.push(TierTransition {
+                                id,
+                                from: tier,
+                                to: next_tier,
+                                bytes: size_bytes,
+                            });
+                        }
                     }
                 }
             }
@@ -331,17 +337,19 @@ impl ThermalCoolingGovernor {
                 if can_fit_tier(&self.used_bytes, &self.budgets, up_tier, size_bytes)
                     && up_tier != tier
                 {
-                    self.used_bytes[tier as usize] =
-                        self.used_bytes[tier as usize].saturating_sub(size_bytes);
-                    self.used_bytes[up_tier as usize] =
-                        self.used_bytes[up_tier as usize].saturating_add(size_bytes);
-                    self.entries.get_mut(&id).unwrap().tier = up_tier;
-                    transitions.push(TierTransition {
-                        id,
-                        from: tier,
-                        to: up_tier,
-                        bytes: size_bytes,
-                    });
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        self.used_bytes[tier as usize] =
+                            self.used_bytes[tier as usize].saturating_sub(size_bytes);
+                        self.used_bytes[up_tier as usize] =
+                            self.used_bytes[up_tier as usize].saturating_add(size_bytes);
+                        entry.tier = up_tier;
+                        transitions.push(TierTransition {
+                            id,
+                            from: tier,
+                            to: up_tier,
+                            bytes: size_bytes,
+                        });
+                    }
                 }
             }
         }

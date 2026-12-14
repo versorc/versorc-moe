@@ -1,0 +1,238 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#ifndef USE_DP4A
+#define USE_DP4A 1
+#endif
+#if USE_DP4A
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_integer_dot_product : enable
+#endif
+
+// ============================================================================
+// VERSORC VULKAN CLIFFORD4-SYM-DP4A (4.25 BPW): HARDWARE DP4A MOE DOWN + ADD
+// License: Apache-2.0
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_ff;
+    uint top_k;
+    uint quant_type;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ArenaWeights {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer ActInput {
+    vec4 act_vec4[];
+};
+
+layout(std430, binding = 2) readonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 3) buffer ResidualInOut {
+    float x_inout[];
+};
+
+#if USE_DP4A
+shared int s_act_q8[16][32];
+shared float s_act_scale[32];
+#else
+shared vec4 s_act[16][32];
+#endif
+shared float s_fallback[4][32];
+
+#if USE_DP4A
+int unpack_i8x4_lo(uint v) {
+    return int(((v & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+}
+
+int unpack_i8x4_hi(uint v) {
+    return int((((v >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+}
+
+void preload_act_q8(uint base_vec4, uint total_blocks, uint linear_tid) {
+    uint q_blk = linear_tid >> 2u;
+    uint sub4 = linear_tid & 3u;
+    if (q_blk < total_blocks) {
+        uint vbase = base_vec4 + q_blk * 16u + sub4 * 4u;
+        vec4 v0 = act_vec4[vbase + 0u];
+        vec4 v1 = act_vec4[vbase + 1u];
+        vec4 v2 = act_vec4[vbase + 2u];
+        vec4 v3 = act_vec4[vbase + 3u];
+        vec4 mv = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        float m = max(max(mv.x, mv.y), max(mv.z, mv.w));
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        float inv_m = (m > 1e-12) ? (1.0 / m) : 0.0;
+        s_act_q8[sub4 * 4u + 0u][q_blk] = int(packSnorm4x8(v0 * inv_m));
+        s_act_q8[sub4 * 4u + 1u][q_blk] = int(packSnorm4x8(v1 * inv_m));
+        s_act_q8[sub4 * 4u + 2u][q_blk] = int(packSnorm4x8(v2 * inv_m));
+        s_act_q8[sub4 * 4u + 3u][q_blk] = int(packSnorm4x8(v3 * inv_m));
+        if (sub4 == 0u) {
+            s_act_scale[q_blk] = m * (1.0 / 127.0);
+        }
+    }
+}
+#else
+vec4 decode_f32_lo(uint v) {
+    return vec4(
+        float(int(v & 0xFu) - 8),
+        float(int((v >> 8u) & 0xFu) - 8),
+        float(int((v >> 16u) & 0xFu) - 8),
+        float(int((v >> 24u) & 0xFu) - 8)
+    );
+}
+
+vec4 decode_f32_hi(uint v) {
+    return vec4(
+        float(int((v >> 4u) & 0xFu) - 8),
+        float(int((v >> 12u) & 0xFu) - 8),
+        float(int((v >> 20u) & 0xFu) - 8),
+        float(int((v >> 28u) & 0xFu) - 8)
+    );
+}
+#endif
+
+float eval_c4_block(uint down_off_u32, uint row_idx, uint n_pairs, uint b, uint lane_slot) {
+    uint pair_idx = b >> 1u;
+    uint is_hi = b & 1u;
+    uint pair_base = down_off_u32 + row_idx * (n_pairs * 17u) + pair_idx * 17u;
+    vec2 sp = unpackHalf2x16(weights_u32[pair_base]);
+    float w_scale = (is_hi == 0u) ? sp.x : sp.y;
+    uint grp_base = pair_base + 1u + is_hi * 8u;
+
+#if USE_DP4A
+    int acc_i = 0;
+    for (uint j = 0u; j < 8u; j++) {
+        uint v = weights_u32[grp_base + j];
+        acc_i += dotPacked4x8EXT(unpack_i8x4_lo(v), s_act_q8[j * 2u + 0u][lane_slot]);
+        acc_i += dotPacked4x8EXT(unpack_i8x4_hi(v), s_act_q8[j * 2u + 1u][lane_slot]);
+    }
+    return float(acc_i) * (w_scale * s_act_scale[lane_slot]);
+#else
+    float acc_f = 0.0;
+    for (uint j = 0u; j < 8u; j++) {
+        uint v = weights_u32[grp_base + j];
+        acc_f += dot(decode_f32_lo(v), s_act[j * 2u + 0u][lane_slot]);
+        acc_f += dot(decode_f32_hi(v), s_act[j * 2u + 1u][lane_slot]);
+    }
+    return acc_f * w_scale;
+#endif
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + lane;
+
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint n_vec4 = pc.n_ff / 4u;
+    uint n_blocks = pc.n_ff / 64u;
+    uint n_pairs = n_blocks >> 1u;
+    uint act_tok_base = tok_idx * pc.top_k * n_vec4;
+    uint exp_tok_base = tok_idx * pc.top_k;
+
+    float row_accum = 0.0;
+
+    if (n_blocks == 8u && gl_SubgroupSize == 32u) {
+        uint sub_k = lane >> 3u;
+        uint b = lane & 7u;
+
+        for (uint k_base = 0u; k_base < pc.top_k; k_base += 4u) {
+            uint k_count = min(4u, pc.top_k - k_base);
+#if USE_DP4A
+            preload_act_q8(act_tok_base + k_base * 128u, k_count * 8u, linear_tid);
+#else
+            uint total_v4 = k_count * 128u;
+            for (uint i = linear_tid; i < total_v4; i += 128u) {
+                s_act[i & 15u][i >> 4u] = act_vec4[act_tok_base + k_base * 128u + i];
+            }
+#endif
+            barrier();
+
+            uint exp_k = k_base + sub_k;
+            float block_dot = 0.0;
+            if (row_idx < pc.d_model && exp_k < pc.top_k) {
+                uvec4 exp_info = active_experts[exp_tok_base + exp_k];
+                if (exp_info.z != 0xFFFFFFFFu) {
+                    float w_k = uintBitsToFloat(exp_info.w);
+                    block_dot = eval_c4_block(exp_info.z, row_idx, 4u, b, lane) * w_k;
+                }
+            }
+            row_accum += subgroupAdd(block_dot);
+            barrier();
+        }
+    } else if (n_blocks == 16u && gl_SubgroupSize == 32u) {
+        uint sub_k = lane >> 4u;
+        uint b = lane & 15u;
+
+        for (uint k_base = 0u; k_base < pc.top_k; k_base += 2u) {
+            uint k_count = min(2u, pc.top_k - k_base);
+#if USE_DP4A
+            preload_act_q8(act_tok_base + k_base * 256u, k_count * 16u, linear_tid);
+#else
+            uint total_v4 = k_count * 256u;
+            for (uint i = linear_tid; i < total_v4; i += 128u) {
+                s_act[i & 15u][i >> 4u] = act_vec4[act_tok_base + k_base * 256u + i];
+            }
+#endif
+            barrier();
+
+            uint exp_k = k_base + sub_k;
+            float block_dot = 0.0;
+            if (row_idx < pc.d_model && exp_k < pc.top_k) {
+                uvec4 exp_info = active_experts[exp_tok_base + exp_k];
+                if (exp_info.z != 0xFFFFFFFFu) {
+                    float w_k = uintBitsToFloat(exp_info.w);
+                    block_dot = eval_c4_block(exp_info.z, row_idx, 8u, b, lane) * w_k;
+                }
+            }
+            row_accum += subgroupAdd(block_dot);
+            barrier();
+        }
+    } else {
+        for (uint k = 0u; k < pc.top_k; k++) {
+            uvec4 exp_info = active_experts[exp_tok_base + k];
+            if (exp_info.z == 0xFFFFFFFFu) {
+                continue;
+            }
+#if USE_DP4A
+            preload_act_q8(act_tok_base + k * n_vec4, n_blocks, linear_tid);
+#else
+            for (uint i = linear_tid; i < n_vec4; i += 128u) {
+                s_act[i & 15u][i >> 4u] = act_vec4[act_tok_base + k * n_vec4 + i];
+            }
+#endif
+            barrier();
+
+            float w_k = uintBitsToFloat(exp_info.w);
+            float block_dot = 0.0;
+            if (row_idx < pc.d_model && lane < n_blocks) {
+                block_dot = eval_c4_block(exp_info.z, row_idx, n_pairs, lane, lane) * w_k;
+            }
+            if (gl_SubgroupSize == 32u) {
+                row_accum += subgroupAdd(block_dot);
+            } else {
+                s_fallback[warp_y][lane] = block_dot;
+                barrier();
+                if (lane == 0u) {
+                    for (uint i = 0u; i < n_blocks; i++) {
+                        row_accum += s_fallback[warp_y][i];
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+
+    if (lane == 0u && row_idx < pc.d_model) {
+        x_inout[tok_idx * pc.d_model + row_idx] += row_accum;
+    }
+}

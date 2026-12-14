@@ -96,8 +96,12 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
         let mut total_device_local: u64 = 0;
         let mut device_local_heap_idx = 0usize;
 
-        for i in 0..mem_props.memory_heap_count as usize {
-            let heap = mem_props.memory_heaps[i];
+        for (i, heap) in mem_props
+            .memory_heaps
+            .iter()
+            .enumerate()
+            .take(mem_props.memory_heap_count as usize)
+        {
             if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
                 && heap.size >= total_device_local
             {
@@ -126,8 +130,12 @@ pub fn probe_vulkan_topology(reservation_ratio: f64) -> Result<VulkanHardwareTop
             | vk::MemoryPropertyFlags::HOST_VISIBLE
             | vk::MemoryPropertyFlags::HOST_COHERENT;
 
-        for i in 0..mem_props.memory_type_count as usize {
-            let flags = mem_props.memory_types[i].property_flags;
+        for mem_type in mem_props
+            .memory_types
+            .iter()
+            .take(mem_props.memory_type_count as usize)
+        {
+            let flags = mem_type.property_flags;
             if (flags & rebar_flags) == rebar_flags {
                 supports_rebar = true;
                 break;
@@ -287,7 +295,7 @@ pub fn verify_cpu_igpu_gemv_numerical_parity(
 
 // ============================================================================
 // PHASE 1: DUAL-GPU VULKAN CONTEXT & ZERO-COPY STRATA ARENAS
-// Security Directives Enforced: SEC-01 through SEC-06
+// Security & Memory Bounds Invariants: SEC-01 through SEC-06
 // ============================================================================
 
 use crate::arena::ThpDramArena;
@@ -328,21 +336,205 @@ pub struct GpuDeviceContext {
     pub device_name: String,
     pub device_type: vk::PhysicalDeviceType,
     pub compute_queue: vk::Queue,
+    /// External synchronization lock required by Vulkan 1.3 for `vkQueueSubmit` / `vkDeviceWaitIdle`.
+    pub queue_lock: parking_lot::Mutex<()>,
     pub compute_family_index: u32,
     pub supports_rebar: bool,
     pub supports_external_memory_host: bool,
+    pub supports_integer_dot_product: bool,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub min_imported_host_pointer_alignment: usize,
     pub total_device_local_bytes: u64,
     pub heap_budget_bytes: u64,
     pub heap_usage_bytes: u64,
+    /// Nanoseconds per hardware GPU timestamp tick (`VkPhysicalDeviceLimits::timestampPeriod`).
+    pub timestamp_period_ns: f32,
+    /// Number of valid bits in compute-queue hardware timestamps (`0` if unsupported).
+    pub timestamp_valid_bits: u32,
     pub ext_memory_host: Option<ash::ext::external_memory_host::Device>,
 }
 
+// SAFETY: `ash::Device` and `vk::PhysicalDevice` are thread-safe under Vulkan 1.3;
+// queue submissions are externally synchronized through `self.queue_lock`.
 unsafe impl Send for GpuDeviceContext {}
 unsafe impl Sync for GpuDeviceContext {}
 
+/// RAII guard for a Vulkan buffer and its bound `vk::DeviceMemory` (with optional host mapping).
+///
+/// Guarantees deterministic cleanup (`unmap_memory`, `destroy_buffer`, `free_memory`) on drop or
+/// early `?` error returns, preventing VRAM leaks during multi-buffer pipeline construction.
+pub struct OwnedVkBuffer {
+    device: Arc<GpuDeviceContext>,
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub mapped_ptr: Option<*mut u8>,
+    pub size: u64,
+}
+
+// SAFETY: `GpuDeviceContext` is `Send + Sync` and `OwnedVkBuffer` uniquely owns its Vulkan
+// buffer/memory handles plus optional persistent host mapping until `Drop`.
+unsafe impl Send for OwnedVkBuffer {}
+unsafe impl Sync for OwnedVkBuffer {}
+
+impl OwnedVkBuffer {
+    /// Allocates a device-local VRAM buffer managed by RAII.
+    pub fn new_device_local(
+        device: Arc<GpuDeviceContext>,
+        size: u64,
+        prefer_rebar: bool,
+    ) -> Result<Self, String> {
+        let (buffer, memory, mapped_ptr) = device.allocate_device_local_buffer(size, prefer_rebar)?;
+        Ok(Self {
+            device,
+            buffer,
+            memory,
+            mapped_ptr,
+            size,
+        })
+    }
+
+    /// Allocates a host-visible coherent staging buffer managed by RAII.
+    pub fn new_host_visible_staging(
+        device: Arc<GpuDeviceContext>,
+        size: u64,
+    ) -> Result<Self, String> {
+        let (buffer, memory, mapped_ptr) = device.allocate_host_visible_staging_buffer(size)?;
+        Ok(Self {
+            device,
+            buffer,
+            memory,
+            mapped_ptr,
+            size,
+        })
+    }
+
+    /// Returns a readable slice over the host-mapped staging buffer (if mapped).
+    #[inline]
+    pub fn as_mapped_slice(&self) -> Option<&[u8]> {
+        let ptr = self.mapped_ptr?;
+        // SAFETY: `mapped_ptr` is valid for `self.size` bytes for the lifetime of `self`.
+        Some(unsafe { std::slice::from_raw_parts(ptr, self.size as usize) })
+    }
+
+    /// Returns a writable slice over the host-mapped staging buffer (if mapped).
+    #[inline]
+    pub fn as_mapped_slice_mut(&mut self) -> Option<&mut [u8]> {
+        let ptr = self.mapped_ptr?;
+        // SAFETY: `&mut self` guarantees exclusive access to the `self.size`-byte host mapping.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, self.size as usize) })
+    }
+
+    /// Releases RAII ownership and returns raw Vulkan handles for legacy structs managing custom `Drop`.
+    pub fn into_raw_parts(self) -> (vk::Buffer, vk::DeviceMemory, Option<*mut u8>) {
+        let parts = (self.buffer, self.memory, self.mapped_ptr);
+        std::mem::forget(self);
+        parts
+    }
+}
+
+impl Drop for OwnedVkBuffer {
+    fn drop(&mut self) {
+        // SAFETY: Handles were allocated by `self.device.device` and are uniquely owned by `self`.
+        unsafe {
+            if self.mapped_ptr.is_some() {
+                self.device.device.unmap_memory(self.memory);
+            }
+            self.device.device.destroy_buffer(self.buffer, None);
+            self.device.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Internal scope guard that destroys a partially constructed Vulkan buffer/memory pair on error.
+struct VkAllocGuard<'a> {
+    device: &'a ash::Device,
+    buffer: vk::Buffer,
+    memory: Option<vk::DeviceMemory>,
+    armed: bool,
+}
+
+impl<'a> VkAllocGuard<'a> {
+    fn new(device: &'a ash::Device, buffer: vk::Buffer) -> Self {
+        Self {
+            device,
+            buffer,
+            memory: None,
+            armed: true,
+        }
+    }
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for VkAllocGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: Partial allocation failed before transfer of ownership; destroy handles once.
+            unsafe {
+                self.device.destroy_buffer(self.buffer, None);
+                if let Some(mem) = self.memory {
+                    self.device.free_memory(mem, None);
+                }
+            }
+        }
+    }
+}
+
 impl GpuDeviceContext {
+    /// Submits a recorded command buffer to `compute_queue` under `queue_lock` and waits on `fence`.
+    ///
+    /// # Safety
+    /// `cmd_buf` must be a valid executable command buffer and `fence` a valid fence owned by `self.device`.
+    pub unsafe fn submit_and_wait(
+        &self,
+        cmd_buf: vk::CommandBuffer,
+        fence: vk::Fence,
+        timeout_ns: u64,
+    ) -> Result<(), String> {
+        let _qguard = self.queue_lock.lock();
+        self.device
+            .reset_fences(&[fence])
+            .map_err(|e| format!("vkResetFences failed: {}", e))?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd_buf));
+        self.device
+            .queue_submit(self.compute_queue, &[submit], fence)
+            .map_err(|e| format!("vkQueueSubmit failed: {}", e))?;
+        self.device
+            .wait_for_fences(&[fence], true, timeout_ns)
+            .map_err(|e| format!("vkWaitForFences failed: {}", e))
+    }
+
+    /// Submits a recorded command buffer asynchronously under `queue_lock` and returns
+    /// immediately so the host CPU/iGPU can execute cold experts concurrently with dGPU work.
+    ///
+    /// # Safety
+    /// Caller must ensure `cmd_buf` and `fence` remain valid and are not reused until
+    /// `wait_fence(fence, ...)` completes.
+    pub unsafe fn submit_async(
+        &self,
+        cmd_buf: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), String> {
+        let _qguard = self.queue_lock.lock();
+        self.device
+            .reset_fences(&[fence])
+            .map_err(|e| format!("vkResetFences failed: {}", e))?;
+        let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd_buf));
+        self.device
+            .queue_submit(self.compute_queue, &[submit], fence)
+            .map_err(|e| format!("vkQueueSubmit failed: {}", e))
+    }
+
+    /// Waits for a fence previously signaled by `submit_async`.
+    ///
+    /// # Safety
+    /// `fence` must be a valid Vulkan fence created on this device.
+    pub unsafe fn wait_fence(&self, fence: vk::Fence, timeout_ns: u64) -> Result<(), String> {
+        self.device
+            .wait_for_fences(&[fence], true, timeout_ns)
+            .map_err(|e| format!("vkWaitForFences failed: {}", e))
+    }
     /// Queries the real-time device-local heap budget and usage via VK_EXT_memory_budget.
     pub fn query_heap_budget(&self) -> (u64, u64) {
         let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -399,6 +591,7 @@ impl GpuDeviceContext {
                 .create_buffer(&buffer_info, None)
                 .map_err(|e| format!("vkCreateBuffer failed for {} B: {}", size, e))?
         };
+        let mut guard = VkAllocGuard::new(&self.device, buffer);
 
         let mem_reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
 
@@ -434,6 +627,7 @@ impl GpuDeviceContext {
                 .allocate_memory(&alloc_info, None)
                 .map_err(|e| format!("vkAllocateMemory failed for {} B: {}", mem_reqs.size, e))?
         };
+        guard.memory = Some(memory);
 
         unsafe {
             self.device
@@ -452,6 +646,7 @@ impl GpuDeviceContext {
             None
         };
 
+        guard.disarm();
         Ok((buffer, memory, mapped_ptr))
     }
 
@@ -474,6 +669,7 @@ impl GpuDeviceContext {
                 .create_buffer(&buffer_info, None)
                 .map_err(|e| format!("vkCreateBuffer failed for staging {} B: {}", size, e))?
         };
+        let mut guard = VkAllocGuard::new(&self.device, buffer);
 
         let mem_reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let cached_flags = vk::MemoryPropertyFlags::HOST_VISIBLE
@@ -493,15 +689,14 @@ impl GpuDeviceContext {
             .memory_type_index(mem_type_idx);
 
         let memory = unsafe {
-            self.device
-                .allocate_memory(&alloc_info, None)
-                .map_err(|e| {
-                    format!(
-                        "vkAllocateMemory failed for staging {} B: {}",
-                        mem_reqs.size, e
-                    )
-                })?
+            self.device.allocate_memory(&alloc_info, None).map_err(|e| {
+                format!(
+                    "vkAllocateMemory failed for staging {} B: {}",
+                    mem_reqs.size, e
+                )
+            })?
         };
+        guard.memory = Some(memory);
 
         unsafe {
             self.device
@@ -515,6 +710,7 @@ impl GpuDeviceContext {
                 .map_err(|e| format!("vkMapMemory failed on staging buffer: {}", e))?
         };
 
+        guard.disarm();
         Ok((buffer, memory, Some(ptr as *mut u8)))
     }
 
@@ -621,6 +817,45 @@ impl GpuDeviceContext {
                 .map_err(|e| format!("vkCreateSemaphore (timeline) failed: {}", e))
         }
     }
+
+    /// Creates a Vulkan `TIMESTAMP` query pool with `count` slots when supported by the compute queue.
+    pub fn create_timestamp_query_pool(&self, count: u32) -> Option<vk::QueryPool> {
+        if self.timestamp_valid_bits == 0 || self.timestamp_period_ns <= 0.0 {
+            return None;
+        }
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::TIMESTAMP)
+            .query_count(count);
+        unsafe { self.device.create_query_pool(&info, None).ok() }
+    }
+
+    /// Reads two adjacent hardware GPU timestamps `[start_slot, start_slot + 1]` and returns elapsed nanoseconds.
+    pub fn read_timestamp_delta_ns(&self, pool: vk::QueryPool, start_slot: u32) -> u64 {
+        if self.timestamp_valid_bits == 0 || self.timestamp_period_ns <= 0.0 {
+            return 0;
+        }
+        let mut raw = [0u64; 2];
+        let res = unsafe {
+            self.device.get_query_pool_results(
+                pool,
+                start_slot,
+                &mut raw,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        };
+        if res.is_err() {
+            return 0;
+        }
+        let mask = if self.timestamp_valid_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.timestamp_valid_bits) - 1
+        };
+        let t0 = raw[0] & mask;
+        let t1 = raw[1] & mask;
+        let delta_ticks = t1.wrapping_sub(t0) & mask;
+        ((delta_ticks as f64) * (self.timestamp_period_ns as f64)).round() as u64
+    }
 }
 
 impl Drop for GpuDeviceContext {
@@ -639,6 +874,7 @@ pub struct DualGpuVulkanContext {
     pub dgpu: Option<Arc<GpuDeviceContext>>,
     pub igpu: Option<Arc<GpuDeviceContext>>,
     pub instance_holder: Arc<VulkanInstanceHolder>,
+    entry: &'static Entry,
 }
 
 unsafe impl Send for DualGpuVulkanContext {}
@@ -713,8 +949,12 @@ impl DualGpuVulkanContext {
             };
             let mut total_device_local: u64 = 0;
             let mut device_local_heap_idx = 0usize;
-            for i in 0..mem_props.memory_heap_count as usize {
-                let heap = mem_props.memory_heaps[i];
+            for (i, heap) in mem_props
+                .memory_heaps
+                .iter()
+                .enumerate()
+                .take(mem_props.memory_heap_count as usize)
+            {
                 if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
                     && heap.size >= total_device_local
                 {
@@ -744,8 +984,12 @@ impl DualGpuVulkanContext {
                 | vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT;
 
-            for i in 0..mem_props.memory_type_count as usize {
-                let flags = mem_props.memory_types[i].property_flags;
+            for mem_type in mem_props
+                .memory_types
+                .iter()
+                .take(mem_props.memory_type_count as usize)
+            {
+                let flags = mem_type.property_flags;
                 if (flags & rebar_flags) == rebar_flags {
                     supports_rebar = true;
                     break;
@@ -765,6 +1009,19 @@ impl DualGpuVulkanContext {
                 ext_name.to_bytes() == b"VK_EXT_external_memory_host"
             });
 
+            // Query Vulkan 1.3 core / VK_KHR_shader_integer_dot_product (hardware DP4A)
+            let mut queried_dot_features =
+                vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+            let mut queried_features2 =
+                vk::PhysicalDeviceFeatures2::default().push_next(&mut queried_dot_features);
+            unsafe {
+                instance_holder
+                    .instance
+                    .get_physical_device_features2(pdev, &mut queried_features2);
+            }
+            let supports_integer_dot_product =
+                queried_dot_features.shader_integer_dot_product == vk::TRUE;
+
             // Queue create info
             let priorities = [1.0f32];
             let q_info = vk::DeviceQueueCreateInfo::default()
@@ -772,9 +1029,11 @@ impl DualGpuVulkanContext {
                 .queue_priorities(&priorities);
             let q_infos = [q_info];
 
-            // Security Directives: SEC-02 robust buffer access & timeline semaphores
+            // SEC-02: robust buffer access & timeline semaphores (+ HW DP4A when supported)
             let mut features12 =
                 vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+                .shader_integer_dot_product(supports_integer_dot_product);
             let features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
 
             let mut ext_names_raw: Vec<*const c_char> = Vec::new();
@@ -783,11 +1042,14 @@ impl DualGpuVulkanContext {
                 ext_names_raw.push(c"VK_KHR_external_memory".as_ptr());
             }
 
-            let device_create_info = vk::DeviceCreateInfo::default()
+            let mut device_create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&q_infos)
                 .enabled_features(&features)
                 .enabled_extension_names(&ext_names_raw)
                 .push_next(&mut features12);
+            if supports_integer_dot_product {
+                device_create_info = device_create_info.push_next(&mut dot_features);
+            }
 
             let device = match unsafe {
                 instance_holder
@@ -822,14 +1084,18 @@ impl DualGpuVulkanContext {
                 device_name: name,
                 device_type: props.device_type,
                 compute_queue: queue,
+                queue_lock: parking_lot::Mutex::new(()),
                 compute_family_index: q_fam,
                 supports_rebar,
                 supports_external_memory_host: supports_ext_host,
+                supports_integer_dot_product,
                 memory_properties: mem_props,
                 min_imported_host_pointer_alignment: 4096,
                 total_device_local_bytes: total_device_local,
                 heap_budget_bytes: heap_budget,
                 heap_usage_bytes: heap_usage,
+                timestamp_period_ns: props.limits.timestamp_period,
+                timestamp_valid_bits: queue_props[q_fam as usize].timestamp_valid_bits,
                 ext_memory_host,
             });
 
@@ -854,11 +1120,12 @@ impl DualGpuVulkanContext {
             dgpu: dgpu_opt,
             igpu: igpu_opt,
             instance_holder,
+            entry,
         })
     }
 
     pub fn entry(&self) -> &'static Entry {
-        get_vulkan_entry().expect("Vulkan entry initialized")
+        self.entry
     }
 
     pub fn instance(&self) -> &ash::Instance {
@@ -1059,7 +1326,9 @@ impl VramHotExpertArena {
         // using staging DMA transfers so that we preserve the 214 MB PCIe BAR1 host-visible
         // DEVICE_LOCAL aperture for small per-token boundary buffers (x_buf, logits_buf, trace_ids_buf)
         // and guarantee 100% dedicated GDDR6 bandwidth (192 GB/s) without PCIe spillover.
-        let alloc_res = if device.supports_rebar && actual_cap <= 512 * 1024 * 1024 {
+        let is_uma_igpu = device.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+        let alloc_res = if device.supports_rebar && (is_uma_igpu || actual_cap <= 512 * 1024 * 1024)
+        {
             device.allocate_device_local_buffer(actual_cap as u64, true)
         } else {
             Err("Large arena uses pure DEVICE_LOCAL + staging".to_string())
@@ -1212,22 +1481,9 @@ impl VramHotExpertArena {
                     .end_command_buffer(cmd)
                     .map_err(|e| format!("end staging cmd buffer failed: {}", e))?;
 
-                let cmds = [cmd];
-                let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-                self.device
-                    .device
-                    .queue_submit(self.device.compute_queue, &[submit], fence)
-                    .map_err(|e| format!("submit staging copy failed: {}", e))?;
-
-                self.device
-                    .device
-                    .wait_for_fences(&[fence], true, u64::MAX)
-                    .map_err(|e| format!("wait staging fence failed: {}", e))?;
-
-                self.device
-                    .device
-                    .reset_fences(&[fence])
-                    .map_err(|e| format!("reset staging fence failed: {}", e))?;
+                // SAFETY: `cmd` is recorded and `fence` belongs to `self.device`;
+                // `submit_and_wait` serializes access to `compute_queue`.
+                self.device.submit_and_wait(cmd, fence, u64::MAX)?;
             }
             Ok(())
         } else {
@@ -1285,27 +1541,27 @@ impl VramHotExpertArena {
                     .device
                     .cmd_copy_buffer(cmd, self.buffer, s_buf, &[copy_region]);
 
+                let post_copy = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                self.device.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[post_copy],
+                    &[],
+                    &[],
+                );
+
                 self.device
                     .device
                     .end_command_buffer(cmd)
                     .map_err(|e| format!("end staging cmd buffer failed: {}", e))?;
 
-                let cmds = [cmd];
-                let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-                self.device
-                    .device
-                    .queue_submit(self.device.compute_queue, &[submit], fence)
-                    .map_err(|e| format!("submit staging copy failed: {}", e))?;
-
-                self.device
-                    .device
-                    .wait_for_fences(&[fence], true, u64::MAX)
-                    .map_err(|e| format!("wait staging fence failed: {}", e))?;
-
-                self.device
-                    .device
-                    .reset_fences(&[fence])
-                    .map_err(|e| format!("reset staging fence failed: {}", e))?;
+                // SAFETY: `cmd` is recorded and `fence` belongs to `self.device`;
+                // `submit_and_wait` serializes access to `compute_queue`.
+                self.device.submit_and_wait(cmd, fence, u64::MAX)?;
 
                 std::ptr::copy_nonoverlapping(s_ptr, out.as_mut_ptr(), out.len());
             }

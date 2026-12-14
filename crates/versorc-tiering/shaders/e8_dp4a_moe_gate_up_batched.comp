@@ -1,0 +1,184 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#ifndef USE_DP4A
+#define USE_DP4A 1
+#endif
+#if USE_DP4A
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_integer_dot_product : enable
+#endif
+
+// ============================================================================
+// VERSORC VULKAN GOSSET E8-DP4A (2.25 BPW): HARDWARE DP4A MOE GATE+UP
+// License: Apache-2.0
+//
+// Exact GPU mirror of `versorc_math::E8Dp4aPair128` (`36 B / 128 weights` =
+// `9 x u32` = `2.2500 bpw`, -47.1% smaller than Clifford4-DP4A):
+//   - Unpacks 16 Conway-Sloane E8 lattice codes per u32 into four i8x4 words
+//     in {-3, -1, +1, +3} via zero-LUT, zero-carry SWAR + `dotPacked4x8EXT`!
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint n_ff;
+    uint top_k;
+    uint quant_type;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ArenaWeights {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) readonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 3) writeonly buffer GateOutput {
+    float gate_out[];
+};
+
+layout(std430, binding = 4) writeonly buffer UpOutput {
+    float up_out[];
+};
+
+#if USE_DP4A
+shared int s_x_q8[16][32];
+shared float s_x_scale[32];
+#else
+shared vec4 s_x[16][32];
+#endif
+shared float s_fallback[4][32];
+
+#if USE_DP4A
+int unpack_e8_i8x4(uint v, uint sh) {
+    uint u = (v >> sh) & 0x03030303u;
+    return int(((u << 1u) + 0x7D7D7D7Du) ^ 0x80808080u);
+}
+#else
+vec4 decode_e8_f32(uint v, uint sh) {
+    uint u = (v >> sh) & 0x03030303u;
+    return vec4(
+        float(int((u & 0x3u) * 2u) - 3),
+        float(int(((u >> 8u) & 0x3u) * 2u) - 3),
+        float(int(((u >> 16u) & 0x3u) * 2u) - 3),
+        float(int(((u >> 24u) & 0x3u) * 2u) - 3)
+    );
+}
+#endif
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + b;
+
+    uint tok_idx = gl_WorkGroupID.y / pc.top_k;
+    uint k = gl_WorkGroupID.y % pc.top_k;
+    uint is_up = gl_WorkGroupID.z;
+
+    uvec4 exp_info = active_experts[tok_idx * pc.top_k + k];
+    if (exp_info.x == 0xFFFFFFFFu) {
+        return;
+    }
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+    uint n_pairs = n_blocks >> 1u;
+    uint x_tok_base = tok_idx * n_vec4;
+
+#if USE_DP4A
+    uint q_blk = linear_tid >> 2u;
+    uint sub4 = linear_tid & 3u;
+    if (q_blk < n_blocks) {
+        uint vbase = x_tok_base + q_blk * 16u + sub4 * 4u;
+        vec4 v0 = x_vec4[vbase + 0u];
+        vec4 v1 = x_vec4[vbase + 1u];
+        vec4 v2 = x_vec4[vbase + 2u];
+        vec4 v3 = x_vec4[vbase + 3u];
+        vec4 mv = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+        float m = max(max(mv.x, mv.y), max(mv.z, mv.w));
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        float inv_m = (m > 1e-12) ? (1.0 / m) : 0.0;
+        s_x_q8[sub4 * 4u + 0u][q_blk] = int(packSnorm4x8(v0 * inv_m));
+        s_x_q8[sub4 * 4u + 1u][q_blk] = int(packSnorm4x8(v1 * inv_m));
+        s_x_q8[sub4 * 4u + 2u][q_blk] = int(packSnorm4x8(v2 * inv_m));
+        s_x_q8[sub4 * 4u + 3u][q_blk] = int(packSnorm4x8(v3 * inv_m));
+        if (sub4 == 0u) {
+            s_x_scale[q_blk] = m * (1.0 / 127.0);
+        }
+    }
+#else
+    for (uint i = linear_tid; i < n_vec4; i += 128u) {
+        s_x[i & 15u][i >> 4u] = x_vec4[x_tok_base + i];
+    }
+#endif
+    barrier();
+
+    uint weights_offset_u32 = (is_up == 0u) ? exp_info.x : exp_info.y;
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    float block_dot = 0.0;
+
+    if (row_idx < pc.n_ff && b < n_blocks) {
+        uint pair_idx = b >> 1u;
+        uint is_hi = b & 1u;
+        uint pair_base = weights_offset_u32 + row_idx * (n_pairs * 9u) + pair_idx * 9u;
+        vec2 sp = unpackHalf2x16(weights_u32[pair_base]);
+        float w_scale = (is_hi == 0u) ? sp.x : sp.y;
+        uint grp_base = pair_base + 1u + is_hi * 4u;
+
+#if USE_DP4A
+        int acc_i = 0;
+        for (uint j = 0u; j < 4u; j++) {
+            uint v = weights_u32[grp_base + j];
+            acc_i += dotPacked4x8EXT(unpack_e8_i8x4(v, 0u), s_x_q8[j * 4u + 0u][b]);
+            acc_i += dotPacked4x8EXT(unpack_e8_i8x4(v, 2u), s_x_q8[j * 4u + 1u][b]);
+            acc_i += dotPacked4x8EXT(unpack_e8_i8x4(v, 4u), s_x_q8[j * 4u + 2u][b]);
+            acc_i += dotPacked4x8EXT(unpack_e8_i8x4(v, 6u), s_x_q8[j * 4u + 3u][b]);
+        }
+        block_dot = float(acc_i) * (w_scale * s_x_scale[b]);
+#else
+        float acc_f = 0.0;
+        for (uint j = 0u; j < 4u; j++) {
+            uint v = weights_u32[grp_base + j];
+            acc_f += dot(decode_e8_f32(v, 0u), s_x[j * 4u + 0u][b]);
+            acc_f += dot(decode_e8_f32(v, 2u), s_x[j * 4u + 1u][b]);
+            acc_f += dot(decode_e8_f32(v, 4u), s_x[j * 4u + 2u][b]);
+            acc_f += dot(decode_e8_f32(v, 6u), s_x[j * 4u + 3u][b]);
+        }
+        block_dot = acc_f * w_scale;
+#endif
+    }
+
+    uint out_idx = (tok_idx * pc.top_k + k) * pc.n_ff + row_idx;
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(block_dot);
+        if (b == 0u && row_idx < pc.n_ff) {
+            if (is_up == 0u) {
+                gate_out[out_idx] = total_dot;
+            } else {
+                up_out[out_idx] = total_dot;
+            }
+        }
+    } else {
+        s_fallback[warp_y][b] = block_dot;
+        barrier();
+        if (b == 0u && row_idx < pc.n_ff) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < n_blocks; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            if (is_up == 0u) {
+                gate_out[out_idx] = total_dot;
+            } else {
+                up_out[out_idx] = total_dot;
+            }
+        }
+    }
+}

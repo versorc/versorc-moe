@@ -1133,6 +1133,89 @@ impl PhysicalTierStore {
         None
     }
 
+    /// Atomically swaps a cold VRAM-resident expert (`evict_id`) out to mmap-backed DRAM and
+    /// uploads a hotter expert (`promote_id`, `promote_bytes`) into its physical Tier 0 VRAM slot.
+    /// Used by Strata Engine v2 Online Zipf Hot-Expert Promotion.
+    pub fn swap_vram_slot(
+        &self,
+        evict_id: BlockId,
+        promote_id: BlockId,
+        promote_bytes: &[u8],
+    ) -> Result<u32, String> {
+        let vram = self
+            .vram_arena
+            .as_ref()
+            .ok_or_else(|| "swap_vram_slot requires an active VRAM arena".to_string())?;
+        let slot_idx = {
+            self.vram_slots
+                .read()
+                .get(&evict_id)
+                .copied()
+                .ok_or_else(|| format!("evict_id {:?} is not in Tier 0 VRAM", evict_id))?
+        };
+        vram.write_slot(slot_idx as usize, promote_bytes)?;
+
+        let evict_nvme_off = self.nvme_offsets.read().get(&evict_id).copied().unwrap_or(0);
+        let evict_len = self
+            .descriptors
+            .read()
+            .get(&evict_id)
+            .map(|d| d.total_bytes() as usize)
+            .unwrap_or(promote_bytes.len());
+
+        {
+            let mut vs = self.vram_slots.write();
+            vs.remove(&evict_id);
+            vs.insert(promote_id, slot_idx);
+        }
+        {
+            let mut sec = self.secondary_store.write();
+            sec.insert(
+                evict_id,
+                PhysicalLocation::DramMmap {
+                    offset: evict_nvme_off,
+                    len: evict_len,
+                },
+            );
+            sec.insert(
+                promote_id,
+                PhysicalLocation::VramSlot {
+                    slot_idx,
+                    len: promote_bytes.len(),
+                },
+            );
+        }
+
+        let word_off = ((slot_idx as usize * vram.slot_size_bytes) / 4) as u32;
+        Ok(word_off)
+    }
+
+    /// Reads the raw resident bytes of a Tier 0 VRAM expert directly via DMA staging (zero disk/mmap I/O).
+    /// Returns the number of bytes written into `out`.
+    pub fn read_vram_slot(&self, id: BlockId, out: &mut [u8]) -> Result<usize, String> {
+        let vram = self
+            .vram_arena
+            .as_ref()
+            .ok_or_else(|| "read_vram_slot requires an active VRAM arena".to_string())?;
+        let slot_idx = {
+            self.vram_slots
+                .read()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| format!("block {:?} is not in Tier 0 VRAM", id))?
+        };
+        let len = self
+            .descriptors
+            .read()
+            .get(&id)
+            .map(|d| d.total_bytes() as usize)
+            .unwrap_or(vram.slot_size_bytes)
+            .min(out.len())
+            .min(vram.slot_size_bytes);
+        vram.read_slot(slot_idx as usize, &mut out[..len])?;
+        Ok(len)
+    }
+
     /// Explicitly forces eviction of a resident block from Tier 1 (DRAM) into Tier 2 (LZ4 compressed RAM).
     pub fn force_evict_to_zram(&self, id: BlockId) -> Result<(), String> {
         let raw_bytes_vec: Option<Vec<u8>> =

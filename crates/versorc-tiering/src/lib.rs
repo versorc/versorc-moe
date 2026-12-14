@@ -7,6 +7,7 @@ pub mod cache_topo;
 pub mod compiler_router;
 pub mod cooling;
 pub mod id;
+pub mod igpu_cold_moe;
 pub mod quota;
 pub mod slot_pool;
 pub mod store;
@@ -20,7 +21,11 @@ pub mod vram_fused_moe;
 pub mod vram_kv_cache;
 pub mod vulkan_dense;
 
-pub use vram_full_model::{FullModelGpuConfig, LayerDenseOffsets, VramFullModelPipeline};
+pub use igpu_cold_moe::{IgpuUmaColdMoeConfig, IgpuUmaColdMoePipeline};
+pub use vram_full_model::{
+    FullModelGpuConfig, KvCacheMode, LayerDenseOffsets, VramFullModelPipeline,
+    SLOT_OFFLOAD_SENTINEL,
+};
 pub use vram_fused_moe::VramFusedMoePipeline;
 
 pub use arena::{

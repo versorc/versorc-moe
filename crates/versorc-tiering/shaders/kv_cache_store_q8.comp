@@ -1,0 +1,89 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// ============================================================================
+// VERSORC VULKAN KV-CACHE PRIMITIVE: SYMMETRIC Q8_0 (68 B / 64 = 8.50 BPW)
+// License: Apache-2.0
+//
+// Exact GPU mirror of `versorc_math::KvQ8Block64` (`17 x u32` per 64 elems):
+//   - word[0]      = floatBitsToUint(scale) where scale = max_abs / 127.0
+//   - word[1..17]  = 16 x packSnorm4x8(v * inv_max) (64 signed i8 values)
+//
+// Cuts KV-Cache VRAM footprint & GDDR6 traffic by 46.9% vs FP16 (cos > 0.9999).
+// Dispatch: (kv_dim / 64, batch_size, 1) with local_size = (16, 2, 1):
+//   - row y=0 packs 64 K elements (16 lanes x vec4 = 64 elems!)
+//   - row y=1 packs 64 V elements (16 lanes x vec4 = 64 elems!)
+// ============================================================================
+
+layout(local_size_x = 16, local_size_y = 2, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;
+    uint kv_dim;
+    uint max_seq_len;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InK {
+    vec4 in_k4[];
+};
+
+layout(std430, binding = 1) readonly buffer InV {
+    vec4 in_v4[];
+};
+
+layout(std430, binding = 2) writeonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 3) readonly buffer PosBuf {
+    uint cur_pos[];
+};
+
+shared float s_max[2][16];
+
+void main() {
+    uint blk = gl_WorkGroupID.x;      // 0 .. (kv_dim / 64) - 1
+    uint tok_idx = gl_WorkGroupID.y;  // 0 .. batch_size - 1
+    uint lane = gl_LocalInvocationID.x; // 0 .. 15 (each handles 1 vec4 = 4 floats)
+    uint is_v = gl_LocalInvocationID.y; // 0 = K, 1 = V
+
+    uint n_blocks = pc.kv_dim / 64u;
+    if (blk >= n_blocks) {
+        return;
+    }
+
+    uint base_pos = (pc.pos == 0xFFFFFFFFu) ? cur_pos[0] : pc.pos;
+    uint pos_t = base_pos + tok_idx;
+    uint in_vec4_base = tok_idx * (pc.kv_dim / 4u) + blk * 16u + lane;
+    vec4 v = (is_v == 0u) ? in_k4[in_vec4_base] : in_v4[in_vec4_base];
+
+    vec4 av = abs(v);
+    float m = max(max(av.x, av.y), max(av.z, av.w));
+    s_max[is_v][lane] = m;
+    barrier();
+
+    if (lane < 8u) s_max[is_v][lane] = max(s_max[is_v][lane], s_max[is_v][lane + 8u]);
+    barrier();
+    if (lane < 4u) s_max[is_v][lane] = max(s_max[is_v][lane], s_max[is_v][lane + 4u]);
+    barrier();
+    if (lane < 2u) s_max[is_v][lane] = max(s_max[is_v][lane], s_max[is_v][lane + 2u]);
+    barrier();
+    float max_abs = max(s_max[is_v][0], s_max[is_v][1]);
+
+    float scale = max_abs * (1.0 / 127.0);
+    float inv_m = (max_abs > 1e-12) ? (1.0 / max_abs) : 0.0;
+    uint packed_i8x4 = packSnorm4x8(clamp(v * inv_m, vec4(-1.0), vec4(1.0)));
+
+    uint kv_u32_dim = n_blocks * 17u;
+    uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+    uint half_stride = (is_v == 0u) ? 0u : (pc.max_seq_len * kv_u32_dim);
+    uint dst_base = pc.layer_idx * layer_u32_stride + half_stride + pos_t * kv_u32_dim + blk * 17u;
+
+    if (lane == 0u) {
+        kv_u32[dst_base] = floatBitsToUint(scale);
+    }
+    kv_u32[dst_base + 1u + lane] = packed_i8x4;
+}

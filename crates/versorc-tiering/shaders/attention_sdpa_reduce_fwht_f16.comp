@@ -1,0 +1,176 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// ============================================================================
+// VERSORC VULKAN CLIFFORD3 PRIMITIVE: FUSED SPLIT-K REDUCE + WARP-SHUFFLE FWHT
+// License: Apache-2.0
+//
+// Merges the `num_splits` partial Online Softmax states emitted by Pass 1
+// (`attention_sdpa_splitk_f16.comp`) across one complete FWHT block of heads,
+// applies static Rademacher signs, runs 1-barrier Wave32 warp-shuffle FWHT,
+// and writes directly to `ctx_rot`.
+//
+// Dispatch: (q_dim / block_size, 1, 1) | Requires block_size <= 2048
+// and (block_size % head_dim) == 0 and (q_dim % block_size) == 0.
+// ============================================================================
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint nh;
+    uint head_dim;
+    uint num_splits;
+    uint block_size;
+    uint mask_offset_u32;
+    float norm_factor;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+layout(std430, binding = 0) readonly buffer PartialIn {
+    vec4 partial_vec4[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutCtxRot {
+    float ctx_rot[];
+};
+
+layout(std430, binding = 2) readonly buffer RademacherMask {
+    uint rademacher_bits[];
+};
+
+shared float s_data[2048];
+
+float fwht32_warp(float v, uint lane) {
+    float p;
+    p = subgroupShuffleXor(v, 1u);  v = ((lane & 1u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 2u);  v = ((lane & 2u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 4u);  v = ((lane & 4u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 8u);  v = ((lane & 8u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 16u); v = ((lane & 16u) == 0u) ? (v + p) : (p - v);
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint hd_vec4 = pc.head_dim / 4u;
+    uint block_vec4 = pc.block_size / 4u;
+    uint heads_per_block = pc.block_size / pc.head_dim;
+    uint block_head_base = gl_WorkGroupID.x * heads_per_block;
+    uint block_elem_base = gl_WorkGroupID.x * pc.block_size;
+    uint slot_vec4_stride = hd_vec4 + 1u;
+    uint scale_bits = floatBitsToUint(pc.norm_factor);
+
+    // 1. Reduce all vec4 lanes across the heads in this FWHT block
+    for (uint v = tid; v < block_vec4; v += 128u) {
+        uint h_local = v / hd_vec4;
+        uint lane_v = v % hd_vec4;
+        uint head_idx = block_head_base + h_local;
+        uint head_base = head_idx * pc.num_splits * slot_vec4_stride;
+
+        float m_global = -1e30;
+        for (uint s = 0u; s < pc.num_splits; s++) {
+            vec4 meta = partial_vec4[head_base + s * slot_vec4_stride];
+            if (meta.y > 0.0) {
+                m_global = max(m_global, meta.x);
+            }
+        }
+
+        float d_global = 0.0;
+        vec4 acc_global = vec4(0.0);
+        for (uint s = 0u; s < pc.num_splits; s++) {
+            uint sb = head_base + s * slot_vec4_stride;
+            vec4 meta = partial_vec4[sb];
+            if (meta.y > 0.0) {
+                float factor = exp(meta.x - m_global);
+                d_global += meta.y * factor;
+                acc_global += partial_vec4[sb + 1u + lane_v] * factor;
+            }
+        }
+
+        float inv_d = (d_global > 0.0) ? (1.0 / d_global) : 0.0;
+        vec4 out_v = acc_global * inv_d;
+
+        uint local_base = v * 4u;
+        uint g_base = block_elem_base + local_base;
+        uint word = rademacher_bits[pc.mask_offset_u32 + (g_base >> 5u)];
+        uint bit0 = g_base & 31u;
+        s_data[local_base + 0u] = out_v.x * uintBitsToFloat(scale_bits ^ (((word >> (bit0 + 0u)) & 1u) << 31u));
+        s_data[local_base + 1u] = out_v.y * uintBitsToFloat(scale_bits ^ (((word >> (bit0 + 1u)) & 1u) << 31u));
+        s_data[local_base + 2u] = out_v.z * uintBitsToFloat(scale_bits ^ (((word >> (bit0 + 2u)) & 1u) << 31u));
+        s_data[local_base + 3u] = out_v.w * uintBitsToFloat(scale_bits ^ (((word >> (bit0 + 3u)) & 1u) << 31u));
+    }
+    barrier();
+
+    // 2. Fast 1-barrier Wave32 warp-shuffle FWHT for block_size == 256
+    if (gl_SubgroupSize == 32u && pc.block_size == 256u) {
+        uint warp = tid >> 5u;
+        uint lane = tid & 31u;
+        float v0 = fwht32_warp(s_data[warp * 64u + lane], lane);
+        float v1 = fwht32_warp(s_data[warp * 64u + 32u + lane], lane);
+        s_data[warp * 64u + lane]       = v0 + v1;
+        s_data[warp * 64u + 32u + lane] = v0 - v1;
+        barrier();
+
+        uint j64 = tid & 63u;
+        uint hi_pair = tid >> 6u;
+        float x0 = s_data[0u   + j64];
+        float x1 = s_data[64u  + j64];
+        float x2 = s_data[128u + j64];
+        float x3 = s_data[192u + j64];
+        float t0 = x0 + x1;
+        float t1 = x0 - x1;
+        float t2 = x2 + x3;
+        float t3 = x2 - x3;
+        if (hi_pair == 0u) {
+            ctx_rot[block_elem_base + 0u   + j64] = t0 + t2;
+            ctx_rot[block_elem_base + 64u  + j64] = t1 + t3;
+        } else {
+            ctx_rot[block_elem_base + 128u + j64] = t0 - t2;
+            ctx_rot[block_elem_base + 192u + j64] = t1 - t3;
+        }
+        return;
+    }
+
+    // 3. General Wave32 (h=1..16 in registers) + shared stages (h>=32) / Wave64 fallback
+    uint half_b = pc.block_size >> 1u;
+    if (gl_SubgroupSize == 32u && pc.block_size >= 32u) {
+        uint lane = tid & 31u;
+        for (uint k = tid; k < pc.block_size; k += 128u) {
+            s_data[k] = fwht32_warp(s_data[k], lane);
+        }
+        barrier();
+        for (uint h = 32u; h < pc.block_size; h <<= 1u) {
+            for (uint p = tid; p < half_b; p += 128u) {
+                uint j = p & (h - 1u);
+                uint i = (p - j) << 1u;
+                uint i0 = i + j;
+                uint i1 = i0 + h;
+                float u = s_data[i0];
+                float v = s_data[i1];
+                s_data[i0] = u + v;
+                s_data[i1] = u - v;
+            }
+            barrier();
+        }
+    } else {
+        for (uint h = 1u; h < pc.block_size; h <<= 1u) {
+            for (uint p = tid; p < half_b; p += 128u) {
+                uint j = p & (h - 1u);
+                uint i = (p - j) << 1u;
+                uint i0 = i + j;
+                uint i1 = i0 + h;
+                float u = s_data[i0];
+                float v = s_data[i1];
+                s_data[i0] = u + v;
+                s_data[i1] = u - v;
+            }
+            barrier();
+        }
+    }
+
+    for (uint k = tid; k < pc.block_size; k += 128u) {
+        ctx_rot[block_elem_base + k] = s_data[k];
+    }
+}

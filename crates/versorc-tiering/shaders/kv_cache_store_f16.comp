@@ -28,15 +28,23 @@ layout(std430, binding = 2) writeonly buffer KvCache {
     uint kv_u32[];
 };
 
+layout(std430, binding = 3) readonly buffer PosBuf {
+    uint cur_pos[];
+};
+
 void main() {
     uint tid = gl_GlobalInvocationID.x;
+    uint tok_idx = gl_WorkGroupID.y;
     uint kv_u32_dim = pc.kv_dim / 2u;
     if (tid < kv_u32_dim) {
+        uint base_pos = (pc.pos == 0xFFFFFFFFu) ? cur_pos[0] : pc.pos;
+        uint pos_t = base_pos + tok_idx;
+        uint in_base = tok_idx * kv_u32_dim;
         uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
-        uint k_base = pc.layer_idx * layer_u32_stride + pc.pos * kv_u32_dim;
-        uint v_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + pc.pos * kv_u32_dim;
+        uint k_base = pc.layer_idx * layer_u32_stride + pos_t * kv_u32_dim;
+        uint v_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + pos_t * kv_u32_dim;
 
-        kv_u32[k_base + tid] = packHalf2x16(in_k2[tid]);
-        kv_u32[v_base + tid] = packHalf2x16(in_v2[tid]);
+        kv_u32[k_base + tid] = packHalf2x16(in_k2[in_base + tid]);
+        kv_u32[v_base + tid] = packHalf2x16(in_v2[in_base + tid]);
     }
 }

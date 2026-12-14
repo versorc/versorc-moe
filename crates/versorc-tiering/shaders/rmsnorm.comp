@@ -34,11 +34,12 @@ shared float s_inv_rms;
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint tok_base = gl_WorkGroupID.y * pc.d_model;
     float thread_sum = 0.0;
 
     // Strided accumulation of squared values
     for (uint i = tid; i < pc.d_model; i += gl_WorkGroupSize.x) {
-        float val = x_in[i];
+        float val = x_in[tok_base + i];
         thread_sum += val * val;
     }
 
@@ -64,6 +65,6 @@ void main() {
     // Scale and write back
     float inv = s_inv_rms;
     for (uint i = tid; i < pc.d_model; i += gl_WorkGroupSize.x) {
-        y_out[i] = x_in[i] * inv * gamma[pc.gamma_offset_f32 + i];
+        y_out[tok_base + i] = x_in[tok_base + i] * inv * gamma[pc.gamma_offset_f32 + i];
     }
 }

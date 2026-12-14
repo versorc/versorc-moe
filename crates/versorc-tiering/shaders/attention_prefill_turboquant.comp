@@ -1,0 +1,297 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// ============================================================================
+// VERSORC VULKAN GEOMETRIC PREFILL: TURBOQUANT64 FLASHATTENTION-2 (Br=16, Bc=32)
+// License: Apache-2.0
+//
+// Exploits Clifford Versor Isometry (`H^T H = I` & linearity of `H`) inside a
+// Q-tiled FlashAttention-2 kernel (16 query slots per workgroup, Bc = 32 rows
+// cached in only 4.6 KB shared memory):
+//   - Rotates each warp's 2 query slots (`s0`, `s1`) ONCE at shader entry.
+//   - Unpacks each shared-memory `TurboQuantBlock64` (`9 x u32` = `36 B`) ONCE
+//     per K/V tile row and reuses it across BOTH `s0` and `s1` (16x GDDR6 reuse
+//     across the workgroup, 2x decode amortization per warp!).
+//   - Accumulates `acc0`, `acc1` in rotated space and applies ONE single inverse
+//     64-pt FWHT Versor per slot at output!
+//
+// Dispatch: (nkv, ceil((batch_size * (nh / nkv)) / 16), 1) | Supports head_dim = 64, 128.
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint start_pos;
+    uint nh;
+    uint nkv;
+    uint head_dim;
+    uint max_seq_len;
+    float scale;
+    uint batch_size;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InQ {
+    float q_f32[];
+};
+
+layout(std430, binding = 1) readonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutCtx {
+    float ctx_f32[];
+};
+
+shared uint s_k[32][18];
+shared uint s_v[32][18];
+
+const float LOG2E = 1.4426950408889634;
+const float LM_C[4] = float[4](0.2450942, 0.7560070, 1.3439820, 2.1519670);
+
+float rademacher64(uint i) {
+    uint h = (i * 0x9E3779B1u) ^ 0x56455253u;
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+float fwht32_warp(float v, uint lane) {
+    float p;
+    p = subgroupShuffleXor(v, 1u);  v = ((lane & 1u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 2u);  v = ((lane & 2u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 4u);  v = ((lane & 4u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 8u);  v = ((lane & 8u)  == 0u) ? (v + p) : (p - v);
+    p = subgroupShuffleXor(v, 16u); v = ((lane & 16u) == 0u) ? (v + p) : (p - v);
+    return v;
+}
+
+void fwht64_fwd(inout float a, inout float b, uint lane) {
+    a *= rademacher64(lane);
+    b *= rademacher64(lane + 32u);
+    a = fwht32_warp(a, lane);
+    b = fwht32_warp(b, lane);
+    float a_new = (a + b) * 0.125;
+    float b_new = (a - b) * 0.125;
+    a = a_new;
+    b = b_new;
+}
+
+void fwht64_inv(inout float a, inout float b, uint lane) {
+    float a1 = a + b;
+    float b1 = a - b;
+    a = fwht32_warp(a1, lane) * 0.125 * rademacher64(lane);
+    b = fwht32_warp(b1, lane) * 0.125 * rademacher64(lane + 32u);
+}
+
+float warp_dot_sum32(float v) {
+    if (gl_SubgroupSize == 64u) {
+        float half0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? v : 0.0);
+        float half1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? v : 0.0);
+        return (gl_SubgroupInvocationID < 32u) ? half0 : half1;
+    }
+    return subgroupAdd(v);
+}
+
+void decode_tq64_k(uint row, uint off, uint lane, out float out_a, out float out_b) {
+    vec2 sc = unpackHalf2x16(s_k[row][off + 0u]);
+    uint b0_lo = s_k[row][off + 1u];
+    uint b0_hi = s_k[row][off + 2u];
+    uint b1_lo = s_k[row][off + 3u];
+    uint b1_hi = s_k[row][off + 4u];
+    uint sg_lo = s_k[row][off + 5u];
+    uint sg_hi = s_k[row][off + 6u];
+    uint rs_lo = s_k[row][off + 7u];
+    uint rs_hi = s_k[row][off + 8u];
+
+    uint mag0 = (((b1_lo >> lane) & 1u) << 1u) | ((b0_lo >> lane) & 1u);
+    float u0 = (((sg_lo >> lane) & 1u) != 0u) ? -LM_C[mag0] : LM_C[mag0];
+    float r0 = (((rs_lo >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    out_a = u0 * sc.x + r0 * sc.y;
+
+    uint mag1 = (((b1_hi >> lane) & 1u) << 1u) | ((b0_hi >> lane) & 1u);
+    float u1 = (((sg_hi >> lane) & 1u) != 0u) ? -LM_C[mag1] : LM_C[mag1];
+    float r1 = (((rs_hi >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    out_b = u1 * sc.x + r1 * sc.y;
+}
+
+void decode_tq64_v(uint row, uint off, uint lane, out float out_a, out float out_b) {
+    vec2 sc = unpackHalf2x16(s_v[row][off + 0u]);
+    uint b0_lo = s_v[row][off + 1u];
+    uint b0_hi = s_v[row][off + 2u];
+    uint b1_lo = s_v[row][off + 3u];
+    uint b1_hi = s_v[row][off + 4u];
+    uint sg_lo = s_v[row][off + 5u];
+    uint sg_hi = s_v[row][off + 6u];
+    uint rs_lo = s_v[row][off + 7u];
+    uint rs_hi = s_v[row][off + 8u];
+
+    uint mag0 = (((b1_lo >> lane) & 1u) << 1u) | ((b0_lo >> lane) & 1u);
+    float u0 = (((sg_lo >> lane) & 1u) != 0u) ? -LM_C[mag0] : LM_C[mag0];
+    float r0 = (((rs_lo >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    out_a = u0 * sc.x + r0 * sc.y;
+
+    uint mag1 = (((b1_hi >> lane) & 1u) << 1u) | ((b0_hi >> lane) & 1u);
+    float u1 = (((sg_hi >> lane) & 1u) != 0u) ? -LM_C[mag1] : LM_C[mag1];
+    float r1 = (((rs_hi >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    out_b = u1 * sc.x + r1 * sc.y;
+}
+
+void main() {
+    uint kv_head_idx = gl_WorkGroupID.x;
+    uint heads_per_kv = pc.nh / pc.nkv;
+    uint total_slots = pc.batch_size * heads_per_kv;
+    uint slot_tile_base = gl_WorkGroupID.y * 16u;
+    if (kv_head_idx >= pc.nkv || slot_tile_base >= total_slots) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint hd_blocks = pc.head_dim / 64u; // 1 (hd=64) or 2 (hd=128)
+    uint row_u32 = hd_blocks * 9u;      // 9 or 18
+    uint kv_u32_dim = pc.nkv * row_u32;
+    uint kvh_u32_offset = kv_head_idx * row_u32;
+
+    uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+    uint k_layer_base = pc.layer_idx * layer_u32_stride + kvh_u32_offset;
+    uint v_layer_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + kvh_u32_offset;
+
+    uint last_slot = min(total_slots - 1u, slot_tile_base + 15u);
+    uint max_pos_tile = pc.start_pos + (last_slot / heads_per_kv);
+    float q_scale_log2 = pc.scale * LOG2E;
+
+    uint s0 = slot_tile_base + warp_y * 2u;
+    uint s1 = s0 + 1u;
+    uint tok0 = s0 / heads_per_kv;
+    uint g0   = s0 - tok0 * heads_per_kv;
+    uint h0   = kv_head_idx * heads_per_kv + g0;
+    uint pos0 = pc.start_pos + tok0;
+
+    uint tok1 = s1 / heads_per_kv;
+    uint g1   = s1 - tok1 * heads_per_kv;
+    uint h1   = kv_head_idx * heads_per_kv + g1;
+    uint pos1 = pc.start_pos + tok1;
+
+    uint q0_base = (tok0 * pc.nh + h0) * pc.head_dim;
+    uint q1_base = (tok1 * pc.nh + h1) * pc.head_dim;
+
+    // Load & rotate Q for both slots ONCE in registers
+    float q0_0a = (s0 < total_slots) ? (q_f32[q0_base + lane] * q_scale_log2) : 0.0;
+    float q0_0b = (s0 < total_slots) ? (q_f32[q0_base + 32u + lane] * q_scale_log2) : 0.0;
+    fwht64_fwd(q0_0a, q0_0b, lane);
+    float q0_1a = 0.0, q0_1b = 0.0;
+    if (hd_blocks == 2u) {
+        q0_1a = (s0 < total_slots) ? (q_f32[q0_base + 64u + lane] * q_scale_log2) : 0.0;
+        q0_1b = (s0 < total_slots) ? (q_f32[q0_base + 96u + lane] * q_scale_log2) : 0.0;
+        fwht64_fwd(q0_1a, q0_1b, lane);
+    }
+
+    float q1_0a = (s1 < total_slots) ? (q_f32[q1_base + lane] * q_scale_log2) : 0.0;
+    float q1_0b = (s1 < total_slots) ? (q_f32[q1_base + 32u + lane] * q_scale_log2) : 0.0;
+    fwht64_fwd(q1_0a, q1_0b, lane);
+    float q1_1a = 0.0, q1_1b = 0.0;
+    if (hd_blocks == 2u) {
+        q1_1a = (s1 < total_slots) ? (q_f32[q1_base + 64u + lane] * q_scale_log2) : 0.0;
+        q1_1b = (s1 < total_slots) ? (q_f32[q1_base + 96u + lane] * q_scale_log2) : 0.0;
+        fwht64_fwd(q1_1a, q1_1b, lane);
+    }
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    float m0 = -1e30;
+    float m1 = -1e30;
+    float d0 = 0.0;
+    float d1 = 0.0;
+
+    for (uint t_base = 0u; t_base <= max_pos_tile; t_base += 32u) {
+        uint kv_len = min(32u, max_pos_tile - t_base + 1u);
+
+        for (uint dt = warp_y; dt < kv_len; dt += 8u) {
+            uint t = t_base + dt;
+            if (lane < row_u32) {
+                s_k[dt][lane] = kv_u32[k_layer_base + t * kv_u32_dim + lane];
+                s_v[dt][lane] = kv_u32[v_layer_base + t * kv_u32_dim + lane];
+            }
+        }
+        barrier();
+
+        for (uint dt = 0u; dt < kv_len; dt++) {
+            uint t = t_base + dt;
+            float k0a, k0b;
+            decode_tq64_k(dt, 0u, lane, k0a, k0b);
+            float p0 = q0_0a * k0a + q0_0b * k0b;
+            float p1 = q1_0a * k0a + q1_0b * k0b;
+            if (hd_blocks == 2u) {
+                float k1a, k1b;
+                decode_tq64_k(dt, 9u, lane, k1a, k1b);
+                p0 += q0_1a * k1a + q0_1b * k1b;
+                p1 += q1_1a * k1a + q1_1b * k1b;
+            }
+            float st0 = warp_dot_sum32(p0);
+            float st1 = warp_dot_sum32(p1);
+
+            bool active0 = (s0 < total_slots && t <= pos0);
+            bool active1 = (s1 < total_slots && t <= pos1);
+            if (active0 || active1) {
+                float v0a, v0b;
+                decode_tq64_v(dt, 0u, lane, v0a, v0b);
+                float v1a = 0.0, v1b = 0.0;
+                if (hd_blocks == 2u) {
+                    decode_tq64_v(dt, 9u, lane, v1a, v1b);
+                }
+                vec4 v_rot = vec4(v0a, v0b, v1a, v1b);
+
+                if (active0) {
+                    float mp = m0;
+                    m0 = max(mp, st0);
+                    float sp = exp2(mp - m0);
+                    float w = exp2(st0 - m0);
+                    d0 = d0 * sp + w;
+                    acc0 = acc0 * sp + w * v_rot;
+                }
+                if (active1) {
+                    float mp = m1;
+                    m1 = max(mp, st1);
+                    float sp = exp2(mp - m1);
+                    float w = exp2(st1 - m1);
+                    d1 = d1 * sp + w;
+                    acc1 = acc1 * sp + w * v_rot;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (s0 < total_slots) {
+        float inv0 = (d0 > 0.0) ? (1.0 / d0) : 0.0;
+        acc0 *= inv0;
+        float o0a = acc0.x, o0b = acc0.y;
+        fwht64_inv(o0a, o0b, lane);
+        ctx_f32[q0_base + lane] = o0a;
+        ctx_f32[q0_base + 32u + lane] = o0b;
+        if (hd_blocks == 2u) {
+            float o1a = acc0.z, o1b = acc0.w;
+            fwht64_inv(o1a, o1b, lane);
+            ctx_f32[q0_base + 64u + lane] = o1a;
+            ctx_f32[q0_base + 96u + lane] = o1b;
+        }
+    }
+    if (s1 < total_slots) {
+        float inv1 = (d1 > 0.0) ? (1.0 / d1) : 0.0;
+        acc1 *= inv1;
+        float o0a = acc1.x, o0b = acc1.y;
+        fwht64_inv(o0a, o0b, lane);
+        ctx_f32[q1_base + lane] = o0a;
+        ctx_f32[q1_base + 32u + lane] = o0b;
+        if (hd_blocks == 2u) {
+            float o1a = acc1.z, o1b = acc1.w;
+            fwht64_inv(o1a, o1b, lane);
+            ctx_f32[q1_base + 64u + lane] = o1a;
+            ctx_f32[q1_base + 96u + lane] = o1b;
+        }
+    }
+}

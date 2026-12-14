@@ -34,10 +34,11 @@ void main() {
 
     uint h = gid / half_dim;
     uint i = gid % half_dim;
-    uint base = h * pc.head_dim;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint base = (tok_idx * pc.n_heads + h) * pc.head_dim;
 
     float inv_freq = 1.0 / pow(pc.rope_theta, float(2 * i) / float(pc.head_dim));
-    float theta = float(pc.pos) * inv_freq;
+    float theta = float(pc.pos + tok_idx) * inv_freq;
     float c = cos(theta);
     float s = sin(theta);
 

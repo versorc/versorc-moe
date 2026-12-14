@@ -51,11 +51,13 @@ shared float s_probs[128];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint tok_idx = gl_WorkGroupID.y;
     uint d_vec4 = pc.d_model / 4u;
+    uint x_tok_base = tok_idx * d_vec4;
 
     // 1. Cooperative preload of normalized input vector x into L1 shared memory
     for (uint i = tid; i < d_vec4; i += 256u) {
-        s_x[i] = x_vec4[i];
+        s_x[i] = x_vec4[x_tok_base + i];
     }
     barrier();
 
@@ -146,16 +148,23 @@ void main() {
 
         uint trace_base = pc.layer_idx * pc.top_k;
         uint slot_table_base = pc.layer_idx * pc.n_experts;
+        uint active_base = tok_idx * pc.top_k;
 
         for (uint k = 0u; k < pc.top_k; k++) {
             uint e = chosen_idx[k];
             float w = chosen_prob[k] * norm_factor;
             uint g_off = slot_u32_offsets[slot_table_base + e];
-            uint u_off = g_off + pc.gate_u32_len;
-            uint d_off = u_off + pc.up_u32_len;
-
-            active_experts[k] = uvec4(g_off, u_off, d_off, floatBitsToUint(w));
-            trace_ids[trace_base + k] = e;
+            if (g_off == 0xFFFFFFFFu) {
+                // Offloaded expert sentinel: .x/.z = 0xFFFFFFFFu, .y = expert_id, .w = routing weight
+                active_experts[active_base + k] = uvec4(0xFFFFFFFFu, e, 0xFFFFFFFFu, floatBitsToUint(w));
+            } else {
+                uint u_off = g_off + pc.gate_u32_len;
+                uint d_off = u_off + pc.up_u32_len;
+                active_experts[active_base + k] = uvec4(g_off, u_off, d_off, floatBitsToUint(w));
+            }
+            if (tok_idx == 0u) {
+                trace_ids[trace_base + k] = e;
+            }
         }
     }
 }

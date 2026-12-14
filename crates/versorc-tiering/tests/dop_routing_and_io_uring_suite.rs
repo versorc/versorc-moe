@@ -1,5 +1,5 @@
 //! Empirical verification of DOP Expert Tag Table (SoA) and Linux io_uring asynchronous NVMe streaming.
-//! Strict adherence to RULE[user_global]: zero mock data, real kernel io_uring, real silicon.
+//! Empirical verification of DOP Expert Tag Table (SoA) and real kernel io_uring on physical silicon.
 
 use std::sync::Arc;
 use versorc_tiering::{

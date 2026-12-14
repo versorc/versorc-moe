@@ -1,0 +1,131 @@
+#version 450
+
+// ============================================================================
+// VERSORC VULKAN MOE PREFILL PRIMITIVE: GPU BUCKET-SORT & TILE DESCRIPTOR GEN
+// License: Apache-2.0
+//
+// Groups all (batch_size * top_k) active token-expert assignments by expert ID
+// inside a single 256-thread workgroup with zero CPU-GPU synchronization.
+// Produces:
+//   - `sorted_pairs[]`: permutation of pair_idx = tok_idx * top_k + k grouped by expert
+//   - `tile_descs[]`:   uvec4(g_off, u_off, d_off, (start << 8u) | m_count)
+//   - `tile_meta[0]`:   exact active tile count for grouped MoE GEMM early-exit
+//
+// Dispatch: (1, 1, 1) | Supports n_experts <= 256 and batch_size * top_k <= 2048.
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint batch_size;
+    uint n_experts;
+    uint top_k;
+    uint gate_u32_len;
+    uint up_u32_len;
+    uint tile_m;
+    uint _pad0;
+} pc;
+
+layout(std430, binding = 0) readonly buffer ActiveExpertTable {
+    uvec4 active_experts[];
+};
+
+layout(std430, binding = 1) readonly buffer ExpertSlotTable {
+    uint slot_u32_offsets[];
+};
+
+layout(std430, binding = 2) writeonly buffer SortedPairs {
+    uint sorted_pairs[];
+};
+
+layout(std430, binding = 3) writeonly buffer TileDescriptors {
+    uvec4 tile_descs[];
+};
+
+layout(std430, binding = 4) writeonly buffer TileMeta {
+    uint tile_meta[];
+};
+
+shared uint s_slot[256];
+shared uint s_count[256];
+shared uint s_offset[256];
+shared uint s_cursor[256];
+shared uint s_tile_off[256];
+
+uint find_expert_id(uint g_off) {
+    for (uint e = 0u; e < pc.n_experts; e++) {
+        if (s_slot[e] == g_off) {
+            return e;
+        }
+    }
+    return 0u;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint total_pairs = pc.batch_size * pc.top_k;
+    uint slot_base = pc.layer_idx * pc.n_experts;
+
+    if (tid < pc.n_experts) {
+        s_slot[tid] = slot_u32_offsets[slot_base + tid];
+        s_count[tid] = 0u;
+    }
+    barrier();
+
+    // 1. Histogram of assignments per VRAM-resident expert (skip 0xFFFFFFFFu offloaded slots)
+    for (uint p = tid; p < total_pairs; p += 256u) {
+        uint g_off = active_experts[p].x;
+        if (g_off == 0xFFFFFFFFu) {
+            continue;
+        }
+        uint e = find_expert_id(g_off);
+        atomicAdd(s_count[e], 1u);
+    }
+    barrier();
+
+    // 2. Exclusive prefix sums for pair offsets & tile offsets
+    if (tid == 0u) {
+        uint pair_acc = 0u;
+        uint tile_acc = 0u;
+        uint tm = pc.tile_m;
+        for (uint e = 0u; e < pc.n_experts; e++) {
+            uint c = s_count[e];
+            s_offset[e] = pair_acc;
+            s_cursor[e] = pair_acc;
+            s_tile_off[e] = tile_acc;
+            pair_acc += c;
+            tile_acc += (c + tm - 1u) / tm;
+        }
+        tile_meta[0] = tile_acc;
+    }
+    barrier();
+
+    // 3. Scatter pair indices into expert-contiguous buckets (VRAM-resident only)
+    for (uint p = tid; p < total_pairs; p += 256u) {
+        uint g_off = active_experts[p].x;
+        if (g_off == 0xFFFFFFFFu) {
+            continue;
+        }
+        uint e = find_expert_id(g_off);
+        uint dst = atomicAdd(s_cursor[e], 1u);
+        sorted_pairs[dst] = p;
+    }
+
+    // 4. Emit TILE_M-sized tile descriptors per non-empty expert
+    if (tid < pc.n_experts) {
+        uint cnt = s_count[tid];
+        uint base = s_offset[tid];
+        uint tbase = s_tile_off[tid];
+        uint g_off = s_slot[tid];
+        uint u_off = g_off + pc.gate_u32_len;
+        uint d_off = u_off + pc.up_u32_len;
+        uint tm = pc.tile_m;
+        uint t = 0u;
+        for (uint c = 0u; c < cnt; c += tm) {
+            uint m = min(tm, cnt - c);
+            tile_descs[tbase + t] = uvec4(g_off, u_off, d_off, ((base + c) << 8u) | m);
+            t++;
+        }
+    }
+}

@@ -7,7 +7,6 @@ license = "Apache-2.0"
 description = "Multi-tier cache/VRAM/DRAM/zram/NVMe/P2P expert & neuron lifecycle engine with Universal Tick synchronization"
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["tiering", "vram", "cache", "memory-management", "mmap"]
 categories = ["hardware-support", "caching", "asynchronous"]
 
@@ -15,10 +14,8 @@ categories = ["hardware-support", "caching", "asynchronous"]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 bytemuck = { version = "1.18", features = ["derive"] }
 aligned-vec = "0.6"
-memmap2 = "0.9"
 blake3 = { version = "1.5", features = ["rayon"] }
 parking_lot = "0.12"
-crossbeam = "0.8"
 rayon = "1.10"
 libc = "0.2"
 moka = { version = "0.12", features = ["sync"] }

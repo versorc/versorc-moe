@@ -2,7 +2,7 @@
 //! Replaces static MB limits with physical silicon capacity percentages
 //! and geometric scaling across VRAM, DRAM, ZRAM, and NVMe.
 //! License: Apache-2.0
-//! Directives: Absolute Technical Rigor, Zero Mock Data, Invariant I-1 (No Double Counting).
+//! Invariant I-1: Strict Physical Telemetry, Real Silicon Budgets, No Double Counting.
 
 use std::fs;
 

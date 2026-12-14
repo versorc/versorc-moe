@@ -44,6 +44,10 @@ layout(std430, binding = 2) writeonly buffer OutCtx {
     vec4 ctx_vec4[];
 };
 
+layout(std430, binding = 3) readonly buffer PosBuf {
+    uint cur_pos[];
+};
+
 shared float s_m[4];
 shared float s_d[4];
 shared vec4 s_acc[4][32];
@@ -56,10 +60,13 @@ void main() {
 
     uint lane = gl_LocalInvocationID.x;
     uint warp_y = gl_LocalInvocationID.y;
+    uint tok_idx = gl_WorkGroupID.y;
+    uint base_pos = (pc.pos == 0xFFFFFFFFu) ? cur_pos[0] : pc.pos;
+    uint pos_t = base_pos + tok_idx;
 
     uint hd_vec4 = pc.head_dim / 4u; // 32 for head_dim = 128
     uint kv_u32_dim = (pc.nkv * pc.head_dim) / 2u;
-    uint q_vec4_base = head_idx * hd_vec4;
+    uint q_vec4_base = (tok_idx * pc.nh + head_idx) * hd_vec4;
 
     // GQA / MHA mapping: head_idx -> kv_head_idx
     uint heads_per_kv = pc.nh / pc.nkv;
@@ -78,8 +85,8 @@ void main() {
     float d = 0.0;
     vec4 acc = vec4(0.0);
 
-    // Warp-striped loop over tokens [0..=pos]: ZERO barriers inside the loop!
-    for (uint t = warp_y; t <= pc.pos; t += 4u) {
+    // Warp-striped loop over tokens [0..=pos_t]: ZERO barriers inside the loop!
+    for (uint t = warp_y; t <= pos_t; t += 4u) {
         uint k_idx = k_layer_base + t * kv_u32_dim + lane * 2u;
         uint v_idx = v_layer_base + t * kv_u32_dim + lane * 2u;
 
@@ -91,7 +98,14 @@ void main() {
         }
 
         float partial_dot = dot(q_reg, k_val);
-        float st = subgroupAdd(partial_dot);
+        float st;
+        if (gl_SubgroupSize == 64u) {
+            float half0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? partial_dot : 0.0);
+            float half1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? partial_dot : 0.0);
+            st = (gl_SubgroupInvocationID < 32u) ? half0 : half1;
+        } else {
+            st = subgroupAdd(partial_dot);
+        }
 
         float m_prev = m;
         m = max(m_prev, st);

@@ -146,11 +146,37 @@ pub(crate) unsafe fn record_dyadic_fwht_dispatches(
     padded_dim: usize,
     seed: u64,
 ) {
+    record_dyadic_fwht_dispatches_batched(
+        device,
+        command_buffer,
+        fwht_pipe_layout,
+        fwht_pipeline,
+        fwht_desc_set,
+        orig_dim,
+        padded_dim,
+        seed,
+        1,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn record_dyadic_fwht_dispatches_batched(
+    device: &GpuDeviceContext,
+    command_buffer: vk::CommandBuffer,
+    fwht_pipe_layout: vk::PipelineLayout,
+    fwht_pipeline: vk::Pipeline,
+    fwht_desc_set: vk::DescriptorSet,
+    orig_dim: usize,
+    padded_dim: usize,
+    seed: u64,
+    batch_slices: u32,
+) {
     let block_size = clifford3_dyadic_block_size(padded_dim);
     let norm_factor = 1.0f32 / (block_size as f32).sqrt();
     let seed_lo = seed as u32;
     let seed_hi = (seed >> 32) as u32;
     let local_block = block_size.min(2048);
+    let n_slices = batch_slices.max(1);
 
     device.device.cmd_bind_pipeline(
         command_buffer,
@@ -183,9 +209,12 @@ pub(crate) unsafe fn record_dyadic_fwht_dispatches(
         0,
         bytemuck::bytes_of(&pc_local),
     );
-    device
-        .device
-        .cmd_dispatch(command_buffer, (padded_dim / local_block) as u32, 1, 1);
+    device.device.cmd_dispatch(
+        command_buffer,
+        (padded_dim / local_block) as u32,
+        n_slices,
+        1,
+    );
 
     let mut stage_h = 2048usize;
     while stage_h < block_size {
@@ -220,7 +249,9 @@ pub(crate) unsafe fn record_dyadic_fwht_dispatches(
             bytemuck::bytes_of(&pc_global),
         );
         let groups = (padded_dim / 2).div_ceil(128) as u32;
-        device.device.cmd_dispatch(command_buffer, groups, 1, 1);
+        device
+            .device
+            .cmd_dispatch(command_buffer, groups, n_slices, 1);
         stage_h *= 2;
     }
 }
@@ -655,20 +686,8 @@ impl VulkanTriAttractorPipeline {
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer failed: {}", e))?;
 
-            let cmds = [self.command_buffer];
-            let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
             self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit_info], self.fence)
-                .map_err(|e| format!("queue_submit failed: {}", e))?;
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("wait_for_fences failed: {}", e))?;
-            self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences failed: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, u64::MAX)?;
 
             std::ptr::copy_nonoverlapping(
                 self.y_ptr as *const f32,
@@ -950,22 +969,8 @@ impl VulkanTriAttractorPipeline {
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end_command_buffer failed: {}", e))?;
 
-            let cmds = [self.command_buffer];
-            let submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
             self.device
-                .device
-                .queue_submit(self.device.compute_queue, &[submit_info], self.fence)
-                .map_err(|e| format!("queue_submit failed: {}", e))?;
-
-            self.device
-                .device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("wait_for_fences failed: {}", e))?;
-
-            self.device
-                .device
-                .reset_fences(&[self.fence])
-                .map_err(|e| format!("reset_fences failed: {}", e))?;
+                .submit_and_wait(self.command_buffer, self.fence, u64::MAX)?;
         }
 
         Ok(())

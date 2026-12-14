@@ -1,0 +1,67 @@
+#version 450
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: SPLIT-K FLASH-DECODING PASS 2 (REDUCE)
+// License: Apache-2.0
+//
+// Merges the `num_splits` partial Online Softmax accumulators emitted by
+// `attention_sdpa_splitk_f16.comp` into the final FP32 attention context.
+//
+// Dispatch: (nh, 1, 1)
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;
+    uint nh;
+    uint nkv;
+    uint head_dim;
+    uint max_seq_len;
+    float scale;
+    uint num_splits;
+} pc;
+
+layout(std430, binding = 0) readonly buffer PartialIn {
+    vec4 partial_vec4[];
+};
+
+layout(std430, binding = 1) writeonly buffer OutCtx {
+    vec4 ctx_vec4[];
+};
+
+void main() {
+    uint head_idx = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint hd_vec4 = pc.head_dim / 4u;
+    if (head_idx >= pc.nh || lane >= hd_vec4) {
+        return;
+    }
+
+    uint slot_vec4_stride = hd_vec4 + 1u;
+    uint head_base = head_idx * pc.num_splits * slot_vec4_stride;
+
+    float m_global = -1e30;
+    for (uint s = 0u; s < pc.num_splits; s++) {
+        vec4 meta = partial_vec4[head_base + s * slot_vec4_stride];
+        if (meta.y > 0.0) {
+            m_global = max(m_global, meta.x);
+        }
+    }
+
+    float d_global = 0.0;
+    vec4 acc_global = vec4(0.0);
+    for (uint s = 0u; s < pc.num_splits; s++) {
+        uint sb = head_base + s * slot_vec4_stride;
+        vec4 meta = partial_vec4[sb];
+        if (meta.y > 0.0) {
+            float factor = exp(meta.x - m_global);
+            d_global += meta.y * factor;
+            acc_global += partial_vec4[sb + 1u + lane] * factor;
+        }
+    }
+
+    float inv_d = (d_global > 0.0) ? (1.0 / d_global) : 0.0;
+    ctx_vec4[head_idx * hd_vec4 + lane] = acc_global * inv_d;
+}

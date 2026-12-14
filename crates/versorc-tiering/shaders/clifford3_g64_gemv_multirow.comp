@@ -1,0 +1,128 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// ============================================================================
+// VERSORC VULKAN CLIFFORD3-G64 (3.25 BPW): BIT-PLANAR ZERO-CONFLICT GEMV
+// License: Apache-2.0
+//
+// Group-64 symmetric 3-bit Lloyd-Max codec (52 B = 13 u32 per 128 weights):
+//   pair[0]      = scales_bf16 (lo16 = group 0 BF16 scale, hi16 = group 1)
+//   pair[1..4]   = g0_mag[0..3]  (64 x 2-bit magnitudes, zero word straddling)
+//   pair[5..6]   = g0_sign[0..1] (64 x 1-bit signs)
+//   pair[7..10]  = g1_mag[0..3]
+//   pair[11..12] = g1_sign[0..1]
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;            // Padded column count (multiple of 128, <= 2048)
+    uint n_rows;             // Output row count
+    uint quant_type;         // 7 = Clifford3-G64
+    float routing_weight;    // Output multiplier
+    uint out_offset;         // Output element offset
+    uint weights_offset_u32; // 4-byte aligned u32 offset
+    uint accumulate;         // 0 = store, 1 = accumulate (+=)
+    uint _pad2;
+} pc;
+
+layout(std430, binding = 0) readonly buffer WeightsBuffer {
+    uint weights_u32[];
+};
+
+layout(std430, binding = 1) readonly buffer InputVector {
+    vec4 x_vec4[];
+};
+
+layout(std430, binding = 2) buffer OutputAccumulator {
+    float y_out[];
+};
+
+shared vec4 s_x[16][32];
+shared float s_fallback[4][32];
+
+vec4 decode_c3_g64_4(uint mag8, uint sign4) {
+    uvec4 m = uvec4(mag8, mag8 >> 2u, mag8 >> 4u, mag8 >> 6u) & 3u;
+    bvec4 b0 = notEqual(m & 1u, uvec4(0u));
+    bvec4 b1 = notEqual(m & 2u, uvec4(0u));
+    vec4 low  = mix(vec4(0.245086297), vec4(0.756041412), b0);
+    vec4 high = mix(vec4(1.343918204), vec4(2.152014256), b0);
+    vec4 mag  = mix(low, high, b1);
+    uvec4 s = (uvec4(sign4, sign4 >> 1u, sign4 >> 2u, sign4 >> 3u) & 1u) << 31u;
+    return uintBitsToFloat(floatBitsToUint(mag) ^ s);
+}
+
+float dot_c3_g64_chunk16(uint mw, uint sw16, uint b, uint sub_base) {
+    vec4 q0 = decode_c3_g64_4(mw,         sw16);
+    vec4 q1 = decode_c3_g64_4(mw >> 8u,   sw16 >> 4u);
+    vec4 q2 = decode_c3_g64_4(mw >> 16u,  sw16 >> 8u);
+    vec4 q3 = decode_c3_g64_4(mw >> 24u,  sw16 >> 12u);
+    return (dot(q0, s_x[sub_base + 0u][b]) + dot(q1, s_x[sub_base + 1u][b]))
+         + (dot(q2, s_x[sub_base + 2u][b]) + dot(q3, s_x[sub_base + 3u][b]));
+}
+
+void main() {
+    uint b = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint linear_tid = warp_y * 32u + b;
+
+    uint n_vec4 = pc.d_model / 4u;
+    uint n_blocks = pc.d_model / 64u;
+    uint n_pairs = n_blocks >> 1u;
+
+    for (uint i = linear_tid; i < n_vec4; i += 128u) {
+        s_x[i & 15u][i >> 4u] = x_vec4[i];
+    }
+    barrier();
+
+    uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    float block_dot = 0.0;
+
+    if (row_idx < pc.n_rows && b < n_blocks) {
+        uint pair_idx = b >> 1u;
+        uint is_hi = b & 1u;
+        uint pair_base = pc.weights_offset_u32 + row_idx * (n_pairs * 13u) + pair_idx * 13u;
+        uint scales_packed = weights_u32[pair_base];
+        float scale = uintBitsToFloat((is_hi == 0u) ? (scales_packed << 16u) : (scales_packed & 0xFFFF0000u));
+
+        uint grp_base = pair_base + 1u + is_hi * 6u;
+        uint m0 = weights_u32[grp_base + 0u];
+        uint m1 = weights_u32[grp_base + 1u];
+        uint m2 = weights_u32[grp_base + 2u];
+        uint m3 = weights_u32[grp_base + 3u];
+        uint s0 = weights_u32[grp_base + 4u];
+        uint s1 = weights_u32[grp_base + 5u];
+
+        float sum = (dot_c3_g64_chunk16(m0, s0, b, 0u) + dot_c3_g64_chunk16(m1, s0 >> 16u, b, 4u))
+                  + (dot_c3_g64_chunk16(m2, s1, b, 8u) + dot_c3_g64_chunk16(m3, s1 >> 16u, b, 12u));
+        block_dot = sum * scale;
+    }
+
+    if (gl_SubgroupSize == 32u) {
+        float total_dot = subgroupAdd(block_dot);
+        if (b == 0u && row_idx < pc.n_rows) {
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    } else {
+        s_fallback[warp_y][b] = block_dot;
+        barrier();
+        if (b == 0u && row_idx < pc.n_rows) {
+            float total_dot = 0.0;
+            for (uint i = 0u; i < n_blocks; i++) {
+                total_dot += s_fallback[warp_y][i];
+            }
+            uint target_idx = pc.out_offset + row_idx;
+            if (pc.accumulate != 0u) {
+                y_out[target_idx] += total_dot * pc.routing_weight;
+            } else {
+                y_out[target_idx] = total_dot * pc.routing_weight;
+            }
+        }
+    }
+}

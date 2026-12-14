@@ -1,6 +1,6 @@
 //! Empirical verification of Tri-Attractor Pipelines, Specialization Constants,
 //! and Lock-Free TriAttractorLayerVault SIMD Reduction on real physical silicon.
-//! Strict adherence to RULE[user_global]: zero mock data, empirical evidence.
+//! Empirical verification grounded in hardware execution and measured telemetry.
 
 use std::sync::Arc;
 use versorc_tiering::{

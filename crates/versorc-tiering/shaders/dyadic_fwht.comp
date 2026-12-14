@@ -38,14 +38,13 @@ uvec2 add64(uvec2 a, uvec2 b) {
     return uvec2(lo, hi);
 }
 
-// Evaluates exact Rademacher sign for element `idx` matching versorc_math::DyadicWalshVersor::new
-float rademacher_sign(uvec2 s0, uint idx) {
+// Fast jump-ahead LCG state evaluation for step count `rem = idx + 1`
+uvec2 lcg_jump_state(uvec2 s0, uint rem) {
     uvec2 acc_a = uvec2(1u, 0u);
     uvec2 acc_c = uvec2(0u, 0u);
     uvec2 cur_a = uvec2(0x4C957F2Du, 0x5851F42Du); // 6364136223846793005
     uvec2 cur_c = uvec2(1u, 0u);
 
-    uint rem = idx + 1u;
     while (rem > 0u) {
         if ((rem & 1u) != 0u) {
             acc_a = mul64(acc_a, cur_a);
@@ -59,9 +58,7 @@ float rademacher_sign(uvec2 s0, uint idx) {
         cur_a = mul64(cur_a, cur_a);
     }
 
-    uvec2 state = add64(mul64(acc_a, s0), acc_c);
-    uint bit = (state.y >> 1u) & 1u; // (state >> 33) & 1
-    return (bit == 0u) ? 1.0 : -1.0;
+    return add64(mul64(acc_a, s0), acc_c);
 }
 
 void main() {
@@ -69,15 +66,29 @@ void main() {
         uint tid = gl_LocalInvocationID.x;
         uint local_block = min(pc.block_size, 2048u);
         uint block_base = gl_WorkGroupID.x * local_block;
+        uint slice_idx = gl_WorkGroupID.y;
+        uint in_base = slice_idx * pc.orig_dim;
+        uint out_base = slice_idx * pc.padded_dim;
         uvec2 s0 = uvec2(pc.seed_lo ^ 0x7F4A7C15u, pc.seed_hi ^ 0x9E3779B9u);
 
+        // Precompute initial LCG state for (block_base + tid + 1) ONCE per thread,
+        // then advance by 128 steps in O(1) via precomputed (A^128, C_128) constants.
+        const uvec2 A128 = uvec2(0x878BB201u, 0x8980D00Bu);
+        const uvec2 C128 = uvec2(0x0F5A3580u, 0x76E04EE6u);
+        uvec2 state = lcg_jump_state(s0, block_base + tid + 1u);
+
+        float fused_scale = (pc.block_size <= 2048u) ? pc.norm_factor : 1.0;
+        uint scale_bits = floatBitsToUint(fused_scale);
         for (uint k = tid; k < local_block; k += 128u) {
             uint g_idx = block_base + k;
             float v = 0.0;
             if (g_idx < pc.orig_dim) {
-                v = x_in[g_idx] * rademacher_sign(s0, g_idx);
+                uint sign_bit = ((state.y >> 1u) & 1u) << 31u;
+                float signed_scale = uintBitsToFloat(scale_bits ^ sign_bit);
+                v = x_in[in_base + g_idx] * signed_scale;
             }
             s_data[k] = v;
+            state = add64(mul64(state, A128), C128);
         }
         barrier();
 
@@ -96,19 +107,20 @@ void main() {
             barrier();
         }
 
-        float final_scale = (pc.block_size <= 2048u) ? pc.norm_factor : 1.0;
         for (uint k = tid; k < local_block; k += 128u) {
-            x_out[block_base + k] = s_data[k] * final_scale;
+            x_out[out_base + block_base + k] = s_data[k];
         }
     } else {
         uint p = gl_GlobalInvocationID.x;
         if (p >= (pc.padded_dim >> 1u)) {
             return;
         }
+        uint slice_idx = gl_WorkGroupID.y;
+        uint out_base = slice_idx * pc.padded_dim;
         uint h = pc.stage_h;
         uint j = p & (h - 1u);
         uint i = (p - j) << 1u;
-        uint i0 = i + j;
+        uint i0 = out_base + i + j;
         uint i1 = i0 + h;
         float u = x_out[i0];
         float v = x_out[i1];

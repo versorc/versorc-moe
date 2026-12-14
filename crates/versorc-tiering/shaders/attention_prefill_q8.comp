@@ -1,0 +1,376 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// ============================================================================
+// VERSORC VULKAN PREFILL PRIMITIVE: Q8_0 FLASHATTENTION-2 (Br=16, Bc=32)
+// License: Apache-2.0
+//
+// Evaluates causal attention for 16 `(tok, q_head)` slots sharing the SAME KV
+// head across 8 warps (256 threads) while caching Bc = 32 `KvQ8Block64` rows
+// (`17 x u32` = `68 B` per 64 dims) in shared memory (8.7 KB SMEM total):
+//   - Fast Wave32 half-warp path for `head_dim == 64` (100% lane occupancy).
+//   - 4-step micro-tiled block Online Softmax (`exp2`) for `head_dim == 128`
+//     (e.g. OLMoE-7B) and Wave64.
+//   - Uses exact signed 8-bit `bitfieldExtract` dequantization (zero NVVM
+//     `unpackSnorm4x8` shared-memory compiler fallback on NVIDIA 620.x drivers).
+//
+// Dispatch: (nkv, ceil((batch_size * (nh / nkv)) / 16), 1) | Supports head_dim = 64, 128.
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint start_pos;
+    uint nh;
+    uint nkv;
+    uint head_dim;
+    uint max_seq_len;
+    float scale;
+    uint batch_size;
+} pc;
+
+layout(std430, binding = 0) readonly buffer InQ {
+    vec4 q_vec4[];
+};
+
+layout(std430, binding = 1) readonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutCtx {
+    vec4 ctx_vec4[];
+};
+
+// [row][0..31] = packed i8x4 words, [row][32..33] = floatBitsToUint(scale) for blk 0/1
+shared uint s_k[32][34];
+shared uint s_v[32][34];
+
+const float LOG2E = 1.4426950408889634;
+
+float halfwarp_sum16(float v) {
+    v += subgroupShuffleXor(v, 1u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+}
+
+float warp_dot_sum32(float v) {
+    if (gl_SubgroupSize == 64u) {
+        float half0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? v : 0.0);
+        float half1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? v : 0.0);
+        return (gl_SubgroupInvocationID < 32u) ? half0 : half1;
+    }
+    return subgroupAdd(v);
+}
+
+vec4 unpack_i8x4_scaled(uint word, uint scale_bits) {
+    int iw = int(word);
+    float sc = uintBitsToFloat(scale_bits);
+    return vec4(
+        float(bitfieldExtract(iw, 0, 8)),
+        float(bitfieldExtract(iw, 8, 8)),
+        float(bitfieldExtract(iw, 16, 8)),
+        float(bitfieldExtract(iw, 24, 8))
+    ) * sc;
+}
+
+void main() {
+    uint kv_head_idx = gl_WorkGroupID.x;
+    uint heads_per_kv = pc.nh / pc.nkv;
+    uint total_slots = pc.batch_size * heads_per_kv;
+    uint slot_tile_base = gl_WorkGroupID.y * 16u;
+    if (kv_head_idx >= pc.nkv || slot_tile_base >= total_slots) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+    uint hd_vec4 = pc.head_dim / 4u;    // 16 (hd=64) or 32 (hd=128)
+    uint hd_blocks = pc.head_dim / 64u; // 1 or 2
+    uint kv_u32_dim = pc.nkv * hd_blocks * 17u;
+    uint kvh_u32_offset = kv_head_idx * hd_blocks * 17u;
+
+    uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+    uint k_layer_base = pc.layer_idx * layer_u32_stride + kvh_u32_offset;
+    uint v_layer_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + kvh_u32_offset;
+
+    uint last_slot = min(total_slots - 1u, slot_tile_base + 15u);
+    uint max_pos_tile = pc.start_pos + (last_slot / heads_per_kv);
+    float q_scale_log2 = pc.scale * LOG2E;
+
+    // ------------------------------------------------------------------------
+    // FAST PATH: Wave32 & head_dim == 64 (hd_vec4 == 16, hd_blocks == 1)
+    // ------------------------------------------------------------------------
+    if (gl_SubgroupSize == 32u && hd_vec4 == 16u) {
+        uint half_id = lane >> 4u;
+        uint hlane = lane & 15u;
+        uint s_my = slot_tile_base + warp_y * 2u + half_id;
+        uint tok_my = s_my / heads_per_kv;
+        uint g_my = s_my - tok_my * heads_per_kv;
+        uint h_my = kv_head_idx * heads_per_kv + g_my;
+        uint pos_my = pc.start_pos + tok_my;
+
+        vec4 q_my = (s_my < total_slots)
+            ? (q_vec4[(tok_my * pc.nh + h_my) * 16u + hlane] * q_scale_log2)
+            : vec4(0.0);
+
+        vec4 acc = vec4(0.0);
+        float m = -1e30;
+        float d = 0.0;
+
+        for (uint t_base = 0u; t_base <= max_pos_tile; t_base += 32u) {
+            uint kv_len = min(32u, max_pos_tile - t_base + 1u);
+
+            uint load_row0 = warp_y * 2u + half_id;
+            if (load_row0 < kv_len) {
+                uint t = t_base + load_row0;
+                uint k_blk = k_layer_base + t * kv_u32_dim;
+                uint v_blk = v_layer_base + t * kv_u32_dim;
+                s_k[load_row0][hlane] = kv_u32[k_blk + 1u + hlane];
+                s_v[load_row0][hlane] = kv_u32[v_blk + 1u + hlane];
+                if (hlane == 0u) {
+                    s_k[load_row0][32] = kv_u32[k_blk];
+                    s_v[load_row0][32] = kv_u32[v_blk];
+                }
+            }
+            uint load_row1 = load_row0 + 16u;
+            if (load_row1 < kv_len) {
+                uint t = t_base + load_row1;
+                uint k_blk = k_layer_base + t * kv_u32_dim;
+                uint v_blk = v_layer_base + t * kv_u32_dim;
+                s_k[load_row1][hlane] = kv_u32[k_blk + 1u + hlane];
+                s_v[load_row1][hlane] = kv_u32[v_blk + 1u + hlane];
+                if (hlane == 0u) {
+                    s_k[load_row1][32] = kv_u32[k_blk];
+                    s_v[load_row1][32] = kv_u32[v_blk];
+                }
+            }
+            barrier();
+
+            uint dt = 0u;
+            for (; dt + 3u < kv_len; dt += 4u) {
+                uint t0 = t_base + dt;
+                uint t1 = t0 + 1u;
+                uint t2 = t0 + 2u;
+                uint t3 = t0 + 3u;
+
+                vec4 k0 = unpack_i8x4_scaled(s_k[dt + 0u][hlane], s_k[dt + 0u][32]);
+                vec4 k1 = unpack_i8x4_scaled(s_k[dt + 1u][hlane], s_k[dt + 1u][32]);
+                vec4 k2 = unpack_i8x4_scaled(s_k[dt + 2u][hlane], s_k[dt + 2u][32]);
+                vec4 k3 = unpack_i8x4_scaled(s_k[dt + 3u][hlane], s_k[dt + 3u][32]);
+
+                float st0 = halfwarp_sum16(dot(q_my, k0));
+                float st1 = halfwarp_sum16(dot(q_my, k1));
+                float st2 = halfwarp_sum16(dot(q_my, k2));
+                float st3 = halfwarp_sum16(dot(q_my, k3));
+
+                if (s_my < total_slots && t0 <= pos_my) {
+                    vec4 v0 = unpack_i8x4_scaled(s_v[dt + 0u][hlane], s_v[dt + 0u][32]);
+                    vec4 v1 = unpack_i8x4_scaled(s_v[dt + 1u][hlane], s_v[dt + 1u][32]);
+                    vec4 v2 = unpack_i8x4_scaled(s_v[dt + 2u][hlane], s_v[dt + 2u][32]);
+                    vec4 v3 = unpack_i8x4_scaled(s_v[dt + 3u][hlane], s_v[dt + 3u][32]);
+
+                    float a0 = st0;
+                    float a1 = (t1 <= pos_my) ? st1 : -1e30;
+                    float a2 = (t2 <= pos_my) ? st2 : -1e30;
+                    float a3 = (t3 <= pos_my) ? st3 : -1e30;
+                    float m_blk = max(max(a0, a1), max(a2, a3));
+                    float m_new = max(m, m_blk);
+                    float sp = exp2(m - m_new);
+                    float w0 = exp2(a0 - m_new);
+                    float w1 = (t1 <= pos_my) ? exp2(a1 - m_new) : 0.0;
+                    float w2 = (t2 <= pos_my) ? exp2(a2 - m_new) : 0.0;
+                    float w3 = (t3 <= pos_my) ? exp2(a3 - m_new) : 0.0;
+                    m = m_new;
+                    d = d * sp + ((w0 + w1) + (w2 + w3));
+                    acc = acc * sp + ((w0 * v0 + w1 * v1) + (w2 * v2 + w3 * v3));
+                }
+            }
+
+            for (; dt < kv_len; dt++) {
+                uint t = t_base + dt;
+                vec4 kv_k = unpack_i8x4_scaled(s_k[dt][hlane], s_k[dt][32]);
+                float st = halfwarp_sum16(dot(q_my, kv_k));
+                if (s_my < total_slots && t <= pos_my) {
+                    vec4 kv_v = unpack_i8x4_scaled(s_v[dt][hlane], s_v[dt][32]);
+                    float mp = m;
+                    m = max(mp, st);
+                    float sp = exp2(mp - m);
+                    float w = exp2(st - m);
+                    d = d * sp + w;
+                    acc = acc * sp + w * kv_v;
+                }
+            }
+            barrier();
+        }
+
+        if (s_my < total_slots) {
+            float inv_d = (d > 0.0) ? (1.0 / d) : 0.0;
+            ctx_vec4[(tok_my * pc.nh + h_my) * 16u + hlane] = acc * inv_d;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // GENERAL PATH: head_dim == 128 (or Wave64)
+    // ------------------------------------------------------------------------
+    uint sub_blk = lane >> 4u;  // 0 for lanes 0..15, 1 for lanes 16..31
+    uint sub_lane = lane & 15u; // 0..15
+    uint sc_slot = 32u + sub_blk;
+
+    uint s0 = slot_tile_base + warp_y * 2u;
+    uint s1 = s0 + 1u;
+    uint tok0 = s0 / heads_per_kv;
+    uint g0   = s0 - tok0 * heads_per_kv;
+    uint h0   = kv_head_idx * heads_per_kv + g0;
+    uint pos0 = pc.start_pos + tok0;
+
+    uint tok1 = s1 / heads_per_kv;
+    uint g1   = s1 - tok1 * heads_per_kv;
+    uint h1   = kv_head_idx * heads_per_kv + g1;
+    uint pos1 = pc.start_pos + tok1;
+
+    vec4 q0 = (s0 < total_slots && lane < hd_vec4)
+        ? (q_vec4[(tok0 * pc.nh + h0) * hd_vec4 + lane] * q_scale_log2)
+        : vec4(0.0);
+    vec4 q1 = (s1 < total_slots && lane < hd_vec4)
+        ? (q_vec4[(tok1 * pc.nh + h1) * hd_vec4 + lane] * q_scale_log2)
+        : vec4(0.0);
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    float m0 = -1e30;
+    float m1 = -1e30;
+    float d0 = 0.0;
+    float d1 = 0.0;
+
+    for (uint t_base = 0u; t_base <= max_pos_tile; t_base += 32u) {
+        uint kv_len = min(32u, max_pos_tile - t_base + 1u);
+
+        for (uint dt = warp_y; dt < kv_len; dt += 8u) {
+            uint t = t_base + dt;
+            if (lane < hd_vec4) {
+                uint k_blk = k_layer_base + t * kv_u32_dim + sub_blk * 17u;
+                uint v_blk = v_layer_base + t * kv_u32_dim + sub_blk * 17u;
+                s_k[dt][lane] = kv_u32[k_blk + 1u + sub_lane];
+                s_v[dt][lane] = kv_u32[v_blk + 1u + sub_lane];
+                if (sub_lane == 0u) {
+                    s_k[dt][sc_slot] = kv_u32[k_blk];
+                    s_v[dt][sc_slot] = kv_u32[v_blk];
+                }
+            } else {
+                s_k[dt][lane] = 0u;
+                s_v[dt][lane] = 0u;
+                if (sub_lane == 0u) {
+                    s_k[dt][sc_slot] = 0u;
+                    s_v[dt][sc_slot] = 0u;
+                }
+            }
+        }
+        barrier();
+
+        uint dt = 0u;
+        for (; dt + 3u < kv_len; dt += 4u) {
+            uint t0 = t_base + dt;
+            uint t1 = t0 + 1u;
+            uint t2 = t0 + 2u;
+            uint t3 = t0 + 3u;
+
+            vec4 k0 = unpack_i8x4_scaled(s_k[dt + 0u][lane], s_k[dt + 0u][sc_slot]);
+            vec4 k1 = unpack_i8x4_scaled(s_k[dt + 1u][lane], s_k[dt + 1u][sc_slot]);
+            vec4 k2 = unpack_i8x4_scaled(s_k[dt + 2u][lane], s_k[dt + 2u][sc_slot]);
+            vec4 k3 = unpack_i8x4_scaled(s_k[dt + 3u][lane], s_k[dt + 3u][sc_slot]);
+
+            vec4 v0 = unpack_i8x4_scaled(s_v[dt + 0u][lane], s_v[dt + 0u][sc_slot]);
+            vec4 v1 = unpack_i8x4_scaled(s_v[dt + 1u][lane], s_v[dt + 1u][sc_slot]);
+            vec4 v2 = unpack_i8x4_scaled(s_v[dt + 2u][lane], s_v[dt + 2u][sc_slot]);
+            vec4 v3 = unpack_i8x4_scaled(s_v[dt + 3u][lane], s_v[dt + 3u][sc_slot]);
+
+            float st0_0 = warp_dot_sum32(dot(q0, k0));
+            float st0_1 = warp_dot_sum32(dot(q0, k1));
+            float st0_2 = warp_dot_sum32(dot(q0, k2));
+            float st0_3 = warp_dot_sum32(dot(q0, k3));
+
+            if (s0 < total_slots && t0 <= pos0) {
+                float a0 = st0_0;
+                float a1 = (t1 <= pos0) ? st0_1 : -1e30;
+                float a2 = (t2 <= pos0) ? st0_2 : -1e30;
+                float a3 = (t3 <= pos0) ? st0_3 : -1e30;
+                float m_blk = max(max(a0, a1), max(a2, a3));
+                float m_new = max(m0, m_blk);
+                float sp = exp2(m0 - m_new);
+                float w0 = exp2(a0 - m_new);
+                float w1 = (t1 <= pos0) ? exp2(a1 - m_new) : 0.0;
+                float w2 = (t2 <= pos0) ? exp2(a2 - m_new) : 0.0;
+                float w3 = (t3 <= pos0) ? exp2(a3 - m_new) : 0.0;
+                m0 = m_new;
+                d0 = d0 * sp + ((w0 + w1) + (w2 + w3));
+                acc0 = acc0 * sp + ((w0 * v0 + w1 * v1) + (w2 * v2 + w3 * v3));
+            }
+
+            float st1_0 = warp_dot_sum32(dot(q1, k0));
+            float st1_1 = warp_dot_sum32(dot(q1, k1));
+            float st1_2 = warp_dot_sum32(dot(q1, k2));
+            float st1_3 = warp_dot_sum32(dot(q1, k3));
+
+            if (s1 < total_slots && t0 <= pos1) {
+                float a0 = st1_0;
+                float a1 = (t1 <= pos1) ? st1_1 : -1e30;
+                float a2 = (t2 <= pos1) ? st1_2 : -1e30;
+                float a3 = (t3 <= pos1) ? st1_3 : -1e30;
+                float m_blk = max(max(a0, a1), max(a2, a3));
+                float m_new = max(m1, m_blk);
+                float sp = exp2(m1 - m_new);
+                float w0 = exp2(a0 - m_new);
+                float w1 = (t1 <= pos1) ? exp2(a1 - m_new) : 0.0;
+                float w2 = (t2 <= pos1) ? exp2(a2 - m_new) : 0.0;
+                float w3 = (t3 <= pos1) ? exp2(a3 - m_new) : 0.0;
+                m1 = m_new;
+                d1 = d1 * sp + ((w0 + w1) + (w2 + w3));
+                acc1 = acc1 * sp + ((w0 * v0 + w1 * v1) + (w2 * v2 + w3 * v3));
+            }
+        }
+
+        for (; dt < kv_len; dt++) {
+            uint t = t_base + dt;
+            vec4 kv_k = unpack_i8x4_scaled(s_k[dt][lane], s_k[dt][sc_slot]);
+            vec4 kv_v = unpack_i8x4_scaled(s_v[dt][lane], s_v[dt][sc_slot]);
+
+            float st0 = warp_dot_sum32(dot(q0, kv_k));
+            float st1 = warp_dot_sum32(dot(q1, kv_k));
+
+            if (s0 < total_slots && t <= pos0) {
+                float mp = m0;
+                m0 = max(mp, st0);
+                float sp = exp2(mp - m0);
+                float w = exp2(st0 - m0);
+                d0 = d0 * sp + w;
+                acc0 = acc0 * sp + w * kv_v;
+            }
+            if (s1 < total_slots && t <= pos1) {
+                float mp = m1;
+                m1 = max(mp, st1);
+                float sp = exp2(mp - m1);
+                float w = exp2(st1 - m1);
+                d1 = d1 * sp + w;
+                acc1 = acc1 * sp + w * kv_v;
+            }
+        }
+        barrier();
+    }
+
+    if (lane < hd_vec4) {
+        if (s0 < total_slots) {
+            float inv0 = (d0 > 0.0) ? (1.0 / d0) : 0.0;
+            ctx_vec4[(tok0 * pc.nh + h0) * hd_vec4 + lane] = acc0 * inv0;
+        }
+        if (s1 < total_slots) {
+            float inv1 = (d1 > 0.0) ? (1.0 / d1) : 0.0;
+            ctx_vec4[(tok1 * pc.nh + h1) * hd_vec4 + lane] = acc1 * inv1;
+        }
+    }
+}

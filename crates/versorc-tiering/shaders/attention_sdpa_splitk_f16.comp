@@ -1,0 +1,159 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// ============================================================================
+// VERSORC VULKAN DENSE PRIMITIVE: SPLIT-K FLASH-DECODING PASS 1 (FP16 KV)
+// License: Apache-2.0
+//
+// Partitions the KV sequence [0..=pos] across `num_splits` workgroups per head
+// so autoregressive long-context decode (pos >= 256..8192) saturates all GPU
+// SMs and GDDR6 memory channels.
+//
+// Dispatch: (nh, num_splits, 1)
+// Output layout per (head_idx, split_idx):
+//   slot_vec4_stride = (head_dim / 4) + 1
+//   partial_vec4[slot_base + 0]            = vec4(m_split, d_split, 0.0, 0.0)
+//   partial_vec4[slot_base + 1 + lane]     = acc_split[lane]  (unnormalized)
+// ============================================================================
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint layer_idx;
+    uint pos;            // Current token index (attends to tokens 0..=pos)
+    uint nh;             // Number of query heads
+    uint nkv;            // Number of key/value heads
+    uint head_dim;       // Head dimension (multiple of 4, <= 128)
+    uint max_seq_len;    // Max sequence capacity in KV cache
+    float scale;         // Attention scale
+    uint num_splits;     // Active Split-K partition count (2..=32)
+} pc;
+
+layout(std430, binding = 0) readonly buffer InQ {
+    vec4 q_vec4[];
+};
+
+layout(std430, binding = 1) readonly buffer KvCache {
+    uint kv_u32[];
+};
+
+layout(std430, binding = 2) writeonly buffer PartialOut {
+    vec4 partial_vec4[];
+};
+
+layout(std430, binding = 3) readonly buffer PosBuf {
+    uint cur_pos[];
+};
+
+shared float s_m[4];
+shared float s_d[4];
+shared vec4 s_acc[4][32];
+
+void main() {
+    uint head_idx = gl_WorkGroupID.x;
+    uint split_idx = gl_WorkGroupID.y;
+    if (head_idx >= pc.nh || split_idx >= pc.num_splits) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint warp_y = gl_LocalInvocationID.y;
+
+    uint hd_vec4 = pc.head_dim / 4u;
+    uint kv_u32_dim = (pc.nkv * pc.head_dim) / 2u;
+    uint q_vec4_base = head_idx * hd_vec4;
+
+    uint heads_per_kv = pc.nh / pc.nkv;
+    uint kv_head_idx = (heads_per_kv > 0u) ? (head_idx / heads_per_kv) : (head_idx % pc.nkv);
+    uint kvh_u32_offset = kv_head_idx * (pc.head_dim / 2u);
+
+    vec4 q_reg = (lane < hd_vec4) ? (q_vec4[q_vec4_base + lane] * pc.scale) : vec4(0.0);
+
+    uint layer_u32_stride = 2u * pc.max_seq_len * kv_u32_dim;
+    uint k_layer_base = pc.layer_idx * layer_u32_stride + kvh_u32_offset;
+    uint v_layer_base = pc.layer_idx * layer_u32_stride + (pc.max_seq_len * kv_u32_dim) + kvh_u32_offset;
+
+    uint base_pos = (pc.pos == 0xFFFFFFFFu) ? cur_pos[0] : pc.pos;
+    uint total_toks = base_pos + 1u;
+    uint chunk = (total_toks + pc.num_splits - 1u) / pc.num_splits;
+    uint t_start = split_idx * chunk;
+    uint t_end = min(t_start + chunk, total_toks);
+
+    float m = -1e30;
+    float d = 0.0;
+    vec4 acc = vec4(0.0);
+
+    for (uint t = t_start + warp_y; t < t_end; t += 4u) {
+        uint k_idx = k_layer_base + t * kv_u32_dim + lane * 2u;
+        uint v_idx = v_layer_base + t * kv_u32_dim + lane * 2u;
+
+        vec4 k_val = vec4(0.0);
+        if (lane < hd_vec4) {
+            vec2 k0 = unpackHalf2x16(kv_u32[k_idx]);
+            vec2 k1 = unpackHalf2x16(kv_u32[k_idx + 1u]);
+            k_val = vec4(k0.x, k0.y, k1.x, k1.y);
+        }
+
+        float partial_dot = dot(q_reg, k_val);
+        float st;
+        if (gl_SubgroupSize == 64u) {
+            float half0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? partial_dot : 0.0);
+            float half1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? partial_dot : 0.0);
+            st = (gl_SubgroupInvocationID < 32u) ? half0 : half1;
+        } else {
+            st = subgroupAdd(partial_dot);
+        }
+
+        float m_prev = m;
+        m = max(m_prev, st);
+        float scale_prev = exp(m_prev - m);
+        float w = exp(st - m);
+        d = d * scale_prev + w;
+
+        vec4 v_val = vec4(0.0);
+        if (lane < hd_vec4) {
+            vec2 v0 = unpackHalf2x16(kv_u32[v_idx]);
+            vec2 v1 = unpackHalf2x16(kv_u32[v_idx + 1u]);
+            v_val = vec4(v0.x, v0.y, v1.x, v1.y);
+        }
+
+        acc = acc * scale_prev + w * v_val;
+    }
+
+    if (lane == 0u) {
+        s_m[warp_y] = m;
+        s_d[warp_y] = d;
+    }
+    if (lane < hd_vec4) {
+        s_acc[warp_y][lane] = acc;
+    }
+    barrier();
+
+    if (warp_y == 0u && lane < hd_vec4) {
+        float m_split = -1e30;
+        for (uint w = 0u; w < 4u; w++) {
+            if (s_d[w] > 0.0) {
+                m_split = max(m_split, s_m[w]);
+            }
+        }
+
+        float d_split = 0.0;
+        vec4 acc_split = vec4(0.0);
+        for (uint w = 0u; w < 4u; w++) {
+            if (s_d[w] > 0.0) {
+                float factor = exp(s_m[w] - m_split);
+                d_split += s_d[w] * factor;
+                acc_split += s_acc[w][lane] * factor;
+            }
+        }
+
+        uint slot_vec4_stride = hd_vec4 + 1u;
+        uint slot_base = (head_idx * pc.num_splits + split_idx) * slot_vec4_stride;
+        if (lane == 0u) {
+            partial_vec4[slot_base] = vec4(m_split, d_split, 0.0, 0.0);
+        }
+        partial_vec4[slot_base + 1u + lane] = acc_split;
+    }
+}

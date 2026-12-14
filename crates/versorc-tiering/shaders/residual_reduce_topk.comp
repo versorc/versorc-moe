@@ -1,0 +1,46 @@
+#version 450
+
+// ============================================================================
+// VERSORC VULKAN MOE PREFILL PRIMITIVE: DETERMINISTIC TOP-K RESIDUAL REDUCE
+// License: Apache-2.0
+//
+// Accumulates per-(tok, k) scaled MoE Down projections from `moe_down_out` into
+// `x_inout` in deterministic k = 0..top_k-1 order using coalesced vec4 loads.
+//
+// Dispatch: (ceil((d_model / 4) / 64), batch_size, 1)
+// ============================================================================
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint d_model;
+    uint top_k;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+layout(std430, binding = 0) readonly buffer MoeDownOut {
+    vec4 moe_down_vec4[];
+};
+
+layout(std430, binding = 1) buffer ResidualInOut {
+    vec4 x_vec4[];
+};
+
+void main() {
+    uint elem_v4 = gl_GlobalInvocationID.x;
+    uint d_vec4 = pc.d_model / 4u;
+    if (elem_v4 >= d_vec4) {
+        return;
+    }
+
+    uint tok_idx = gl_WorkGroupID.y;
+    uint pair_base = tok_idx * pc.top_k;
+
+    vec4 sum = vec4(0.0);
+    for (uint k = 0u; k < pc.top_k; k++) {
+        sum += moe_down_vec4[(pair_base + k) * d_vec4 + elem_v4];
+    }
+
+    x_vec4[tok_idx * d_vec4 + elem_v4] += sum;
+}

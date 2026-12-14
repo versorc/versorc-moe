@@ -3,14 +3,11 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // ============================================================================
-// VERSORC VULKAN MOE PRIMITIVE: BATCHED MULTI-EXPERT GATE + UP GEMV SHADER
+// VERSORC VULKAN MOE PRIMITIVE: ZERO-CONFLICT MULTI-EXPERT GATE + UP GEMV SHADER
 // License: Apache-2.0
 //
 // Evaluates both Gate and Up projections across all top_k active experts
-// simultaneously in a single 3D dispatch:
-//   gl_WorkGroupID.x = row_group (4 rows per workgroup)
-//   gl_WorkGroupID.y = active expert index k (0..top_k-1)
-//   gl_WorkGroupID.z = projection selector (0 = Gate, 1 = Up)
+// using bank-conflict-free transposed `shared vec4 s_x[16][32]`.
 // ============================================================================
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -19,7 +16,7 @@ layout(push_constant) uniform PushConstants {
     uint d_model;
     uint n_ff;
     uint top_k;
-    uint _pad0;
+    uint quant_type;
 } pc;
 
 layout(std430, binding = 0) readonly buffer ArenaWeights {
@@ -42,9 +39,34 @@ layout(std430, binding = 4) writeonly buffer UpOutput {
     float up_out[];
 };
 
-shared vec4 s_x[512];
+shared vec4 s_x[16][32];
 shared float s_x_sum[32];
 shared float s_fallback[4][32];
+
+vec4 decode_c3_sel4(uvec4 c) {
+    bvec4 b0 = notEqual(c & 1u, uvec4(0u));
+    bvec4 b1 = notEqual(c & 2u, uvec4(0u));
+    vec4 low  = mix(vec4(0.245086297), vec4(0.756041412), b0);
+    vec4 high = mix(vec4(1.343918204), vec4(2.152014256), b0);
+    vec4 mag  = mix(low, high, b1);
+    return uintBitsToFloat(floatBitsToUint(mag) ^ ((c & 4u) << 29u));
+}
+
+float dot_clifford3_word64(uint w_lo, uint w_hi, uint b, uint sub_base) {
+    vec4 x0 = s_x[sub_base + 0u][b];
+    vec4 x1 = s_x[sub_base + 1u][b];
+    vec4 x2 = s_x[sub_base + 2u][b];
+    vec4 x3 = s_x[sub_base + 3u][b];
+
+    vec4 q0 = decode_c3_sel4(uvec4(w_lo, w_lo >> 3u, w_lo >> 6u, w_lo >> 9u) & 7u);
+    vec4 q1 = decode_c3_sel4(uvec4(w_lo >> 12u, w_lo >> 15u, w_lo >> 18u, w_lo >> 21u) & 7u);
+    uint code10 = ((w_lo >> 30u) & 3u) | ((w_hi & 1u) << 2u);
+    vec4 q2 = decode_c3_sel4(uvec4((w_lo >> 24u) & 7u, (w_lo >> 27u) & 7u, code10, (w_hi >> 1u) & 7u));
+    vec4 q3 = decode_c3_sel4(uvec4(w_hi >> 4u, w_hi >> 7u, w_hi >> 10u, w_hi >> 13u) & 7u);
+
+    float scale = uintBitsToFloat(w_hi & 0xFFFF0000u);
+    return scale * ((dot(q0, x0) + dot(q1, x1)) + (dot(q2, x2) + dot(q3, x3)));
+}
 
 float dot_p_with_2vec4(uint p, vec4 v0, vec4 v1) {
     vec4 q0 = vec4(
@@ -67,68 +89,79 @@ void main() {
     uint warp_y = gl_LocalInvocationID.y;
     uint linear_tid = warp_y * 32u + b;
 
-    uint k = gl_WorkGroupID.y;
+    uint tok_idx = gl_WorkGroupID.y / pc.top_k;
+    uint k = gl_WorkGroupID.y % pc.top_k;
     uint is_up = gl_WorkGroupID.z;
+
+    uvec4 exp_info = active_experts[tok_idx * pc.top_k + k];
+    if (exp_info.x == 0xFFFFFFFFu) {
+        return;
+    }
 
     uint n_vec4 = pc.d_model / 4u;
     uint n_blocks = pc.d_model / 64u;
+    uint x_tok_base = tok_idx * n_vec4;
 
-    // 1. Cooperative load of x into shared memory
+    // 1. Cooperative load into bank-conflict-free transposed s_x[sub][blk]
     for (uint i = linear_tid; i < n_vec4; i += 128u) {
-        s_x[i] = x_vec4[i];
+        s_x[i & 15u][i >> 4u] = x_vec4[x_tok_base + i];
     }
     barrier();
 
     // 2. Cooperative precomputation of block sums x_sum[0..n_blocks]
-    if (linear_tid < n_blocks) {
-        uint base = linear_tid * 16u;
-        vec4 sum_a = (s_x[base + 0u] + s_x[base + 1u]) + (s_x[base + 2u] + s_x[base + 3u]);
-        vec4 sum_b = (s_x[base + 4u] + s_x[base + 5u]) + (s_x[base + 6u] + s_x[base + 7u]);
-        vec4 sum_c = (s_x[base + 8u] + s_x[base + 9u]) + (s_x[base + 10u] + s_x[base + 11u]);
-        vec4 sum_d = (s_x[base + 12u] + s_x[base + 13u]) + (s_x[base + 14u] + s_x[base + 15u]);
-        vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
-        s_x_sum[linear_tid] = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+    if (pc.quant_type != 6u) {
+        if (linear_tid < n_blocks) {
+            vec4 sum_a = (s_x[0u][linear_tid]  + s_x[1u][linear_tid])  + (s_x[2u][linear_tid]  + s_x[3u][linear_tid]);
+            vec4 sum_b = (s_x[4u][linear_tid]  + s_x[5u][linear_tid])  + (s_x[6u][linear_tid]  + s_x[7u][linear_tid]);
+            vec4 sum_c = (s_x[8u][linear_tid]  + s_x[9u][linear_tid])  + (s_x[10u][linear_tid] + s_x[11u][linear_tid]);
+            vec4 sum_d = (s_x[12u][linear_tid] + s_x[13u][linear_tid]) + (s_x[14u][linear_tid] + s_x[15u][linear_tid]);
+            vec4 sum_all = (sum_a + sum_b) + (sum_c + sum_d);
+            s_x_sum[linear_tid] = (sum_all.x + sum_all.y) + (sum_all.z + sum_all.w);
+        }
+        barrier();
     }
-    barrier();
 
-    uvec4 exp_info = active_experts[k];
     uint weights_offset_u32 = (is_up == 0u) ? exp_info.x : exp_info.y;
 
     uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
     float block_dot = 0.0;
 
     if (row_idx < pc.n_ff && b < n_blocks) {
-        uint block_base = weights_offset_u32 + row_idx * (n_blocks * 9u) + b * 9u;
+        if (pc.quant_type == 6u) {
+            uint block_base = weights_offset_u32 + row_idx * (n_blocks * 8u) + b * 8u;
+            block_dot =
+                (dot_clifford3_word64(weights_u32[block_base + 0u], weights_u32[block_base + 1u], b, 0u) +
+                 dot_clifford3_word64(weights_u32[block_base + 2u], weights_u32[block_base + 3u], b, 4u)) +
+                (dot_clifford3_word64(weights_u32[block_base + 4u], weights_u32[block_base + 5u], b, 8u) +
+                 dot_clifford3_word64(weights_u32[block_base + 6u], weights_u32[block_base + 7u], b, 12u));
+        } else {
+            uint block_base = weights_offset_u32 + row_idx * (n_blocks * 9u) + b * 9u;
 
-        uint meta = weights_u32[block_base];
-        vec2 dm = unpackHalf2x16(meta);
-        float d_scale = dm.x;
-        float m_bias = dm.y;
+            uint meta = weights_u32[block_base];
+            vec2 dm = unpackHalf2x16(meta);
+            float d_scale = dm.x;
+            float m_bias = dm.y;
 
-        uint xv_base = b * 16u;
-        uint p0 = weights_u32[block_base + 1u];
-        uint p1 = weights_u32[block_base + 2u];
-        uint p2 = weights_u32[block_base + 3u];
-        uint p3 = weights_u32[block_base + 4u];
-        uint p4 = weights_u32[block_base + 5u];
-        uint p5 = weights_u32[block_base + 6u];
-        uint p6 = weights_u32[block_base + 7u];
-        uint p7 = weights_u32[block_base + 8u];
+            uint p0 = weights_u32[block_base + 1u];
+            uint p1 = weights_u32[block_base + 2u];
+            uint p2 = weights_u32[block_base + 3u];
+            uint p3 = weights_u32[block_base + 4u];
+            uint p4 = weights_u32[block_base + 5u];
+            uint p5 = weights_u32[block_base + 6u];
+            uint p6 = weights_u32[block_base + 7u];
+            uint p7 = weights_u32[block_base + 8u];
 
-        float inner =
-            dot_p_with_2vec4(p0, s_x[xv_base + 0u],  s_x[xv_base + 1u]) +
-            dot_p_with_2vec4(p1, s_x[xv_base + 2u],  s_x[xv_base + 3u]) +
-            dot_p_with_2vec4(p2, s_x[xv_base + 4u],  s_x[xv_base + 5u]) +
-            dot_p_with_2vec4(p3, s_x[xv_base + 6u],  s_x[xv_base + 7u]) +
-            dot_p_with_2vec4(p4, s_x[xv_base + 8u],  s_x[xv_base + 9u]) +
-            dot_p_with_2vec4(p5, s_x[xv_base + 10u], s_x[xv_base + 11u]) +
-            dot_p_with_2vec4(p6, s_x[xv_base + 12u], s_x[xv_base + 13u]) +
-            dot_p_with_2vec4(p7, s_x[xv_base + 14u], s_x[xv_base + 15u]);
+            float inner =
+                (dot_p_with_2vec4(p0, s_x[0u][b],  s_x[1u][b])  + dot_p_with_2vec4(p1, s_x[2u][b],  s_x[3u][b])) +
+                (dot_p_with_2vec4(p2, s_x[4u][b],  s_x[5u][b])  + dot_p_with_2vec4(p3, s_x[6u][b],  s_x[7u][b])) +
+                (dot_p_with_2vec4(p4, s_x[8u][b],  s_x[9u][b])  + dot_p_with_2vec4(p5, s_x[10u][b], s_x[11u][b])) +
+                (dot_p_with_2vec4(p6, s_x[12u][b], s_x[13u][b]) + dot_p_with_2vec4(p7, s_x[14u][b], s_x[15u][b]));
 
-        block_dot = d_scale * inner + m_bias * s_x_sum[b];
+            block_dot = d_scale * inner + m_bias * s_x_sum[b];
+        }
     }
 
-    uint out_idx = k * pc.n_ff + row_idx;
+    uint out_idx = (tok_idx * pc.top_k + k) * pc.n_ff + row_idx;
 
     if (gl_SubgroupSize == 32u) {
         float total_dot = subgroupAdd(block_dot);
