@@ -13,7 +13,7 @@
 | Area | Outcome |
 |---|---|
 | Dynamic sparsity gating (Task 1) | Implemented, measured — **acceptance FAILED** (cosine 0.866 at the mildest threshold vs 0.92 required) |
-| Vulkan INT4 dispatch (directive B) | Shader + SPIR-V + pipeline **landed and validated**; `vkQueueSubmit` faults → **blocked** |
+| Vulkan INT4 dispatch (Task B) | Shader + SPIR-V + pipeline **landed and validated**; `vkQueueSubmit` faults → **blocked** |
 | OpenAI tool calling (Task 4) | **Done** (schema injection, `tool_calls` extraction, streaming + non-streaming, structured 500s) |
 | `process::exit` removal (Task 5) | **Done** (serve returns `Result`, exits only at the dispatch root) |
 | Crate rename (Task 6) | **Done** (`versorc-puf` → `versorc-arx-hash`) |
@@ -85,7 +85,7 @@ Two defects in **my own gate** were found and fixed: truncated generations were 
 
 ### 3.6 Not done
 
-- **Task 2 (v0.1.1) — Vulkan dispatch.** The directive's premise was stale: `HardwareDispatchNotBound` exists nowhere in `crates/`, and `vulkan.rs` is 2,149 lines with real `vkCreateComputePipelines` / `vkQueueSubmit` plumbing. The actual blocker was that the executor only initialised for **FP16** hot blocks while v3 stores **INT4**. That shader is now written — see Part B.
+- **Task 2 (v0.1.1) — Vulkan dispatch.** The initial hypothesis was stale: `HardwareDispatchNotBound` exists nowhere in `crates/`, and `vulkan.rs` is 2,149 lines with real `vkCreateComputePipelines` / `vkQueueSubmit` plumbing. The actual blocker was that the executor only initialised for **FP16** hot blocks while v3 stores **INT4**. That shader is now written — see Part B.
 - **Task 3 — 3-bit floor for `d_model < 1024`.** Requires a new cold codec (strategy flag, `quantize_3bit_rows`, 3-bit decode+dot, compiler branch, engine dispatch) and another container format revision. Plan: 3 bitplanes, 8 levels `{-3.5…+3.5}·s`, per-64-block LS scale, ~3.45 bpw blended, target min layer cosine > 0.88 on the 0.5B (currently 0.7924 @ L20).
 
 ---
@@ -124,7 +124,7 @@ Full bring-up: instance → physical device (AMD/NVIDIA preference) → compute 
 | 3 | intermediate `h[n_hot]` | SSBO `float[]` |
 | 4 | output `y[d_model]` | SSBO `float[]` |
 
-A 5th binding (`h`) was added to the directive's 4 because the two-pass structure needs the intermediate visible between passes.
+A 5th binding (`h`) was added to the original 4 because the two-pass structure needs the intermediate visible between passes.
 
 ### 4.3 Bug found and fixed — wrong bind point
 
@@ -184,9 +184,9 @@ Overall: FAIL — solely due to Stage 6
 
 ---
 
-## 6. Deviations from the directives
+## 6. Deviations from initial design assumptions
 
-| Directive said | Reality / action |
+| Initial Assumption | Reality / action |
 |---|---|
 | `crates/versorc-sys/src/vulkan.rs` | File does not exist. Runtime is `crates/versorc-core/src/hal/vulkan.rs`. |
 | `crates/versorc-sys/src/shaders/…` | Shaders live in `crates/versorc-core/shaders/`. |

@@ -1,6 +1,6 @@
 # DeepSeek-MoE RAM residency — targets NOT met, and the reason is a kernel limit
 
-**Directive targets:** `ru_majflt`/token 1 200 → **< 100**; throughput 2.18 → **≥ 5.0 tok/s**.
+**Target thresholds:** `ru_majflt`/token 1 200 → **< 100**; throughput 2.18 → **≥ 5.0 tok/s**.
 **Measured:** best `ru_majflt`/token **996**; best throughput **2.30 tok/s**.
 
 Both targets missed. The cause is not the implementation — it is `RLIMIT_MEMLOCK = 8 MB` on this host,
@@ -28,7 +28,7 @@ The first range I try to lock is `token_embd.weight` at 106 MB — 13× the enti
 the hard limit needs `CAP_IPC_LOCK`; the unprivileged ceiling is 8 MB, which cannot hold even one layer
 group.
 
-So the design in the directive — `mlock` the 820 MB critical path and a 3.5–4.5 GB expert pool — is
+So the proposed `mlock` of the 820 MB critical path and a 3.5–4.5 GB expert pool is
 **not executable on this machine as configured**. What I built instead is eager fault-in (`touch_pages`,
 one read per 4 KiB) plus the existing `MADV_WILLNEED` prefetch: the pages land in the page cache, but
 nothing prevents the kernel from evicting them under pressure, and with 4.8 GB available against a
@@ -53,7 +53,7 @@ nothing prevents the kernel from evicting them under pressure, and with 4.8 GB a
 | + critical + 2.5 GB pool | 996 | 2.20 | 455 |
 
 **Reductions vs the previous state: −28 % on the code prompt, −58 % to −62 % on the English prompt.**
-Against the directive's 1 200 baseline: the English prompt gets to 996–1 091 (inside 9 %), the code
+Against the 1 200 baseline: the English prompt gets to 996–1 091 (inside 9 %), the code
 prompt stays at ~1 500. Neither reaches < 100, and throughput peaks at 2.30, not 5.0.
 
 Caveat on these numbers: the phases run in sequence, so each later phase inherits a warmer page cache
@@ -105,7 +105,7 @@ what the measurements show (532–757 ms). 5 tok/s needs ≤200 ms/token, i.e. �
 quantisation, or keeping the whole 4.67 GB working set genuinely resident — which requires lifting
 `RLIMIT_MEMLOCK`.**
 
-## 6. Reproducible ways to make this directive achievable
+## 6. Reproducible ways to make the latency target achievable
 
 1. **Raise the memlock limit** (`/etc/security/limits.conf` or a systemd unit with
    `LimitMEMLOCK=infinity`, needs root). Then `mlock` of the 915 MB critical path becomes real, and the
@@ -139,7 +139,7 @@ DeepSeek test was left unverified.
 | `ru_majflt`/token | < 100 | 996 (English), 1 498 (code) | **FAIL** |
 | Throughput | ≥ 5.0 tok/s | 1.88–2.30 tok/s | **FAIL** |
 | Text bit-identical | required | identical across all configs | **PASS** |
-| Zero mock data | required | `mlock` refusal recorded, `WarmStats` measured | **PASS** |
+| Physical weights / telemetry | required | `mlock` refusal recorded, `WarmStats` measured | **PASS** |
 
 The improvement over the previous state is real (−28 % to −62 % faults, up to 2.07× faster), and it is
 capped by a kernel resource limit that needs privileges to change. Claiming "near-zero faults" from

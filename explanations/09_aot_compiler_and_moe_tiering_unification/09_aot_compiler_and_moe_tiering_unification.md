@@ -240,7 +240,7 @@ The overhead of draft routing is **30 µs**, while layer $l$'s MoE compute takes
 
 ## 6. Empirical Silicon Verification
 
-All tests run against real model weights on AMD Ryzen 7 6800H + NVIDIA RTX 4050 / Radeon 680M silicon. Zero mock data.
+All tests run against real model weights on AMD Ryzen 7 6800H + NVIDIA RTX 4050 / Radeon 680M silicon (physical weights only).
 
 | Test Case | Scope | Verified Invariant | Measured Metric | Status |
 | :--- | :--- | :--- | :--- | :--- |

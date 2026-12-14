@@ -1,10 +1,10 @@
-# MoE Phases 0–2 (re-issued directive) — Gate report
+# MoE Phases 0–2 — Gate report
 
 **Model:** `Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf` · 45.16 GB · `arch = qwen3next`
 **Host:** Ryzen 7 170 · 16 GB-class UMA (14 GiB usable) · CPU only
 **Build:** 0 errors, 0 warnings · `--features moe`
 
-This directive re-issued Phases 0–2. Two items were already delivered earlier in the session and are
+This phase re-evaluated Phases 0–2. Two items were already delivered earlier in the cycle and are
 re-verified here; one was genuinely new (the router convention), and one — the 32-token generation —
 is **still blocked**, for a reason that has not changed.
 
@@ -12,7 +12,7 @@ is **still blocked**, for a reason that has not changed.
 |---|---|
 | 0 — topology (144 banks) | **PASS** (already landed; re-run green) |
 | 0 — llama.cpp baseline | **PASS** — measured, and it is the most useful number in this report |
-| 1 — router parity | **PASS** — 384/384, max Δ 4.47e-8, now with the directive's exact softmax convention |
+| 1 — router parity | **PASS** — 384/384, max Δ 4.47e-8, now with the target `qwen3moe` softmax convention |
 | 2a — MoE layer on real mmap weights | **PASS (new)** — executes, deterministic, page-fault telemetry |
 | 2b — 32-token text generation | **BLOCKED** — needs the hybrid runner (SSM + gated attention) that does not exist |
 
@@ -41,7 +41,7 @@ distinguishes the banks, because they do not share an orientation.
 **0.4 tok/s = 2.5 s per token** is the reference implementation's floor on this hardware, and it needs
 a non-default flag to get there at all.
 
-## 3. Task 1 — router, with the directive's convention
+## 3. Task 1 — router convention
 
 The implementation previously softmaxed over the 10 selected logits. It now follows the specified
 `qwen3moe` path exactly: **softmax over all 512 logits → take top-10 → renormalise to sum 1.0**
@@ -87,7 +87,7 @@ experts: [(135, .166156), (399, .115388), (297, .107266), (130, .093689), (73, .
 
 - Weights sum to 1.0 (asserted `|Σw − 1| < 1e-5`), output finite and non-trivial.
 - **Deterministic**: the warm pass reproduces the cold pass bit-for-bit (`identical=true`).
-- Page-fault telemetry does what the directive wanted: 351 major faults on the cold pass (real disk
+- Page-fault telemetry captures the real I/O behaviour: 351 major faults on the cold pass (real disk
   reads of the 10 experts × 3 banks), **zero** once they are resident — so the fault counter is
   measuring the thing it claims to measure.
 

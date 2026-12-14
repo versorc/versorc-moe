@@ -6,7 +6,7 @@
 
 **Bottom line:** the model loads, routes, generates and repeats deterministically on the real 10.85 GB
 file — **1.4–3.0 tok/s**, 162 routed activations per token, real disk fault telemetry. **The output is
-not coherent**: it degenerates into repeated CJK fragments after 2–4 tokens. The directive's coherence
+not coherent**: it degenerates into repeated CJK fragments after 2–4 tokens. The coherence
 gate is **FAILED**, and it is committed as a failing `#[ignore]`d test with its evidence rather than
 deleted or loosened.
 

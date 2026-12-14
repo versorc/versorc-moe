@@ -7,7 +7,7 @@
 
 ## Task 1 — speculative residual routing: Recall@6 = 84.7 % / 86.1 %
 
-The draft oracle now does exactly what the directive specifies: at layer L, immediately after the
+The draft oracle now implements speculative cross-layer routing: at layer L, immediately after the
 attention residual, layer **L+1's own `ffn_norm`** is applied to `x_attn^(L)` and layer **L+1's router**
 is evaluated on it — one whole FFN before the true routing input exists. The predicted top-6 are
 `MADV_WILLNEED`-ed, then layer L's FFN runs (~10–20 ms) while the kernel resolves the pages.
@@ -54,7 +54,7 @@ Real DeepSeek routers, 128 tokens, 27 MoE layers, top-6 → **20 736 activations
 | 1.0 GB | **SLRU** | **89.5 %** | 158 | **443** |
 
 11× and 31× fewer evictions, and hit rates that go from thrashing to usable. The mechanism is exactly
-the one the directive describes: under pure frequency+recency every new expert displaces a core one,
+the expected pathology: under pure frequency+recency every new expert displaces a core one,
 so nothing survives; segmentation means a first-touch outlier can only take a probationary slot.
 
 Two honesty notes:
@@ -70,7 +70,7 @@ expert, and SLRU keeps at least as many real experts resident as the previous po
 
 ## Task 3 — homogeneous AOT INT4 expert compaction: NOT IMPLEMENTED
 
-Not attempted. The claim in the directive — 6.31 MB → **3.54 MB** per expert (43.9 %), capacity
+Not attempted. The projected target — 6.31 MB → **3.54 MB** per expert (43.9 %), capacity
 396 → 706 experts in a 2.5 GB pool, cosine ≥ 0.995 vs the GGUF reference — is **unverified here**, and
 I am not going to restate it as if it were measured.
 

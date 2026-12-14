@@ -49,7 +49,7 @@ cfg.is_moe()                                    // n_experts > 0
 cfg.expert_bytes(bits_per_weight)               // gate+up+down bank size
 ```
 
-No `TransformerConfig` existed before this change — the transformer was assembled from loose metadata at load time. This is the struct the directive asked for, and it is what a MoE loader will read.
+No `TransformerConfig` existed before this change — the transformer was assembled from loose metadata at load time. This is the target struct, and it is what a MoE loader will read.
 
 ### 3.2 3-D expert tensors (`crates/versorc-core/src/gguf/`)
 
@@ -103,7 +103,7 @@ Four tests pin the behaviour: budget-respecting promotion with exactly one evict
 
 ## 6. Limits, stated plainly
 
-1. **No MoE model on this host.** Every MoE test runs against the real dense GGUF and asserts *absence* plus the dims→shape arithmetic. End-to-end expert loading is **NOT_RUN** — there is no `*.gguf` with `ffn_*_exps.weight` here, and fabricating one would violate the zero-mock rule.
+1. **No MoE model on this host.** Every MoE test runs against the real dense GGUF and asserts *absence* plus the dims→shape arithmetic. End-to-end expert loading is **NOT_RUN** — there is no `*.gguf` with `ffn_*_exps.weight` here, and fabricating one would invalidate physical verification.
 2. **The residency registry is not wired to the executor.** No expert is currently uploaded to a Vulkan SSBO slot by `ExpertRegistry`; that needs the indirect-dispatch path described in `DIAGNOSTIC_LATENCY_AND_MOE_SPEC.md` §3.3.
 3. **`TransformerConfig` is not yet consumed** by the loader — it reads the same metadata the loader reads, in one typed place, ready for the MoE branch.
 4. **`Experimental_collapse` prefetch remains cold-only.** With `n_cold = 0` in the shipped container the branch is unreachable either way.

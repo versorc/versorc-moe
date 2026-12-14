@@ -118,11 +118,11 @@ measured reason for the first; the second and third are unstarted rather than sa
 
 ## 5. Uncompromising verdict
 
-**Physically eliminated by this architecture on this machine: nothing.** The one thing the directive
-proposed to eliminate — per-layer submission overhead — was measured at **0.1 % of the token budget**,
+**Physically eliminated by this architecture on this machine: nothing.** The one bottleneck the proposal
+aimed to eliminate — per-layer submission overhead — was measured at **0.1 % of the token budget**,
 so eliminating it changes nothing that can be observed outside noise.
 
-**Already satisfied before the directive:** `ru_majflt ≈ 0` (8 in 476 real dispatches) and
+**Already satisfied before the audit:** `ru_majflt ≈ 0` (8 in 476 real dispatches) and
 `RssAnon = 20.7 MiB`. These were never bottlenecks on this path; the 3,600 MiB figure they were compared
 against was `ru_maxrss`, i.e. the container's file-backed pages, not heap.
 

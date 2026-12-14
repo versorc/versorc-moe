@@ -26,7 +26,7 @@ The English prompt now produces a factual sentence that continues correctly thro
 the capital of France, is the most visited by…". That is the test that matters: the same runtime, same
 weights, one arithmetic convention changed.
 
-## The invariant audit the directive asked for
+## Router invariant audit
 
 | Invariant | Status |
 |---|---|
@@ -70,7 +70,7 @@ argument: -no-cnv` — this build does not accept that flag.
 So the external comparison is **NOT DONE**. I am not going to claim the runtime is validated against
 llama.cpp on the code prompt; only the English prompt has a self-consistent, coherent result.
 
-## Deliverables from the directive (Task 1 / Task 2)
+## Deliverables (Task 1 / Task 2)
 
 | Item | Status |
 |---|---|

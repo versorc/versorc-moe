@@ -1,6 +1,6 @@
 # DeepSeek-MoE prefetch executor — 68 % / 59.5 % fewer major faults, output bit-identical
 
-**Directive:** turn the passive arbiter into an active prefetch executor and collapse the ~2 089
+**Goal:** turn the passive arbiter into an active prefetch executor and collapse the ~2 089
 `ru_majflt`/token. **Result: 68.0 % and 59.5 % reductions on the two prompts, throughput 0.75 → 1.96
 and 1.15 → 2.18 tok/s, text bit-identical.**
 
@@ -8,7 +8,7 @@ and 1.15 → 2.18 tok/s, text bit-identical.**
 
 ## 1. One correction to the premise (and why it matters)
 
-The directive asks for prefetch of layer L's experts "one layer in advance, since routing for layer L
+The design targets prefetch of layer L's experts "one layer in advance, since routing for layer L
 completes while layer L-1 executes". That is not how a sequential decoder works: **layer L's router
 input is layer L-1's FFN output**, so L's routing does not exist until L starts. There is no free
 lookahead slot.
@@ -53,7 +53,7 @@ Prefetch overhead: 20 898 and 22 842 `madvise` calls per 16-token run (~1 300 pe
 6 experts × 3 banks, doubled by predictive + same-layer issue). At ~1–2 µs per syscall that is 1.3–2.6 ms
 per token against the ~400–800 ms saved.
 
-The absolute numbers are higher than the directive's 2 089 baseline because that figure came from a
+The absolute numbers are higher than the 2 089 baseline because that figure came from a
 32-token run on a warm model instance; these A/B phases each start cold, which inflates both sides
 equally. The *ratio* is the comparable quantity, and both sides were measured under identical
 conditions.

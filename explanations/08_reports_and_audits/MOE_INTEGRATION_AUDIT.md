@@ -16,7 +16,7 @@
 | New bins `versorc_benchmark`, `versorc_online_test`, `sparsity_stress_test` | **Present, run on synthetic data** |
 | Dense INT4 pipeline | **Unchanged** — same numbers as before the update |
 
-### 1.1 The new modules, measured against Zero Mock Data
+### 1.1 The new modules, audited for physical backing
 
 | Module | Claim | What the code actually does |
 |---|---|---|
@@ -40,7 +40,7 @@ The new index describes two reports inaccurately; the files themselves are corre
 
 ## 2. MoE audit matrix
 
-| Directive task | Status | Evidence |
+| Task | Status | Evidence |
 |---|---|---|
 | **1a.** Metadata extraction (`expert_count`, `expert_used_count`, `expert_shared_count`, `expert_feed_forward_length`) | **Implemented** | `TransformerConfig::from_gguf` (`crates/versorc-runtime/src/transformer.rs`); parses the four keys plus `block_count`, `embedding_length`, `feed_forward_length` |
 | **1b.** 3-D expert tensor mapping | **Implemented, positive case NOT_RUN** | `reader.expert_shape()` / `expert_tensors()` / `is_expert_tensor()`; no GGUF on this host contains `*_exps.weight` |
@@ -103,7 +103,7 @@ The MoE fields are real reads of the companion GGUF, not constants: they will po
 
 | Item | Why |
 |---|---|
-| MoE end-to-end inference (`audit_moe_e2e`) | no MoE GGUF on the host; the `Huihui-Qwen3-Coder-Next` file named in the directive is absent |
+| MoE end-to-end inference (`audit_moe_e2e`) | no MoE GGUF on the host; the target `Huihui-Qwen3-Coder-Next` file is absent |
 | Router parity against a reference implementation | would require the same model's `ffn_gate_inp.weight` output to compare; no such tensor exists locally |
 | Vulkan indirect dispatch per expert | no expert bank to bind, and the shader/dispatch model still assumes one dense block |
 | Residency in the hot path | engine has no MoE branch; wiring it against a dense model would prove nothing |

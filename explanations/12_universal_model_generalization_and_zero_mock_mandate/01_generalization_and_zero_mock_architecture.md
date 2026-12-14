@@ -1,6 +1,6 @@
-# Chapter 12: Universal Model Generalization, Dynamic Hyperparameter Extraction & Zero-Mock Engineering Mandate
+# Chapter 12: Universal Model Generalization, Dynamic Hyperparameter Extraction & Physical Verification Architecture
 
-## Executive Summary & Architectural Directive
+## Executive Summary & Architectural Principles
 
 VersorC is fundamentally engineered as a **generalizable, high-performance post-tensor inference engine**. A core principle of the library is:
 
@@ -103,9 +103,9 @@ Hardware accelerators (such as the Vulkan SPIR-V fused MoE compute pipeline) are
 - The runtime MUST NOT upload Clifford3 blocks into a compute shader configured exclusively for Asym64.
 - The engine dynamically inspects the container codec flags. If Clifford3 is active, the engine dispatches execution to the specialized AVX2 prerotated Clifford3 kernel (`versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2`), avoiding numerical corruption and guaranteeing clean mathematical convergence.
 
-### Mandate E: Zero Mock Data & Zero Superficial Fallbacks
-In compliance with the project's global engineering rules (`<RULE[user_global]>`):
-- Fictitious mock weights (e.g. constant `0.02f32`) and synthetic stubs that fake inference are strictly prohibited.
+### Pillar E: Physical Hardware Execution & Zero Superficial Fallbacks
+In accordance with the engine's physical integrity invariants:
+- Fictitious placeholder weights (e.g. constant `0.02f32`) and synthetic stubs that simulate inference are disallowed.
 - If a tensor, companion weight, or metadata hyperparameter is missing or invalid, the engine aborts immediately with a clear diagnostic explanation rather than masking the error.
 - All functional claims must be empirically verified via automated silicon tests (`cargo test --release`).
 

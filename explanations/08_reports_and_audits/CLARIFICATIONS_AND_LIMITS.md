@@ -58,7 +58,7 @@ parser's positive branch is unexercised.
 
 ---
 
-## 3. "`vulkan_compute_bridge.rs` loads a library that does not exist; `hysteresis_router_2bit.rs` and `sparsity_stress_test` run on synthetic data. Under the zero-mock rule they should be deleted or archived."
+## 3. "`vulkan_compute_bridge.rs` loads a library that does not exist; `hysteresis_router_2bit.rs` and `sparsity_stress_test` run on synthetic data and should be deleted or archived."
 
 **Correct, and now gated.** Previously they shipped in the default build. Change:
 

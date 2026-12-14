@@ -1,8 +1,8 @@
 # INTERNAL_RSS_AND_VRC_ASYM64_REPORT — RSS attribution and `.vrc` v5 Asymmetric-64
 
-**Mandate:** META-SYSTEM DIRECTIVE — internal RSS reclamation (3.6 GiB → <0.5 GiB) and `.vrc` v5
+**Scope:** Internal RSS reclamation (3.6 GiB → <0.5 GiB) and `.vrc` v5
 Asymmetric-64 MoE compaction.
-**Host:** `cyclop-station`, Linux 6.18.59-1-lts, 15,665,008 KiB RAM.
+**Environment:** Local Linux 6.18.59-1-lts x86_64 workstation, 15,665,008 KiB RAM.
 **Model:** `models/deepseek-moe-16b-base-q4_k_m.gguf`; cfg measured from the file:
 `L=28 d_model=2048 heads=16/16 hd=128 E=64 top_k=6 shared=2 d_ff_exp=1408 dense=1 vocab=102400`.
 **Date:** 2026-10-31.
@@ -21,7 +21,7 @@ requires.
 **Phase 2 — format implemented and correct, one gate fails.** The 36-byte Asymmetric-64 block is exact:
 1,622,016 B for `down_exps`, **zero padding**, 4.50 bpw, fused dequant-dot verified against the
 materialised dot to <1e-5. On real weights it improves fidelity over symmetric-64
-(**0.995982 / 0.996434 vs 0.994175**) — but the directive's target **`cosine ≥ 0.997` is not met**:
+(**0.995982 / 0.996434 vs 0.994175**) — but the target **`cosine ≥ 0.997` is not met**:
 the best possible encoder for this format reaches **0.996434**, 0.00057 short. The end-to-end
 composed-expert gate (`≥ 0.996`) **passes at 0.996325**.
 
@@ -75,20 +75,20 @@ same model, different cache state: `ru_maxrss` tracks the OS, not the allocator.
 
 ### 2.1 Geometry, verified against the file
 
-| Check | Directive | Measured |
+| Check | Target | Measured |
 | :--- | :--- | :--- |
-| `d_ff_exp / 64` | 22 blocks/row, zero remainder | 1408/64 = **22** ✓ |
-| `d_model / 64` | 32 blocks/row, zero remainder | 2048/64 = **32** ✓ |
-| `down_exps` weights | 2048 × 1408 | 2,883,584 ✓ |
-| Q8_0 reference size | 3,063,808 B | **3,063,808 B** ✓ (type 8, `dims=[1408, 2048, 64]`) |
-| asym64 size | 1,622,016 B, 0 padding | **1,622,016 B**, `len % 36 == 0` ✓ |
-| bits per weight | 4.50 | **4.50** ✓ |
-| reduction vs Q8_0 | −47.1 % | **−47.06 %** ✓ |
+| `d_ff_exp / 64` | 22 blocks/row, zero remainder | 1408/64 = **22** [PASS] |
+| `d_model / 64` | 32 blocks/row, zero remainder | 2048/64 = **32** [PASS] |
+| `down_exps` weights | 2048 × 1408 | 2,883,584 [PASS] |
+| Q8_0 reference size | 3,063,808 B | **3,063,808 B** [PASS] (type 8, `dims=[1408, 2048, 64]`) |
+| asym64 size | 1,622,016 B, 0 padding | **1,622,016 B**, `len % 36 == 0` [PASS] |
+| bits per weight | 4.50 | **4.50** [PASS] |
+| reduction vs Q8_0 | −47.1 % | **−47.06 %** [PASS] |
 
 The stored layout is `ne0`-first: `gate`/`up` are `[2048, 1408, 64]` and `down` is `[1408, 2048, 64]`.
 In both cases the contiguous row *is* the dot-product operand (`d_model` for gate/up, `d_ff_exp` for
-down), so a 64-element block never straddles a row and the 22-block `Σx` precompute applies to the down
-projection as written in the directive. Concrete benefit: `Σx` is 22 floats per input row, reused by
+down), so a 64-element block never straddles a row and the 22-block `Σx` precompute applies cleanly to the down
+projection. Concrete benefit: `Σx` is 22 floats per input row, reused by
 every block of that row.
 
 ### 2.2 Fidelity, measured on `blk.1.ffn_down_exps.weight` expert 0
@@ -103,7 +103,7 @@ so a shortfall cannot be blamed on the reference.
 | asymmetric 64, min-max (as specified) | 36 B / 64 w, 4.50 bpw | 0.995982 | FAIL |
 | asymmetric 64, least-squares encoder | 36 B / 64 w, 4.50 bpw | **0.996434** | **FAIL** |
 
-* The directive's quoted symmetric ceiling **0.9942 reproduces to 3e-5** — that premise is confirmed.
+* The expected symmetric ceiling **0.9942 reproduces to 3e-5** — that premise is confirmed.
 * The zero-point is genuinely worth **+0.0018 (min-max) / +0.0023 (least-squares)**. The *mechanism*
   claim is vindicated.
 * The *outcome* claim — "mathematically restores the missing zero-point to cross `cosine ≥ 0.997`" — is
@@ -121,7 +121,7 @@ so a shortfall cannot be blamed on the reference.
 | `down_exps` (Q8_0 → asym64) | 1,622,016 | 0.996434 |
 | **composed expert l1e0** | **4,866,048** | **0.996325** — gate `≥ 0.996`: **PASS** |
 
-Footprint: **6,307,840 → 4,866,048 B = −22.86 %**, not the −26.4 % in the directive (that figure divides
+Footprint: **6,307,840 → 4,866,048 B = −22.86 %**, vs the theoretical −26.4 % projection (that figure divides
 by 6.61 MB rather than the measured 6.30784 MB).
 
 Note the composite passes while its component fails: the expert output is dominated by the gate/up path,

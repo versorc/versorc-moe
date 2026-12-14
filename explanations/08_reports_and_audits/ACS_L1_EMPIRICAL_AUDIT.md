@@ -49,7 +49,7 @@ codebook to beat a 4.5 bpw codec by 1.1 points of cosine while spending 4.5× fe
 
 ## 2. Error attribution: rotation vs codebook boundary
 
-The directive's closing condition — *"document the exact error contribution of the Hadamard rotation
+The target closing condition — *"document the exact error contribution of the Hadamard rotation
 versus the E8P lattice quantization boundary"* — is answered exactly, by measuring each stage:
 
 | Stage | Measured cosine | Loss attributable |

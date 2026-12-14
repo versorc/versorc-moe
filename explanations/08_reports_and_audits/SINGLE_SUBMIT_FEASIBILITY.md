@@ -31,7 +31,7 @@ What the span actually captures is the barrier waiting for that read traffic to 
 
 ## 3. Why a 28-layer single submit does not fit this engine
 
-The directive assumes the model is an FFN-only graph that can be recorded end to end. It is not:
+The proposal assumes the model is an FFN-only graph that can be recorded end to end. It is not:
 
 ```
 forward_layer_profiled(layer)     ← called from Rust, once per layer
@@ -76,10 +76,10 @@ dd if=<container> of=/dev/null bs=1M count=400 → 1.8 GB/s (single-threaded sys
                                                  not a DRAM ceiling; reported only for provenance)
 ```
 
-`cargo build --release --workspace` → 0 errors, 0 warnings. `cargo test --workspace` → 174 passed, 0 failed, 6 ignored. No source was modified for this directive, so those results are unchanged from the previous phase.
+`cargo build --release --workspace` → 0 errors, 0 warnings. `cargo test --workspace` → 174 passed, 0 failed, 6 ignored. No source was modified during this feasibility audit, so those results are unchanged from the previous phase.
 
 ## 7. Bottom line
 
 The 3.25 ms is not host synchronisation — it is 19.8 MiB of weight traffic at 6.1 GB/s. Deleting all orchestration is worth 1.7 % of token time by direct measurement, and the 50 tok/s target needs a 4.7× reduction in time that only a different memory access pattern (or fewer bytes, which this codec cannot provide) can deliver.
 
-I did not implement the single-submit pipeline because it would have added a GPU port of attention, a staging copy on UMA, and a new failure surface to buy at most 0.6 tok/s — and because the parity and throughput acceptance criteria in the directive (cosine ≥ 0.999, "latency drops drastically") could only have been reported as met by misattributing the cause.
+I did not implement the single-submit pipeline because it would have added a GPU port of attention, a staging copy on UMA, and a new failure surface to buy at most 0.6 tok/s — and because the target parity and throughput criteria (cosine ≥ 0.999, "latency drops drastically") could only have been reported as met by misattributing the cause.

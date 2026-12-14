@@ -34,9 +34,9 @@ Module-level: `__version__`, `SUPPORTED_DEVICES = ["cpu","igpu","dgpu","auto"]`.
 
 **Loading path shares code with the CLI.** `versorc_cli::serve::load_configured_transformer` does container resolution, companion-GGUF lookup, tokenizer construction and transformer assembly — so Python and the binary cannot drift apart in how a model is loaded. No duplicated setup, no second implementation of the model.
 
-## 2. Deviation from the directive, with the reason
+## 2. Spec deviations and rationale
 
-| directive | what was needed | why |
+| Original Spec | Actual Requirement | Why |
 |---|---|---|
 | `pyo3 = "0.21"` | **pyo3 0.26** | the host runs **CPython 3.14.9**; pyo3 0.22.6 (the only version cached) aborts with *"the configured Python interpreter version (3.14) is newer than PyO3's maximum supported version (3.13)"*. 0.26 builds clean against 3.14. |
 | `maturin develop` | direct `.so` import for the check | `maturin` is not installed on this host. `pyproject.toml` is present and correct for `pip install -e .` once maturin is available; the acceptance check instead copies the built artifact to `build/py/versorc_py.so` and imports it. |

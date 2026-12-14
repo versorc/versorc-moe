@@ -1,7 +1,7 @@
 # DIAGNOSTIC_LATENCY_AND_MOE_SPEC
 
 **Host:** AMD Ryzen 7 170 (16T, AVX2+FMA, no AVX-512, TSC 3.194 GHz) · AMD Radeon 680M (RADV REMBRANDT, UMA) · 14 GiB · Linux 6.18.58-lts
-**Binaries:** `cargo build --release` — `versorc-audit autopsy`, `versorc-audit ceiling` (new subcommands, zero mock data: every value below was printed by these runs)
+**Binaries:** `cargo build --release` — `versorc-audit autopsy`, `versorc-audit ceiling` (new subcommands running on physical weights: every value below was printed by these runs)
 **Model:** `models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc` (3.18 bpw, L=28, d_model=1536) + its Q4_K_M GGUF companion
 
 ---

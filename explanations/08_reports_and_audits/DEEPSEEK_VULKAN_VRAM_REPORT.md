@@ -1,6 +1,6 @@
 # DeepSeek-MoE VRAM residency — feasibility measured, implementation NOT delivered
 
-**Directive:** allocate a ~5.2 GB `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` pool on the RTX 4050, upload the
+**Goal:** allocate a ~5.2 GB `VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT` pool on the RTX 4050, upload the
 critical path plus hot experts, and evaluate attention + shared experts from it to eliminate disk page
 faults. **Result: the allocation fits (measured), but the hybrid forward pass was NOT implemented and no
 `ru_majflt` reduction is claimed.**

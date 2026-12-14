@@ -56,9 +56,11 @@ explanations/
 │   └── 01_canonical_vrc_container_format.md   # 64-Byte Aligned Deterministic .vrc Specification, Layer Tables
 │
 ├── 07_verification_and_auditing/              # Empirical Verification, Benchmarking & Proofs
+│   ├── README.md                              # Audit Index & Hard Silicon/Harness KPI Threshold Registry (S1–S7, H1–H3)
 │   ├── 01_layerwise_cosine_fidelity.md        # Layer-by-Layer Cosine Similarity (>0.985), Bounded Angular Drift
 │   ├── 02_hardware_counters_and_zero_alloc.md # Zero Heap Allocations in Hot Loop, L1d/L2 Hit Rates (>98.2%)
-│   └── 03_comprehensive_bandwidth_and_triad.md# Measured Interconnect Bandwidth, Breakeven Speedup (254 tok/s)
+│   ├── 03_comprehensive_bandwidth_and_triad.md# Measured Interconnect Bandwidth, Breakeven Speedup (254 tok/s)
+│   └── 04_silicon_roofline_and_harness_kpi_thresholds.md # Audit 25: VkQueryPool Roofline, Overlap %, Tail p99, tok/J & Harness Bridge
 │
 └── 08_reports_and_audits/                     # Formal Engineering Audits, Profiling & Homologation Records
     ├── CODEBASE_SILICON_AUDIT.md              # Hardware Vectorization & Silicon Utilization Audit
@@ -80,8 +82,16 @@ explanations/
 ├── 11_cross_vendor_vulkan_and_competitive_viability_battery/ # Cross-Vendor Vulkan 1.3 & Viability
 │   └── 01_competitive_viability_and_cross_vendor_vulkan.md # 9-Stage Viability Battery, Zero CUDA, Roofline & Sparsity
 │
-└── 12_universal_model_generalization_and_zero_mock_mandate/ # Universal Generalization & Zero-Mock Directive
-    └── 01_generalization_and_zero_mock_architecture.md # Modulo-64 Silicon Rule, Dynamic Scaling Hyperparameters & VRC6 Specs
+├── 12_universal_model_generalization_and_zero_mock_mandate/ # Universal Generalization & Physical Verification
+│   └── 01_generalization_and_zero_mock_architecture.md # Modulo-64 Silicon Rule, Dynamic Scaling Hyperparameters & VRC6 Specs
+│
+└── updates/                                   # Roadmap Updates, Engineering Changelog & Empirical Benchmarks
+    ├── README.md                              # Master Roadmap Updates Index
+    ├── 01_phase1_hygiene_cli_and_audit_fixes.md # Phase 1: CLI Hygiene, Real Device Telemetry & Audit 20 Strictness
+    ├── 02_phase2_vulkan_batched_prefill.md    # Phase 2: Vulkan 1.3 Batched Prefill (Tiled GEMM + Causal SDPA)
+    ├── 02b_forensic_coherence_audit_and_fixes.md # 4-Way Forensic Coherence Audit & Root-Cause Fixes (Granite & OLMoE)
+    ├── 03_hermes_systemd_service_and_clifford3_gpu_analysis.md # Hermes systemd Service, Clifford3 GPU Analysis & Launch Guide
+    └── 04_phase4_clifford3_algebraic_gpu_acceleration_and_hermes_audit.md # Clifford3 Algebraic GPU Acceleration (102.4 tok/s) & Hermes E2E Tool Loop Audit
 ```
 
 ---
@@ -120,7 +130,7 @@ VersorC implements two distinct high-performance paths:
 | `09_aot_compiler_and_moe_tiering_unification/*` | **Current** — v6 autonomous `.vrc` container, AOT compiler, zero-GGUF execution |
 | `10_vulkan_vram_moe_pipeline_and_quality_alignment/*` | **Current** — Release v0.0.1: 100% VRAM single-submit graph, fused MoE, calibrated QK-Norm (66.8 tok/s) |
 | `11_cross_vendor_vulkan_and_competitive_viability_battery/*` | **Current** — Release v0.0.1: 9-stage competitive viability battery, 100% vendor-agnostic Vulkan 1.3 / SPIR-V execution (NVIDIA dGPU + AMD Radeon iGPU), 85.4 tok/s sustained decode (361.3 GB/s equivalent dense bandwidth), 5.02x Turn-2 prefix cache reuse, 0.705 J/tok (5,109 tok/Wh) |
-| `12_universal_model_generalization_and_zero_mock_mandate/*` | **Current** — Universal Generalization & Zero-Mock Engineering Mandate: Modulo-64 silicon rule, dynamic hyperparameter serialization in VRC6 headers (`embedding_scale`, `residual_scale`, `attention_scale`, `logit_scale`), generalized context budgeting, zero mock fallbacks |
+| `12_universal_model_generalization_and_zero_mock_mandate/*` | **Current** — Universal Generalization & Physical Silicon Verification: Modulo-64 silicon rule, dynamic hyperparameter serialization in VRC6 headers (`embedding_scale`, `residual_scale`, `attention_scale`, `logit_scale`), generalized context budgeting, zero placeholder fallbacks |
 
 ---
 

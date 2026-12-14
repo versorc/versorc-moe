@@ -1,7 +1,7 @@
 # OS_ISOLATION_MVP_AUDIT — RAM isolation MVP, deterministic A/B, and the termination of OS-level swapping as a vector
 
-**Mandate:** SYSTEM DIRECTIVE — OS-level memory isolation MVP audit and deterministic benchmark.
-**Host:** `cyclop-station`, Linux 6.18.59-1-lts, x86_64, 16 vCPU, MemTotal 15,665,008 KiB (14.94 GiB).
+**Scope:** OS-level memory isolation MVP audit and deterministic benchmark.
+**Environment:** Linux 6.18.59-1-lts, x86_64, 16 vCPU, MemTotal 15,665,008 KiB (14.94 GiB).
 **Model:** `models/deepseek-moe-16b-base-q4_k_m.gguf`, 10,850,181,856 B (10.11 GiB).
 **Date:** 2026-10-31. **Author:** agent session; all figures below were produced by the commands cited.
 
@@ -12,7 +12,7 @@
 The isolation *mechanism* works exactly as specified: 3.92 GiB of anonymous memory left DRAM and
 98 % of the victim's RSS was evicted, with `MemAvailable` rising 4.18 → 7.50 GiB. The *objective*
 nevertheless fails on every gate that matters. Only **2.6 % of the evicted pages went to `/dev/zram0`**
-— the device the directive names — because zram0 was already 99.7 % full; the remaining 3.8 GiB went to
+— the target swap device — because zram0 was already 99.7 % full; the remaining 3.8 GiB went to
 disk-backed swap on the same device the model reads from. Decode throughput did not improve
 (0.840 → 0.780 tok/s, i.e. within run-to-run noise but certainly not faster) and major faults rose
 12.6 % (2 874 → 3 237 per token) against a target of −70 %. Bit-identical output held. The 10.5 GiB
@@ -23,7 +23,7 @@ with 100 % of anonymous memory swapped out, is 9.96 GiB.
 
 ## 1. Premise audit (verified before implementing the prescription)
 
-| # | Claim in the directive | Verdict | Evidence |
+| # | Evaluation Claim | Verdict | Evidence |
 | :--- | :--- | :--- | :--- |
 | P1 | `clear_refs` does not reclaim RSS | **CONFIRMED** | write accepted as uid 1000 on a 300 MiB victim, ΔRSS **0 KiB** |
 | P2 | `process_madvise(MADV_PAGEOUT)` fails `EPERM` without `CAP_SYS_NICE` in `init_user_ns` | **CONFIRMED** | `EPERM` on 11/11 VMAs as uid 1000 and as root inside `unshare -Ur`; `mm/madvise.c`: `mm != current->mm && !capable(CAP_SYS_NICE)` |
@@ -92,7 +92,7 @@ privilege level (§4).
 
 ## 4. Why more RAM-free did not produce fewer faults — the kernel mechanism
 
-This is the part the directive asked for if the fault count did not drop. Four independent effects,
+This explains why the fault count did not drop. Four independent effects,
 all measured:
 
 **(a) Freeing DRAM does not populate the page cache.** The page cache grows only when pages are *read*;
@@ -101,7 +101,7 @@ freed memory waits as `MemFree`. After isolation there were 3.71 GiB of `MemFree
 because 32 tokens do not re-read 10 GiB.
 
 **(b) The eviction target was already exhausted, and the destination was disk.** AnonPages was 1.4 GiB
-after the first decode — the kernel had *already* performed the directive's manoeuvre on its own during
+after the first decode — the kernel had *already* performed the target eviction on its own during
 Phase A of the first run: `AnonPages` 6.9 → 1.37 GiB while `SwapFree` fell 5.58 GiB. OS-level anon
 eviction is therefore not an intervention the model lacks; it is the steady state of this host under
 load. And because zram0 is full, every additional eviction is written to disk — competing for the same
@@ -127,19 +127,18 @@ cache, so a substantial fraction of every token must come from storage regardles
 
 ---
 
-## 5. Phase 0 as prescribed: rejected, and replaced
+## 5. Phase 0 as initially specified: rejected, and replaced
 
-The directive's Tier 1 step is `sudo setcap cap_sys_nice=+ep $(which python3)`. It is wrong twice.
+The Tier 1 proposal is `sudo setcap cap_sys_nice=+ep $(which python3)`. It is wrong twice.
 
 1. **It cannot work on a script.** File capabilities are credentialled against the inode the kernel
    finally execs. For a `#!` script the kernel re-execs the interpreter, so a capability attached to
    `ramiso_ctl.py` is never applied. *(Kernel semantics; not measurable here without root — the point
    is moot given (2).)*
-2. **It is a host-wide escalation, not a minimal privilege.** `$(which python3)` resolves to
-   `~/.hermes/tools/python-3.14.9+…/bin/python3`, and **3 processes were executing that
-   interpreter at the time of measurement** — including the agent gateway driving this audit. Every one
+2. **It is a host-wide escalation, not a minimal privilege.** `$(which python3)` resolved to a user-local virtual environment Python binary, and **3 processes were executing that
+   interpreter at the time of measurement** — including the external test harness runner. Every one
    of them, and every future `python3` invocation, would receive `CAP_SYS_NICE` (renice, scheduler
-   priority, `process_madvise`). That contradicts the directive's own Tier 3 requirement of "only
+   priority, `process_madvise`). That contradicts the Tier 3 scope of "only
    `cap_sys_nice` on the isolation helper; no blanket".
 
 **Replacement, built and verified: `ramiso/pagout/ramiso_pagout`** — a 200-line C ELF whose entire

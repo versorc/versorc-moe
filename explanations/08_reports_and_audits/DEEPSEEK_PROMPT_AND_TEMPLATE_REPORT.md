@@ -1,6 +1,6 @@
 # DeepSeek prompt handling — chat template, BOS, and the llama.cpp ground truth
 
-**Directive:** extract `tokenizer.chat_template` and apply the canonical template; run the llama.cpp
+**Goal:** extract `tokenizer.chat_template` and apply the canonical template; run the llama.cpp
 completion-mode A/B. **Result: there is no chat template in this checkpoint, the real defect was a
 missing BOS token, and both coherence gates now pass.**
 
@@ -19,7 +19,7 @@ tokenizer.ggml.tokens         = <2 164 606 bytes>
 ```
 
 **`tokenizer.chat_template` is absent.** There is no Jinja template to parse, no `<｜User｜>` or
-`<｜Assistant｜>` convention to inject — this is a base checkpoint that expects raw text. The directive's
+`<｜Assistant｜>` convention to inject — this is a base checkpoint that expects raw text. The initial
 premise (a canonical template that must be applied) does not hold for this file.
 
 What the dump *did* surface: **`add_bos_token = true`**, and the runtime never emitted BOS. Every prompt
