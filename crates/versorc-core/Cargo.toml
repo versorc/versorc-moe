@@ -7,11 +7,11 @@ description = "VersorC Core: Zero-copy GGUF & .vrc mmap reader, Dual INT4 micro-
 license = "Apache-2.0"
 readme = "README.md"
 repository.workspace = true
-homepage.workspace = true
 keywords = ["moe", "quantization", "simd", "inference", "avx2"]
 categories = ["science", "hardware-support", "algorithms"]
 
 [dependencies]
+bytemuck = { version = "1.18", features = ["derive"] }
 libc = "0.2"
 rand = "0.8"
 rand_chacha = "0.3"

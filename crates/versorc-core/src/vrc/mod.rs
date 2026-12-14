@@ -19,9 +19,8 @@
 // [ DATA PAYLOAD: CONTIGUOUS 64-BYTE ALIGNED CHUNKS ]
 // ============================================================================
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 pub mod autonomous;
@@ -73,10 +72,13 @@ pub const VRC_EXPERT_FORMAT_FP16: u32 = 1;
 pub const VRC_EXPERT_FORMAT_INT4: u32 = 4;
 pub const VRC_EXPERT_FORMAT_ASYM64: u32 = 5;
 pub const VRC_EXPERT_FORMAT_CLIFFORD3: u32 = 6;
+pub const VRC_EXPERT_FORMAT_CLIFFORD3_G64: u32 = 7;
+pub const VRC_EXPERT_FORMAT_CLIFFORD4_DP4A: u32 = 9;
+pub const VRC_EXPERT_FORMAT_E8_DP4A: u32 = 10;
 
 /// Aligned header for .vrc container format (exact 64 bytes).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VrcHeader {
     pub magic: [u8; 4],
     pub version: u32,
@@ -98,7 +100,7 @@ const _: () = assert!(std::mem::size_of::<VrcHeader>() == 64);
 
 /// Aligned layer index entry (exact 64 bytes).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VrcLayerEntry {
     pub layer_idx: u32,
     pub num_clusters: u32,
@@ -118,7 +120,7 @@ const _: () = assert!(std::mem::size_of::<VrcLayerEntry>() == 64);
 
 /// Aligned header for MoE layer specification (exact 64 bytes).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VrcMoeLayerHeader {
     pub n_experts: u32,
     pub top_k: u32,
@@ -137,7 +139,7 @@ const _: () = assert!(std::mem::size_of::<VrcMoeLayerHeader>() == 64);
 
 /// Aligned descriptor for an individual expert in an MoE layer (exact 64 bytes).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VrcExpertEntry {
     pub expert_idx: u32,
     pub hot_neurons_count: u32,
@@ -158,7 +160,7 @@ const _: () = assert!(std::mem::size_of::<VrcExpertEntry>() == 64);
 
 /// Aligned header for compressed cold superblock payload (exact 64 bytes).
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VrcColdPayloadHeader {
     pub n_cold: u32,
     pub d_model: u32,
@@ -246,23 +248,20 @@ impl From<io::Error> for VrcError {
 }
 
 /// Zero-copy memory-mapped representation of a .vrc container.
+///
+/// Memory mapping lifetime, bounds checking, and alignment enforcement are delegated
+/// to `crate::vmm::MmapRegion`, avoiding duplicated raw pointer / `munmap` logic.
 pub struct VrcMmapModel {
-    mmap_ptr: *const u8,
-    file_size: usize,
+    region: crate::vmm::MmapRegion,
     header: VrcHeader,
-    layer_table_ptr: *const VrcLayerEntry,
     total_layers: usize,
 }
-
-unsafe impl Send for VrcMmapModel {}
-unsafe impl Sync for VrcMmapModel {}
 
 impl VrcMmapModel {
     /// Opens and memory-maps a .vrc file, validating headers and 64-byte offsets.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, VrcError> {
-        let file = File::open(path)?;
-        let metadata = file.metadata()?;
-        let file_size = metadata.len() as usize;
+        let region = crate::vmm::MmapRegion::open_readonly(path, false)?;
+        let file_size = region.len();
 
         if file_size < std::mem::size_of::<VrcHeader>() {
             return Err(VrcError::FileTooSmall {
@@ -271,38 +270,18 @@ impl VrcMmapModel {
             });
         }
 
-        let fd = file.as_raw_fd();
-        let mmap_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                file_size,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-
-        if mmap_ptr == libc::MAP_FAILED {
-            let errno = unsafe { *libc::__errno_location() };
-            return Err(VrcError::MmapFailed(errno));
-        }
-
-        let mmap_u8 = mmap_ptr as *const u8;
-
         // Read and validate header
-        let header = unsafe { std::ptr::read_unaligned(mmap_u8 as *const VrcHeader) };
+        let header: VrcHeader = region
+            .read_unaligned(0)
+            .ok_or(VrcError::BoundsViolation("Header exceeds file boundaries"))?;
         if header.magic != VRC_MAGIC {
-            unsafe { libc::munmap(mmap_ptr, file_size) };
             return Err(VrcError::InvalidMagic(header.magic));
         }
         if header.version != VRC_VERSION {
-            unsafe { libc::munmap(mmap_ptr, file_size) };
             return Err(VrcError::UnsupportedVersion(header.version));
         }
 
-        if header.layer_table_offset % 64 != 0 {
-            unsafe { libc::munmap(mmap_ptr, file_size) };
+        if !header.layer_table_offset.is_multiple_of(64) {
             return Err(VrcError::InvalidAlignment {
                 offset: header.layer_table_offset,
                 expected: 64,
@@ -316,24 +295,22 @@ impl VrcMmapModel {
         } else {
             std::mem::size_of::<VrcLayerEntry>()
         };
-        let layer_table_bytes = total_layers * entry_size;
-        let layer_table_end = header.layer_table_offset as usize + layer_table_bytes;
+        let layer_table_bytes = total_layers
+            .checked_mul(entry_size)
+            .ok_or(VrcError::BoundsViolation("Layer table size overflow"))?;
+        let layer_table_end = (header.layer_table_offset as usize)
+            .checked_add(layer_table_bytes)
+            .ok_or(VrcError::BoundsViolation("Layer table offset overflow"))?;
 
         if layer_table_end > file_size {
-            unsafe { libc::munmap(mmap_ptr, file_size) };
             return Err(VrcError::BoundsViolation(
                 "Layer table exceeds file boundaries",
             ));
         }
 
-        let layer_table_ptr =
-            unsafe { mmap_u8.add(header.layer_table_offset as usize) as *const VrcLayerEntry };
-
         Ok(Self {
-            mmap_ptr: mmap_u8,
-            file_size,
+            region,
             header,
-            layer_table_ptr,
             total_layers,
         })
     }
@@ -350,12 +327,12 @@ impl VrcMmapModel {
 
     #[inline(always)]
     pub fn raw_mmap_ptr(&self) -> *const u8 {
-        self.mmap_ptr
+        self.region.as_ptr()
     }
 
     #[inline(always)]
     pub fn raw_mmap_len(&self) -> usize {
-        self.file_size
+        self.region.len()
     }
 
     #[inline(always)]
@@ -365,14 +342,12 @@ impl VrcMmapModel {
 
     #[inline(always)]
     pub fn layer_entry(&self, layer_idx: usize) -> Option<&VrcLayerEntry> {
-        if self.is_moe() {
+        if self.is_moe() || layer_idx >= self.total_layers {
             return None;
         }
-        if layer_idx < self.total_layers {
-            unsafe { Some(&*self.layer_table_ptr.add(layer_idx)) }
-        } else {
-            None
-        }
+        let step = layer_idx.checked_mul(std::mem::size_of::<VrcLayerEntry>())?;
+        let off = (self.header.layer_table_offset as usize).checked_add(step)?;
+        self.region.ref_aligned::<VrcLayerEntry>(off)
     }
 
     pub fn hot_block_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
@@ -380,13 +355,8 @@ impl VrcMmapModel {
         if entry.hot_block_bytes == 0 {
             return Some(&[]);
         }
-        let off = entry.hot_block_offset as usize;
-        let len = entry.hot_block_bytes as usize;
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region
+            .slice_bytes(entry.hot_block_offset as usize, entry.hot_block_bytes as usize)
     }
 
     pub fn w_ridge_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
@@ -394,13 +364,8 @@ impl VrcMmapModel {
         if entry.w_ridge_bytes == 0 {
             return Some(&[]);
         }
-        let off = entry.w_ridge_offset as usize;
-        let len = entry.w_ridge_bytes as usize;
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region
+            .slice_bytes(entry.w_ridge_offset as usize, entry.w_ridge_bytes as usize)
     }
 
     pub fn cluster_table_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
@@ -408,13 +373,10 @@ impl VrcMmapModel {
         if entry.cluster_table_bytes == 0 {
             return Some(&[]);
         }
-        let off = entry.cluster_table_offset as usize;
-        let len = entry.cluster_table_bytes as usize;
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region.slice_bytes(
+            entry.cluster_table_offset as usize,
+            entry.cluster_table_bytes as usize,
+        )
     }
 
     pub fn cold_payload_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
@@ -422,13 +384,10 @@ impl VrcMmapModel {
         if entry.cold_payload_bytes == 0 {
             return Some(&[]);
         }
-        let off = entry.cold_payload_offset as usize;
-        let len = entry.cold_payload_bytes as usize;
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region.slice_bytes(
+            entry.cold_payload_offset as usize,
+            entry.cold_payload_bytes as usize,
+        )
     }
 
     // --- MoE Structured Accessors ---
@@ -438,13 +397,9 @@ impl VrcMmapModel {
         if !self.is_moe() || layer_idx >= self.total_layers {
             return None;
         }
-        let off = self.header.layer_table_offset as usize
-            + layer_idx * std::mem::size_of::<VrcMoeLayerHeader>();
-        if off + std::mem::size_of::<VrcMoeLayerHeader>() <= self.file_size {
-            unsafe { Some(&*(self.mmap_ptr.add(off) as *const VrcMoeLayerHeader)) }
-        } else {
-            None
-        }
+        let step = layer_idx.checked_mul(std::mem::size_of::<VrcMoeLayerHeader>())?;
+        let off = (self.header.layer_table_offset as usize).checked_add(step)?;
+        self.region.ref_aligned::<VrcMoeLayerHeader>(off)
     }
 
     #[inline(always)]
@@ -453,62 +408,35 @@ impl VrcMmapModel {
         if expert_idx >= layer.n_experts as usize {
             return None;
         }
-        let off =
-            layer.expert_table_offset as usize + expert_idx * std::mem::size_of::<VrcExpertEntry>();
-        if off + std::mem::size_of::<VrcExpertEntry>() <= self.file_size {
-            unsafe { Some(&*(self.mmap_ptr.add(off) as *const VrcExpertEntry)) }
-        } else {
-            None
-        }
+        let step = expert_idx.checked_mul(std::mem::size_of::<VrcExpertEntry>())?;
+        let off = (layer.expert_table_offset as usize).checked_add(step)?;
+        self.region.ref_aligned::<VrcExpertEntry>(off)
     }
 
     pub fn moe_expert_bytes(&self, layer_idx: usize, expert_idx: usize) -> Option<&[u8]> {
         let expert = self.moe_expert_entry(layer_idx, expert_idx)?;
-        let off = expert.cold_payload_offset as usize;
-        let len = expert.cold_payload_bytes as usize;
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region.slice_bytes(
+            expert.cold_payload_offset as usize,
+            expert.cold_payload_bytes as usize,
+        )
     }
 
     pub fn moe_router_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
         let layer = self.moe_layer_header(layer_idx)?;
-        let off = layer.router_offset as usize;
         let len = layer.router_bytes as usize;
         if len == 0 {
             return Some(&[]);
         }
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
+        self.region.slice_bytes(layer.router_offset as usize, len)
     }
 
     pub fn moe_shexp_bytes(&self, layer_idx: usize) -> Option<&[u8]> {
         let layer = self.moe_layer_header(layer_idx)?;
-        let off = layer.shexp_offset as usize;
         let len = layer.shexp_bytes as usize;
         if len == 0 {
             return Some(&[]);
         }
-        if off + len <= self.file_size {
-            unsafe { Some(std::slice::from_raw_parts(self.mmap_ptr.add(off), len)) }
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for VrcMmapModel {
-    fn drop(&mut self) {
-        if !self.mmap_ptr.is_null() {
-            unsafe {
-                libc::munmap(self.mmap_ptr as *mut libc::c_void, self.file_size);
-            }
-        }
+        self.region.slice_bytes(layer.shexp_offset as usize, len)
     }
 }
 
@@ -610,24 +538,10 @@ impl VrcFileWriter {
         }
 
         // 1. Write Header
-        let header_slice = unsafe {
-            std::slice::from_raw_parts(
-                &header as *const VrcHeader as *const u8,
-                std::mem::size_of::<VrcHeader>(),
-            )
-        };
-        writer.write_all(header_slice)?;
+        writer.write_all(bytemuck::bytes_of(&header))?;
 
         // 2. Write Layer Index Table
-        for entry in &entries {
-            let entry_slice = unsafe {
-                std::slice::from_raw_parts(
-                    entry as *const VrcLayerEntry as *const u8,
-                    std::mem::size_of::<VrcLayerEntry>(),
-                )
-            };
-            writer.write_all(entry_slice)?;
-        }
+        writer.write_all(bytemuck::cast_slice(&entries))?;
 
         // Pad up to data_payload_offset
         let written_so_far = layer_table_offset + layer_table_bytes;
@@ -777,24 +691,10 @@ impl VrcFileWriter {
         }
 
         // 1. Write Header (64 bytes)
-        let header_slice = unsafe {
-            std::slice::from_raw_parts(
-                &header as *const VrcHeader as *const u8,
-                std::mem::size_of::<VrcHeader>(),
-            )
-        };
-        writer.write_all(header_slice)?;
+        writer.write_all(bytemuck::bytes_of(&header))?;
 
         // 2. Write Layer Table ([VrcMoeLayerHeader; total_layers])
-        for mh in &moe_headers {
-            let s = unsafe {
-                std::slice::from_raw_parts(
-                    mh as *const VrcMoeLayerHeader as *const u8,
-                    std::mem::size_of::<VrcMoeLayerHeader>(),
-                )
-            };
-            writer.write_all(s)?;
-        }
+        writer.write_all(bytemuck::cast_slice(&moe_headers))?;
 
         // Pad up to data_payload_offset
         let written_so_far = layer_table_offset + layer_table_bytes;
@@ -822,16 +722,9 @@ impl VrcFileWriter {
             let entries = &all_expert_entries[l_idx];
 
             // A. Write expert table
-            for entry in entries {
-                let es = unsafe {
-                    std::slice::from_raw_parts(
-                        entry as *const VrcExpertEntry as *const u8,
-                        std::mem::size_of::<VrcExpertEntry>(),
-                    )
-                };
-                writer.write_all(es)?;
-                cur_file_pos += std::mem::size_of::<VrcExpertEntry>();
-            }
+            let entries_bytes: &[u8] = bytemuck::cast_slice(entries);
+            writer.write_all(entries_bytes)?;
+            cur_file_pos += entries_bytes.len();
             let pad_et = align_to_64(cur_file_pos) - cur_file_pos;
             if pad_et > 0 {
                 writer.write_all(&zero_64[..pad_et])?;
@@ -1094,9 +987,7 @@ pub fn codec_fixture_layer_payload(
 
     // --- ridge routing matrix ---
     let w_ridge = weights(cold_clusters * d_model + cold_clusters);
-    let ridge_bytes =
-        unsafe { std::slice::from_raw_parts(w_ridge.as_ptr() as *const u8, w_ridge.len() * 4) }
-            .to_vec();
+    let ridge_bytes = bytemuck::cast_slice(&w_ridge).to_vec();
 
     // --- cluster table: one 256-bit signature per cluster ---
     let cluster_table = vec![0x5Au8; cold_clusters.max(1) * 32];
@@ -1155,13 +1046,7 @@ pub fn codec_fixture_layer_payload(
         layer_gamma: 1.0,
         _pad: [0u8; 8],
     };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &cold_header as *const VrcColdPayloadHeader as *const u8,
-            cold_payload.as_mut_ptr(),
-            header_len,
-        );
-    }
+    cold_payload[..header_len].copy_from_slice(bytemuck::bytes_of(&cold_header));
 
     VrcLayerPayload {
         layer_idx: layer_idx as u32,
@@ -1270,5 +1155,5 @@ fn test_vrc_moe_file_write_and_mmap_roundtrip() {
 
 #[inline]
 fn u64s_as_bytes(words: &[u64]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) }
+    bytemuck::cast_slice(words)
 }

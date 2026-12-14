@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(2048 % ASYM64_WEIGHTS, 0);
         assert_eq!(1408 / ASYM64_WEIGHTS, 22);
         assert_eq!(2048 / ASYM64_WEIGHTS, 32);
-        // the size the directive specifies for down_exps
+        // Expected packed byte size for down_exps projections
         assert_eq!(asym64_size(2048 * 1408).unwrap(), 1_622_016);
         // and the Q8_0 baseline it replaces
         assert_eq!((2048 * 1408 / 32) * 34, 3_063_808);

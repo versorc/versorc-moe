@@ -131,10 +131,12 @@ pub fn coalesce_sparse_reads_into_buffer(
     let count = collapse_sparse_reads(sorted_indices, theta, 16, &mut buffer.bursts);
     buffer.burst_count = count;
 
-    let mut total_burst_blocks = 0;
-    for i in 0..count {
-        total_burst_blocks += buffer.bursts[i].block_count as usize;
-    }
+    let total_burst_blocks: usize = buffer
+        .bursts
+        .iter()
+        .take(count)
+        .map(|b| b.block_count as usize)
+        .sum();
     buffer.total_blocks_burst = total_burst_blocks;
 
     buffer

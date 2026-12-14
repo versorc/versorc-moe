@@ -258,8 +258,8 @@ mod tests {
     #[test]
     fn test_maddness_avx2_sign_extension_and_negative_accumulation() {
         let mut lut = SubvectorLut { entries: [0i8; 16] };
-        for i in 0..16 {
-            lut.entries[i] = ((i as i8) - 8) * 15; // range: -120 to +105
+        for (i, entry) in lut.entries.iter_mut().enumerate() {
+            *entry = ((i as i8) - 8) * 15; // range: -120 to +105
         }
 
         let mut idx_low = [0u8; 32];

@@ -4,11 +4,13 @@
 // ============================================================================
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, Read, Seek};
-use std::os::unix::io::AsRawFd;
+use std::io::{self, Read};
+
+use crate::vmm::MmapRegion;
 
 pub const GGUF_MAGIC: u32 = 0x46554747; // "GGUF" in little-endian (b"GGUF")
+const MAX_GGUF_ARRAY_DEPTH: usize = 16;
+const MAX_GGUF_TENSOR_DIMS: u32 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GgufTensorInfo {
@@ -38,9 +40,7 @@ pub enum GgufMetadataValue {
 }
 
 pub struct GgufMmapTensorReader {
-    mmap_ptr: *const u8,
-    mmap_len: usize,
-    is_mmap_owned: bool,
+    region: MmapRegion,
     pub version: u32,
     pub alignment: u64,
     pub data_offset: u64,
@@ -48,16 +48,11 @@ pub struct GgufMmapTensorReader {
     pub tensors: HashMap<String, GgufTensorInfo>,
 }
 
-unsafe impl Send for GgufMmapTensorReader {}
-unsafe impl Sync for GgufMmapTensorReader {}
-
 impl GgufMmapTensorReader {
     /// Returns an empty reader without mapping any files.
     pub fn empty() -> Self {
         Self {
-            mmap_ptr: std::ptr::null(),
-            mmap_len: 0,
-            is_mmap_owned: false,
+            region: MmapRegion::empty(),
             version: 3,
             alignment: 32,
             data_offset: 0,
@@ -66,181 +61,192 @@ impl GgufMmapTensorReader {
         }
     }
 
-    /// Abre un archivo GGUF desde disco utilizando mmap zero-copy
+    /// Opens a GGUF file from disk using zero-copy RAII mmap.
     pub fn open(path: &str) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let metadata = file.metadata()?;
-        let file_len = metadata.len() as usize;
-
-        let fd = file.as_raw_fd();
-        let mmap_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                file_len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-
-        if mmap_ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
-        unsafe {
-            libc::madvise(mmap_ptr, file_len, libc::MADV_HUGEPAGE);
-            libc::madvise(
-                mmap_ptr,
-                file_len.min(1024 * 1024 * 512),
-                libc::MADV_WILLNEED,
-            );
-        }
-
-        let slice = unsafe { std::slice::from_raw_parts(mmap_ptr as *const u8, file_len) };
-        Self::parse_buffer(slice, mmap_ptr as *const u8, file_len, true)
+        let region = MmapRegion::open_readonly(path, true)?;
+        Self::parse_region(region)
     }
 
-    /// Parses an in-memory buffer (used for unit tests and preloaded buffers)
+    /// Parses an in-memory buffer by taking an owned copy so tensor slices remain
+    /// sound for the full lifetime of the returned reader (zero dangling pointers).
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        Self::parse_buffer(bytes, bytes.as_ptr(), bytes.len(), false)
+        let region = MmapRegion::from_bytes(bytes);
+        Self::parse_region(region)
     }
 
-    fn parse_buffer(
-        bytes: &[u8],
-        raw_ptr: *const u8,
-        total_len: usize,
-        is_mmap_owned: bool,
-    ) -> io::Result<Self> {
-        let mut cursor = io::Cursor::new(bytes);
+    fn remaining_bytes(cursor: &io::Cursor<&[u8]>) -> usize {
+        cursor
+            .get_ref()
+            .len()
+            .saturating_sub(cursor.position() as usize)
+    }
 
-        // 1. Validate GGUF header
-        let mut magic = [0u8; 4];
-        cursor.read_exact(&mut magic)?;
-        if &magic != b"GGUF" {
-            if is_mmap_owned && !raw_ptr.is_null() {
-                unsafe {
-                    libc::munmap(raw_ptr as *mut libc::c_void, total_len);
-                }
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Magic signature does not match GGUF",
-            ));
-        }
+    fn parse_region(region: MmapRegion) -> io::Result<Self> {
+        let total_len = region.len();
+        let (version, alignment, data_offset, metadata, tensors) = {
+            let bytes = region.as_slice();
+            let mut cursor = io::Cursor::new(bytes);
 
-        let mut buf_u32 = [0u8; 4];
-        let mut buf_u64 = [0u8; 8];
-
-        cursor.read_exact(&mut buf_u32)?;
-        let version = u32::from_le_bytes(buf_u32);
-
-        cursor.read_exact(&mut buf_u64)?;
-        let n_tensors = u64::from_le_bytes(buf_u64) as usize;
-
-        cursor.read_exact(&mut buf_u64)?;
-        let n_kv = u64::from_le_bytes(buf_u64) as usize;
-
-        // 2. Leer pares Clave-Valor (metadatos)
-        let mut alignment: u64 = 32;
-        let mut metadata = HashMap::with_capacity(n_kv);
-
-        for _ in 0..n_kv {
-            let key = Self::read_string(&mut cursor)?;
-            cursor.read_exact(&mut buf_u32)?;
-            let val_type = u32::from_le_bytes(buf_u32);
-
-            let val = Self::read_metadata_value(&mut cursor, val_type)?;
-            if key == "general.alignment" {
-                if let GgufMetadataValue::Uint32(align) = val {
-                    alignment = align as u64;
-                }
-            }
-            metadata.insert(key, val);
-        }
-
-        // 3. Read tensor descriptors
-        struct RawTensorDesc {
-            name: String,
-            n_dims: u32,
-            dims: Vec<u64>,
-            tensor_type: u32,
-            offset: u64,
-        }
-
-        let mut raw_tensors = Vec::with_capacity(n_tensors);
-        for _ in 0..n_tensors {
-            let name = Self::read_string(&mut cursor)?;
-
-            cursor.read_exact(&mut buf_u32)?;
-            let n_dims = u32::from_le_bytes(buf_u32);
-
-            let mut dims = Vec::with_capacity(n_dims as usize);
-            for _ in 0..n_dims {
-                cursor.read_exact(&mut buf_u64)?;
-                dims.push(u64::from_le_bytes(buf_u64));
+            // 1. Validate GGUF header
+            let mut magic = [0u8; 4];
+            cursor.read_exact(&mut magic)?;
+            if &magic != b"GGUF" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Magic signature does not match GGUF",
+                ));
             }
 
+            let mut buf_u32 = [0u8; 4];
+            let mut buf_u64 = [0u8; 8];
+
             cursor.read_exact(&mut buf_u32)?;
-            let tensor_type = u32::from_le_bytes(buf_u32);
+            let version = u32::from_le_bytes(buf_u32);
 
             cursor.read_exact(&mut buf_u64)?;
-            let offset = u64::from_le_bytes(buf_u64);
+            let n_tensors_u64 = u64::from_le_bytes(buf_u64);
 
-            raw_tensors.push(RawTensorDesc {
-                name,
-                n_dims,
-                dims,
-                tensor_type,
-                offset,
-            });
-        }
+            cursor.read_exact(&mut buf_u64)?;
+            let n_kv_u64 = u64::from_le_bytes(buf_u64);
 
-        // 4. Calculate start of aligned binary data
-        let header_end = cursor.position();
-        let data_offset = if alignment > 0 {
-            header_end.div_ceil(alignment) * alignment
-        } else {
-            header_end
+            let rem = Self::remaining_bytes(&cursor);
+            // Each KV entry requires at least 12 bytes (8B key len + 4B val_type);
+            // each tensor entry requires at least 24 bytes (8B name len + 4B n_dims + 4B type + 8B offset).
+            let max_possible_kv = rem / 12;
+            let n_kv = usize::try_from(n_kv_u64).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "GGUF n_kv exceeds usize")
+            })?;
+            if n_kv > max_possible_kv {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GGUF n_kv ({}) exceeds maximum plausible entries for {} remaining bytes",
+                        n_kv, rem
+                    ),
+                ));
+            }
+
+            let max_possible_tensors = rem / 24;
+            let n_tensors = usize::try_from(n_tensors_u64).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "GGUF n_tensors exceeds usize")
+            })?;
+            if n_tensors > max_possible_tensors {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "GGUF n_tensors ({}) exceeds maximum plausible entries for {} remaining bytes",
+                        n_tensors, rem
+                    ),
+                ));
+            }
+
+            // 2. Read Key-Value metadata pairs
+            let mut alignment: u64 = 32;
+            let mut metadata = HashMap::with_capacity(n_kv.min(4096));
+
+            for _ in 0..n_kv {
+                let key = Self::read_string(&mut cursor)?;
+                cursor.read_exact(&mut buf_u32)?;
+                let val_type = u32::from_le_bytes(buf_u32);
+
+                let val = Self::read_metadata_value(&mut cursor, val_type, 0)?;
+                if key == "general.alignment" {
+                    if let GgufMetadataValue::Uint32(align) = val {
+                        alignment = align as u64;
+                    }
+                }
+                metadata.insert(key, val);
+            }
+
+            // 3. Read tensor descriptors
+            struct RawTensorDesc {
+                name: String,
+                n_dims: u32,
+                dims: Vec<u64>,
+                tensor_type: u32,
+                offset: u64,
+            }
+
+            let mut raw_tensors = Vec::with_capacity(n_tensors.min(4096));
+            for _ in 0..n_tensors {
+                let name = Self::read_string(&mut cursor)?;
+
+                cursor.read_exact(&mut buf_u32)?;
+                let n_dims = u32::from_le_bytes(buf_u32);
+                if n_dims > MAX_GGUF_TENSOR_DIMS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("GGUF tensor '{}' n_dims {} exceeds limit", name, n_dims),
+                    ));
+                }
+
+                let mut dims = Vec::with_capacity(n_dims as usize);
+                for _ in 0..n_dims {
+                    cursor.read_exact(&mut buf_u64)?;
+                    dims.push(u64::from_le_bytes(buf_u64));
+                }
+
+                cursor.read_exact(&mut buf_u32)?;
+                let tensor_type = u32::from_le_bytes(buf_u32);
+
+                cursor.read_exact(&mut buf_u64)?;
+                let offset = u64::from_le_bytes(buf_u64);
+
+                raw_tensors.push(RawTensorDesc {
+                    name,
+                    n_dims,
+                    dims,
+                    tensor_type,
+                    offset,
+                });
+            }
+
+            // 4. Calculate start of aligned binary data
+            let header_end = cursor.position();
+            let data_offset = if alignment > 0 {
+                header_end.div_ceil(alignment).saturating_mul(alignment)
+            } else {
+                header_end
+            };
+
+            let data_total_bytes = (total_len as u64).saturating_sub(data_offset);
+
+            // Sort offsets to delimit maximum available length per tensor
+            let mut sorted_offsets: Vec<u64> = raw_tensors.iter().map(|t| t.offset).collect();
+            sorted_offsets.sort_unstable();
+
+            let mut tensors = HashMap::with_capacity(n_tensors.min(4096));
+            for t in raw_tensors {
+                let next_offset = match sorted_offsets.binary_search(&t.offset) {
+                    Ok(pos) => sorted_offsets
+                        .get(pos + 1)
+                        .copied()
+                        .unwrap_or(data_total_bytes),
+                    Err(_) => data_total_bytes,
+                };
+                let max_available = (next_offset.saturating_sub(t.offset)) as usize;
+                let size_bytes = Self::calculate_tensor_size_bytes(&t.dims, t.tensor_type)
+                    .unwrap_or(max_available)
+                    .min(max_available);
+
+                tensors.insert(
+                    t.name.clone(),
+                    GgufTensorInfo {
+                        name: t.name,
+                        n_dims: t.n_dims,
+                        dims: t.dims,
+                        tensor_type: t.tensor_type,
+                        offset: t.offset,
+                        size_bytes,
+                    },
+                );
+            }
+
+            (version, alignment, data_offset, metadata, tensors)
         };
 
-        let data_total_bytes = (total_len as u64).saturating_sub(data_offset);
-
-        // Sort offsets to delimit maximum available length per tensor
-        let mut sorted_offsets: Vec<u64> = raw_tensors.iter().map(|t| t.offset).collect();
-        sorted_offsets.sort_unstable();
-
-        let mut tensors = HashMap::with_capacity(n_tensors);
-        for t in raw_tensors {
-            let next_offset = match sorted_offsets.binary_search(&t.offset) {
-                Ok(pos) => sorted_offsets
-                    .get(pos + 1)
-                    .copied()
-                    .unwrap_or(data_total_bytes),
-                Err(_) => data_total_bytes,
-            };
-            let max_available = (next_offset.saturating_sub(t.offset)) as usize;
-            let size_bytes = Self::calculate_tensor_size_bytes(&t.dims, t.tensor_type)
-                .unwrap_or(max_available)
-                .min(max_available);
-
-            tensors.insert(
-                t.name.clone(),
-                GgufTensorInfo {
-                    name: t.name,
-                    n_dims: t.n_dims,
-                    dims: t.dims,
-                    tensor_type: t.tensor_type,
-                    offset: t.offset,
-                    size_bytes,
-                },
-            );
-        }
-
         Ok(Self {
-            mmap_ptr: raw_ptr,
-            mmap_len: total_len,
-            is_mmap_owned,
+            region,
             version,
             alignment,
             data_offset,
@@ -249,19 +255,39 @@ impl GgufMmapTensorReader {
         })
     }
 
-    fn read_string<R: Read>(r: &mut R) -> io::Result<String> {
+    fn read_string(r: &mut io::Cursor<&[u8]>) -> io::Result<String> {
         let mut buf_u64 = [0u8; 8];
         r.read_exact(&mut buf_u64)?;
-        let len = u64::from_le_bytes(buf_u64) as usize;
+        let len_u64 = u64::from_le_bytes(buf_u64);
+        let rem = Self::remaining_bytes(r);
+        let len = usize::try_from(len_u64).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "GGUF string length exceeds usize")
+        })?;
+        if len > rem {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "GGUF string length {} exceeds remaining buffer ({} B)",
+                    len, rem
+                ),
+            ));
+        }
         let mut buf = vec![0u8; len];
         r.read_exact(&mut buf)?;
         Ok(String::from_utf8_lossy(&buf).to_string())
     }
 
-    fn read_metadata_value<R: Read + Seek>(
-        r: &mut R,
+    fn read_metadata_value(
+        r: &mut io::Cursor<&[u8]>,
         val_type: u32,
+        depth: usize,
     ) -> io::Result<GgufMetadataValue> {
+        if depth > MAX_GGUF_ARRAY_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GGUF metadata nesting depth exceeded",
+            ));
+        }
         let mut buf_u8 = [0u8; 1];
         let mut buf_u16 = [0u8; 2];
         let mut buf_u32 = [0u8; 4];
@@ -318,10 +344,23 @@ impl GgufMmapTensorReader {
                 r.read_exact(&mut buf_u32)?;
                 let elem_type = u32::from_le_bytes(buf_u32);
                 r.read_exact(&mut buf_u64)?;
-                let count = u64::from_le_bytes(buf_u64) as usize;
-                let mut arr = Vec::with_capacity(count);
+                let count_u64 = u64::from_le_bytes(buf_u64);
+                let rem = Self::remaining_bytes(r);
+                let count = usize::try_from(count_u64).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "GGUF array length exceeds usize")
+                })?;
+                if count > rem {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "GGUF array count {} exceeds remaining buffer ({} B)",
+                            count, rem
+                        ),
+                    ));
+                }
+                let mut arr = Vec::with_capacity(count.min(4096));
                 for _ in 0..count {
-                    arr.push(Self::read_metadata_value(r, elem_type)?);
+                    arr.push(Self::read_metadata_value(r, elem_type, depth + 1)?);
                 }
                 Ok(GgufMetadataValue::Array(arr))
             }
@@ -342,7 +381,7 @@ impl GgufMmapTensorReader {
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Tipo GGUF desconocido: {}", val_type),
+                format!("Unknown GGUF metadata value type: {}", val_type),
             )),
         }
     }
@@ -352,8 +391,10 @@ impl GgufMmapTensorReader {
         if dims.is_empty() {
             return Some(0);
         }
-        let num_elements: u64 = dims.iter().product();
-        let n = num_elements as usize;
+        let num_elements = dims
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+        let n = usize::try_from(num_elements).ok()?;
         let size = match tensor_type {
             0 => n.checked_mul(4)?,                  // GGML_TYPE_F32
             1 => n.checked_mul(2)?,                  // GGML_TYPE_F16
@@ -383,32 +424,27 @@ impl GgufMmapTensorReader {
     /// Returns a slice pointing directly to the exact bytes of the tensor.
     #[inline(always)]
     pub fn get_tensor_data(&self, tensor_name: &str) -> Option<&[u8]> {
-        if let Some(info) = self.tensors.get(tensor_name) {
-            let abs_offset = (self.data_offset + info.offset) as usize;
-            if abs_offset < self.mmap_len {
-                let max_avail = self.mmap_len - abs_offset;
-                let actual_size = info.size_bytes.min(max_avail);
-                if actual_size > 0 {
-                    unsafe {
-                        let ptr = self.mmap_ptr.add(abs_offset);
-                        return Some(std::slice::from_raw_parts(ptr, actual_size));
-                    }
-                }
-            }
+        let info = self.tensors.get(tensor_name)?;
+        let abs_offset_u64 = self.data_offset.checked_add(info.offset)?;
+        let abs_offset = usize::try_from(abs_offset_u64).ok()?;
+        let max_avail = self.region.len().checked_sub(abs_offset)?;
+        let actual_size = info.size_bytes.min(max_avail);
+        if actual_size == 0 {
+            return None;
         }
-        None
+        self.region.slice_bytes(abs_offset, actual_size)
     }
 
     /// Returns the raw base pointer of the mmap mapping.
     #[inline(always)]
     pub fn raw_mmap_ptr(&self) -> *const u8 {
-        self.mmap_ptr
+        self.region.as_ptr()
     }
 
     /// Returns the total byte length of the mmap mapping.
     #[inline(always)]
     pub fn raw_mmap_len(&self) -> usize {
-        self.mmap_len
+        self.region.len()
     }
 
     /// Extracts integer numeric metadata (UINT32 / UINT64) searching by architecture prefix
@@ -427,6 +463,14 @@ impl GgufMmapTensorReader {
             Some(GgufMetadataValue::Float32(v)) => Some(*v),
             Some(GgufMetadataValue::Float64(v)) => Some(*v as f32),
             Some(GgufMetadataValue::Uint32(v)) => Some(*v as f32),
+            _ => None,
+        }
+    }
+
+    /// Extracts a single UTF-8 string metadata entry (e.g. `tokenizer.chat_template`).
+    pub fn get_string(&self, key: &str) -> Option<&str> {
+        match self.metadata.get(key)? {
+            GgufMetadataValue::String(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -606,16 +650,6 @@ impl GgufMmapTensorReader {
             .unwrap_or(14336);
 
         (layers, d_model, d_ff)
-    }
-}
-
-impl Drop for GgufMmapTensorReader {
-    fn drop(&mut self) {
-        if self.is_mmap_owned && !self.mmap_ptr.is_null() && self.mmap_len > 0 {
-            unsafe {
-                libc::munmap(self.mmap_ptr as *mut libc::c_void, self.mmap_len);
-            }
-        }
     }
 }
 
@@ -911,5 +945,102 @@ mod expert_topology_tests {
         assert!(r.expert_tensors().is_empty(), "dense model reports experts");
         assert_eq!(r.expert_shape("blk.0.ffn_gate.weight"), None);
         assert!(r.expert_shape("blk.0.ffn_gate_exps.weight").is_none());
+    }
+
+    fn build_minimal_gguf_bytes(tensor_payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_tensors = 1
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_kv = 1
+
+        // KV: "general.architecture" = "llama"
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+        let val = b"llama";
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+
+        // Tensor: "w0", 1D [4], F32 (type 0), offset 0
+        let tname = b"w0";
+        buf.extend_from_slice(&(tname.len() as u64).to_le_bytes());
+        buf.extend_from_slice(tname);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // n_dims = 1
+        buf.extend_from_slice(&4u64.to_le_bytes()); // dim[0] = 4
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset 0
+
+        // Pad to 32-byte alignment
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        buf.extend_from_slice(tensor_payload);
+        buf
+    }
+
+    #[test]
+    fn test_from_bytes_owns_buffer_without_uaf() {
+        let payload: [u8; 16] = [
+            0, 0, 128, 63, // 1.0f32
+            0, 0, 0, 64,   // 2.0f32
+            0, 0, 64, 64,  // 3.0f32
+            0, 0, 128, 64, // 4.0f32
+        ];
+        let reader = {
+            let mut raw = build_minimal_gguf_bytes(&payload);
+            let r = GgufMmapTensorReader::from_bytes(&raw).expect("valid minimal gguf");
+            // Poison and drop the caller's temporary buffer to verify owned backing.
+            raw.fill(0xAA);
+            drop(raw);
+            r
+        };
+        assert_eq!(reader.get_architecture().as_deref(), Some("llama"));
+        let data = reader.get_tensor_data("w0").expect("tensor slice");
+        assert_eq!(data, &payload);
+    }
+
+    #[test]
+    fn test_adversarial_gguf_rejects_oom_counts_and_deep_arrays() {
+        // 1. Giant n_kv = u64::MAX must fail cleanly without OOM
+        let mut bad_kv = Vec::new();
+        bad_kv.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_kv.extend_from_slice(&3u32.to_le_bytes());
+        bad_kv.extend_from_slice(&0u64.to_le_bytes());
+        bad_kv.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(GgufMmapTensorReader::from_bytes(&bad_kv).is_err());
+
+        // 2. Giant n_tensors exceeding remaining file bytes
+        let mut bad_tensors = Vec::new();
+        bad_tensors.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_tensors.extend_from_slice(&3u32.to_le_bytes());
+        bad_tensors.extend_from_slice(&1_000_000u64.to_le_bytes());
+        bad_tensors.extend_from_slice(&0u64.to_le_bytes());
+        assert!(GgufMmapTensorReader::from_bytes(&bad_tensors).is_err());
+
+        // 3. Giant string length in KV key
+        let mut bad_str = Vec::new();
+        bad_str.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bad_str.extend_from_slice(&3u32.to_le_bytes());
+        bad_str.extend_from_slice(&0u64.to_le_bytes());
+        bad_str.extend_from_slice(&1u64.to_le_bytes());
+        bad_str.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(GgufMmapTensorReader::from_bytes(&bad_str).is_err());
+
+        // 4. Nested GGUF ARRAY exceeding MAX_GGUF_ARRAY_DEPTH (16)
+        let mut deep_arr = Vec::new();
+        deep_arr.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        deep_arr.extend_from_slice(&3u32.to_le_bytes());
+        deep_arr.extend_from_slice(&0u64.to_le_bytes());
+        deep_arr.extend_from_slice(&1u64.to_le_bytes());
+        deep_arr.extend_from_slice(&1u64.to_le_bytes());
+        deep_arr.push(b'k');
+        deep_arr.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        for _ in 0..24 {
+            deep_arr.extend_from_slice(&9u32.to_le_bytes()); // element_type = ARRAY
+            deep_arr.extend_from_slice(&1u64.to_le_bytes()); // count = 1
+        }
+        assert!(GgufMmapTensorReader::from_bytes(&deep_arr).is_err());
     }
 }

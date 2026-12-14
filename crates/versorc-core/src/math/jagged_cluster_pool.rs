@@ -908,8 +908,7 @@ mod tests {
             assert_eq!(engine.d_model, 896);
             assert_eq!(engine.d_ff, 4864);
             assert_eq!(engine.layer_permutations.len(), 24);
-            for l in 0..24 {
-                let perm = &engine.layer_permutations[l];
+            for (l, perm) in engine.layer_permutations.iter().enumerate().take(24) {
                 assert_eq!(perm.len(), 4864);
                 let mut sorted = perm.clone();
                 sorted.sort_unstable();

@@ -7,7 +7,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 pub const SIMHASH_BITS: usize = 256;
-pub const SIMHASH_U64_WORDS: usize = SIMHASH_BITS / 64; // 4 palabras u64 = 32 bytes
+pub const SIMHASH_U64_WORDS: usize = SIMHASH_BITS / 64; // 4 u64 words = 32 bytes
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(32))]
@@ -32,7 +32,7 @@ pub struct StreamingSimHashLayer {
     pub d_ff: usize,
     pub num_hyperplanes: usize,
     pub num_tokens: usize,
-    hyperplanes: Vec<f32>,  // [B, M_tokens] empaquetado
+    hyperplanes: Vec<f32>,  // [B, M_tokens] packed
     accumulators: Vec<f32>, // [d_ff, B]
     pub signatures: Vec<SimHash256>,
 }
@@ -43,7 +43,7 @@ impl StreamingSimHashLayer {
         let num_hyperplanes = SIMHASH_BITS;
         let mut hyperplanes = vec![0.0f32; num_hyperplanes * num_tokens];
 
-        // Generar signos Rademacher {-1.0, +1.0}
+        // Generate Rademacher signs {-1.0, +1.0}
         for val in hyperplanes.iter_mut() {
             *val = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
         }

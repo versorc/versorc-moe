@@ -399,27 +399,34 @@ impl VulkanMemoryHostImporter {
     pub fn enumerate_devices() -> Vec<VulkanDeviceCapabilities> {
         #[cfg(target_os = "linux")]
         unsafe {
-            let lib = libc::dlopen(c"libvulkan.so.1".as_ptr(), libc::RTLD_LAZY);
-            if lib.is_null() {
+            let Some(dyn_lib) = crate::hal::DynLib::open(c"libvulkan.so.1", libc::RTLD_LAZY) else {
                 return Vec::new();
-            }
+            };
+            let lib = dyn_lib.as_ptr();
 
-            let vk_create_instance: PfnVkCreateInstance =
-                std::mem::transmute(libc::dlsym(lib, c"vkCreateInstance".as_ptr()));
+            let (Some(sym_create), Some(sym_destroy), Some(sym_enum), Some(sym_props)) = (
+                dyn_lib.symbol(c"vkCreateInstance"),
+                dyn_lib.symbol(c"vkDestroyInstance"),
+                dyn_lib.symbol(c"vkEnumeratePhysicalDevices"),
+                dyn_lib.symbol(c"vkGetPhysicalDeviceProperties"),
+            ) else {
+                return Vec::new();
+            };
+            // SAFETY: Each symbol was verified non-null by `DynLib::symbol` and matches the Vulkan 1.x C ABI.
+            let vk_create_instance: PfnVkCreateInstance = std::mem::transmute(sym_create.as_ptr());
             let vk_destroy_instance: PfnVkDestroyInstance =
-                std::mem::transmute(libc::dlsym(lib, c"vkDestroyInstance".as_ptr()));
+                std::mem::transmute(sym_destroy.as_ptr());
             let vk_enum_devices: PfnVkEnumeratePhysicalDevices =
-                std::mem::transmute(libc::dlsym(lib, c"vkEnumeratePhysicalDevices".as_ptr()));
+                std::mem::transmute(sym_enum.as_ptr());
             let vk_get_props: PfnVkGetPhysicalDeviceProperties =
-                std::mem::transmute(libc::dlsym(lib, c"vkGetPhysicalDeviceProperties".as_ptr()));
+                std::mem::transmute(sym_props.as_ptr());
 
-            let app_name = CString::new("Versorc").unwrap();
             let app_info = VkApplicationInfo {
                 s_type: 0, // VK_STRUCTURE_TYPE_APPLICATION_INFO
                 p_next: std::ptr::null(),
-                p_application_name: app_name.as_ptr(),
+                p_application_name: c"Versorc".as_ptr(),
                 application_version: 1,
-                p_engine_name: app_name.as_ptr(),
+                p_engine_name: c"Versorc".as_ptr(),
                 engine_version: 1,
                 api_version: (1 << 22) | (2 << 12), // Vulkan 1.2 minimum
             };
@@ -502,7 +509,7 @@ impl VulkanMemoryHostImporter {
             }
 
             vk_destroy_instance(instance, std::ptr::null());
-            libc::dlclose(lib);
+            // `dyn_lib` RAII Drop executes `libc::dlclose` automatically.
 
             devices_out
         }
@@ -1169,13 +1176,12 @@ impl VulkanHotStratumExecutor {
             let vk_wait_fences = load_vk!(b"vkWaitForFences\0", PfnVkWaitForFences);
 
             // 1. Create Vulkan 1.3 Instance
-            let app_name = CString::new("VersorC_Vulkan_Engine").unwrap();
             let app_info = VkApplicationInfo {
                 s_type: 0,
                 p_next: std::ptr::null(),
-                p_application_name: app_name.as_ptr(),
+                p_application_name: c"VersorC_Vulkan_Engine".as_ptr(),
                 application_version: 1,
-                p_engine_name: app_name.as_ptr(),
+                p_engine_name: c"VersorC_Vulkan_Engine".as_ptr(),
                 engine_version: 1,
                 api_version: (1 << 22) | (3 << 12), // Vulkan 1.3
             };
@@ -1635,7 +1641,7 @@ impl VulkanHotStratumExecutor {
             }
 
             // 9. Create Compute Pipeline
-            let entry_name = CString::new("main").unwrap();
+            let entry_name = c"main";
             let comp_pl_info = VkComputePipelineCreateInfo {
                 s_type: 29, // VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
                 p_next: std::ptr::null(),
@@ -2041,67 +2047,89 @@ impl Drop for VulkanHotStratumExecutor {
         #[cfg(target_os = "linux")]
         unsafe {
             if !self.device.is_null() && !self.lib_handle.is_null() {
-                let sym_wait = libc::dlsym(self.lib_handle, c"vkDeviceWaitIdle".as_ptr());
-                if !sym_wait.is_null() {
-                    let vk_device_wait_idle: PfnVkDeviceWaitIdle = std::mem::transmute(sym_wait);
+                if let Some(sym_wait) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDeviceWaitIdle")
+                {
+                    // SAFETY: Non-null symbol matching Vulkan `vkDeviceWaitIdle` signature.
+                    let vk_device_wait_idle: PfnVkDeviceWaitIdle =
+                        std::mem::transmute(sym_wait.as_ptr());
                     let _ = vk_device_wait_idle(self.device);
                 }
 
-                let vk_destroy_fence: PfnVkDestroyFence =
-                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyFence".as_ptr()));
-                let vk_destroy_cmd_pool: PfnVkDestroyCommandPool = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, c"vkDestroyCommandPool".as_ptr()),
-                );
-                let vk_destroy_desc_pool: PfnVkDestroyDescriptorPool = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, c"vkDestroyDescriptorPool".as_ptr()),
-                );
-                let vk_destroy_pipeline: PfnVkDestroyPipeline = std::mem::transmute(libc::dlsym(
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyFence")
+                {
+                    let f: PfnVkDestroyFence = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.fence, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyCommandPool")
+                {
+                    let f: PfnVkDestroyCommandPool = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.cmd_pool, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyDescriptorPool")
+                {
+                    let f: PfnVkDestroyDescriptorPool = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.desc_pool, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyPipeline")
+                {
+                    let f: PfnVkDestroyPipeline = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.pipeline, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyPipelineLayout")
+                {
+                    let f: PfnVkDestroyPipelineLayout = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.pipeline_layout, std::ptr::null());
+                }
+                if let Some(s) = crate::hal::DynLib::symbol_from_raw(
                     self.lib_handle,
-                    c"vkDestroyPipeline".as_ptr(),
-                ));
-                let vk_destroy_pl_layout: PfnVkDestroyPipelineLayout = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, c"vkDestroyPipelineLayout".as_ptr()),
-                );
-                let vk_destroy_dsl: PfnVkDestroyDescriptorSetLayout = std::mem::transmute(
-                    libc::dlsym(self.lib_handle, c"vkDestroyDescriptorSetLayout".as_ptr()),
-                );
-                let vk_destroy_shader: PfnVkDestroyShaderModule = std::mem::transmute(libc::dlsym(
-                    self.lib_handle,
-                    c"vkDestroyShaderModule".as_ptr(),
-                ));
-                let vk_destroy_buf: PfnVkDestroyBuffer =
-                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyBuffer".as_ptr()));
-                let vk_free_mem: PfnVkFreeMemory =
-                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkFreeMemory".as_ptr()));
-                let vk_destroy_dev: PfnVkDestroyDevice =
-                    std::mem::transmute(libc::dlsym(self.lib_handle, c"vkDestroyDevice".as_ptr()));
-                let vk_destroy_inst: PfnVkDestroyInstance = std::mem::transmute(libc::dlsym(
-                    self.lib_handle,
-                    c"vkDestroyInstance".as_ptr(),
-                ));
-
-                vk_destroy_fence(self.device, self.fence, std::ptr::null());
-                vk_destroy_cmd_pool(self.device, self.cmd_pool, std::ptr::null());
-                vk_destroy_desc_pool(self.device, self.desc_pool, std::ptr::null());
-                vk_destroy_pipeline(self.device, self.pipeline, std::ptr::null());
-                vk_destroy_pl_layout(self.device, self.pipeline_layout, std::ptr::null());
-                vk_destroy_dsl(self.device, self.desc_set_layout, std::ptr::null());
-                vk_destroy_shader(self.device, self.shader_module, std::ptr::null());
-
-                for &(buf, mem, _) in &self.layer_weight_buffers {
-                    vk_destroy_buf(self.device, buf, std::ptr::null());
-                    vk_free_mem(self.device, mem, std::ptr::null());
+                    c"vkDestroyDescriptorSetLayout",
+                ) {
+                    let f: PfnVkDestroyDescriptorSetLayout = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.desc_set_layout, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyShaderModule")
+                {
+                    let f: PfnVkDestroyShaderModule = std::mem::transmute(s.as_ptr());
+                    f(self.device, self.shader_module, std::ptr::null());
                 }
 
-                vk_destroy_buf(self.device, self.buf_x_in, std::ptr::null());
-                vk_free_mem(self.device, self.mem_x_in, std::ptr::null());
-                vk_destroy_buf(self.device, self.buf_h_hidden, std::ptr::null());
-                vk_free_mem(self.device, self.mem_h_hidden, std::ptr::null());
-                vk_destroy_buf(self.device, self.buf_y_hot, std::ptr::null());
-                vk_free_mem(self.device, self.mem_y_hot, std::ptr::null());
+                if let (Some(s_buf), Some(s_mem)) = (
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyBuffer"),
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkFreeMemory"),
+                ) {
+                    let vk_destroy_buf: PfnVkDestroyBuffer = std::mem::transmute(s_buf.as_ptr());
+                    let vk_free_mem: PfnVkFreeMemory = std::mem::transmute(s_mem.as_ptr());
+                    for &(buf, mem, _) in &self.layer_weight_buffers {
+                        vk_destroy_buf(self.device, buf, std::ptr::null());
+                        vk_free_mem(self.device, mem, std::ptr::null());
+                    }
+                    vk_destroy_buf(self.device, self.buf_x_in, std::ptr::null());
+                    vk_free_mem(self.device, self.mem_x_in, std::ptr::null());
+                    vk_destroy_buf(self.device, self.buf_h_hidden, std::ptr::null());
+                    vk_free_mem(self.device, self.mem_h_hidden, std::ptr::null());
+                    vk_destroy_buf(self.device, self.buf_y_hot, std::ptr::null());
+                    vk_free_mem(self.device, self.mem_y_hot, std::ptr::null());
+                }
 
-                vk_destroy_dev(self.device, std::ptr::null());
-                vk_destroy_inst(self.instance, std::ptr::null());
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyDevice")
+                {
+                    let f: PfnVkDestroyDevice = std::mem::transmute(s.as_ptr());
+                    f(self.device, std::ptr::null());
+                }
+                if let Some(s) =
+                    crate::hal::DynLib::symbol_from_raw(self.lib_handle, c"vkDestroyInstance")
+                {
+                    let f: PfnVkDestroyInstance = std::mem::transmute(s.as_ptr());
+                    f(self.instance, std::ptr::null());
+                }
                 libc::dlclose(self.lib_handle);
             }
         }

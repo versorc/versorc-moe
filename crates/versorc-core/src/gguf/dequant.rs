@@ -299,46 +299,51 @@ static GGML_GET_TRAITS_FN: std::sync::OnceLock<Option<GgmlGetTypeTraitsFn>> =
 #[inline(always)]
 fn get_ggml_traits(t: i32) -> *const GgmlTypeTraits {
     let func_opt = GGML_GET_TRAITS_FN.get_or_init(|| unsafe {
-        // 1. Try RTLD_DEFAULT first
-        let sym = libc::dlsym(libc::RTLD_DEFAULT, c"ggml_get_type_traits".as_ptr());
-        if !sym.is_null() {
-            return Some(std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym));
+        // 1. Try RTLD_DEFAULT first using null-safe `DynLib::symbol_from_raw`
+        if let Some(sym) =
+            crate::hal::DynLib::symbol_from_raw(libc::RTLD_DEFAULT, c"ggml_get_type_traits")
+        {
+            // SAFETY: Non-null symbol matching `ggml_get_type_traits(enum ggml_type)` C ABI.
+            return Some(std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(
+                sym.as_ptr(),
+            ));
         }
 
         // 2. Try dlopen on environment override or common portable paths
         if let Ok(p) = std::env::var("GGML_LIB_PATH") {
             if let Ok(c_str) = std::ffi::CString::new(p) {
-                let h = libc::dlopen(c_str.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
-                if !h.is_null() {
-                    let sym = libc::dlsym(h, c"ggml_get_type_traits".as_ptr());
-                    if !sym.is_null() {
-                        return Some(
-                            std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym),
-                        );
+                if let Some(lib) =
+                    crate::hal::DynLib::open(&c_str, libc::RTLD_NOW | libc::RTLD_GLOBAL)
+                {
+                    if let Some(sym) = lib.symbol(c"ggml_get_type_traits") {
+                        // Keep library loaded for the lifetime of the static `OnceLock` cache.
+                        let _ = lib.into_raw();
+                        return Some(std::mem::transmute::<
+                            *mut libc::c_void,
+                            GgmlGetTypeTraitsFn,
+                        >(sym.as_ptr()));
                     }
                 }
             }
         }
 
         let candidates = [
-            "libggml-base.so.0\0",
-            "libggml-base.so\0",
-            "target/llama_lib/libggml-base.so.0\0",
-            "./target/llama_lib/libggml-base.so.0\0",
-            "../target/llama_lib/libggml-base.so.0\0",
-            "../../target/llama_lib/libggml-base.so.0\0",
+            c"libggml-base.so.0",
+            c"libggml-base.so",
+            c"target/llama_lib/libggml-base.so.0",
+            c"./target/llama_lib/libggml-base.so.0",
+            c"../target/llama_lib/libggml-base.so.0",
+            c"../../target/llama_lib/libggml-base.so.0",
         ];
-        for &c in &candidates {
-            let h = libc::dlopen(
-                c.as_ptr() as *const libc::c_char,
-                libc::RTLD_NOW | libc::RTLD_GLOBAL,
-            );
-            if !h.is_null() {
-                let sym = libc::dlsym(h, c"ggml_get_type_traits".as_ptr());
-                if !sym.is_null() {
-                    return Some(
-                        std::mem::transmute::<*mut libc::c_void, GgmlGetTypeTraitsFn>(sym),
-                    );
+        for c_name in candidates {
+            if let Some(lib) = crate::hal::DynLib::open(c_name, libc::RTLD_NOW | libc::RTLD_GLOBAL)
+            {
+                if let Some(sym) = lib.symbol(c"ggml_get_type_traits") {
+                    let _ = lib.into_raw();
+                    return Some(std::mem::transmute::<
+                        *mut libc::c_void,
+                        GgmlGetTypeTraitsFn,
+                    >(sym.as_ptr()));
                 }
             }
         }

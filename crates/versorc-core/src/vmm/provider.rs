@@ -108,7 +108,7 @@ impl VirtualMemoryProvider for LinuxVmmProvider {
             return Err(VmmError::MprotectFailed(errno));
         }
 
-        // Apply hardware kernel advice directives
+        // Apply hardware kernel memory advice hints
         match advice {
             MemoryAllocationAdvice::TransparentHugePages2Mb => {
                 libc::madvise(ptr as *mut libc::c_void, size, libc::MADV_HUGEPAGE);
@@ -164,7 +164,7 @@ impl VirtualMemoryProvider for LinuxVmmProvider {
 }
 
 // ============================================================================
-// GENERIC ALIGNED HEAP PROVIDER (Zero-Mock Bare-Metal / Portable Fallback)
+// GENERIC ALIGNED HEAP PROVIDER (Physical Bare-Metal / Portable Fallback)
 // ============================================================================
 
 #[derive(Debug, Default, Clone)]

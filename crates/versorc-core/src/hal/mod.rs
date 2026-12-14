@@ -3,10 +3,12 @@
 // Hardware Agnostic Substrate: Multi-ISA SIMD, Cross-Platform VMM, Distributed Transport
 // ============================================================================
 
+pub mod dynlib;
 pub mod simd;
 pub mod transport;
 pub mod vulkan;
 
+pub use dynlib::DynLib;
 pub use simd::{maddness_block_scalar, MaddnessKernelFn, SimdArchitecture, SimdKernelDispatcher};
 
 #[cfg(target_arch = "x86_64")]
