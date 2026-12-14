@@ -374,7 +374,9 @@ impl VrcAutonomousCompiler {
         let d_model = m_u32("embedding_length").unwrap_or(inferred_d_model as u32);
         let n_heads = m_u32("attention.head_count").unwrap_or(16);
         let n_kv_heads = m_u32("attention.head_count_kv").unwrap_or(n_heads);
-        let head_dim = m_u32("rope.dimension_count").unwrap_or(d_model / n_heads);
+        let head_dim = m_u32("attention.key_length")
+            .or_else(|| m_u32("rope.dimension_count"))
+            .unwrap_or(d_model / n_heads);
         let ffn_hidden_dim = m_u32("feed_forward_length").unwrap_or(inferred_d_ff as u32);
         let moe_expert_dim = m_u32("expert_feed_forward_length").unwrap_or(ffn_hidden_dim);
 
@@ -408,7 +410,7 @@ impl VrcAutonomousCompiler {
             .or_else(|| gguf.get_f32_meta("expert_weights_scale"))
             .unwrap_or(1.0);
 
-        let norm_topk_prob = if arch == "granitemoe" {
+        let norm_topk_prob = if arch == "granitemoe" || arch == "qwen3moe" {
             true
         } else if arch == "olmoe" {
             false

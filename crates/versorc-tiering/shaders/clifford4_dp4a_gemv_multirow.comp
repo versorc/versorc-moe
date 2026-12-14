@@ -18,18 +18,15 @@
 //   pair[1..8]  = g0_nibbles[0..7] (8 weights/u32: lo-nib=0..3, hi-nib=4..7)
 //   pair[9..16] = g1_nibbles[0..7]
 //
-// When USE_DP4A == 1:
-//   - On-the-fly cooperative Q8_0 activation quantization via `packSnorm4x8`
-//     into 2 KiB `s_x_q8[16][32]` (0 extra dispatches, 0 read bank conflicts)
-//   - Pure `dotPacked4x8EXT` (16 HW DP4A ops per 64-weight block, 0 x_sum/m_bias)
-// When USE_DP4A == 0:
-//   - Portable FP32 fallback over identical 68 B/128w binary weight layout.
+// Tiled across 32-block (2048-col) strips so ANY column width (e.g. d_model =
+// 2048/4096/8192 or Qwen3-30B-A3B q_dim = 4096) executes with 0 extra overhead
+// when d_model <= 2048 (single tile iteration).
 // ============================================================================
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
-    uint d_model;            // Padded column count (multiple of 128, <= 2048)
+    uint d_model;            // Padded column count (multiple of 128, arbitrary size)
     uint n_rows;             // Output row count
     uint quant_type;         // 9 = Clifford4-Sym-DP4A
     float routing_weight;    // Output multiplier
@@ -92,68 +89,76 @@ void main() {
     uint warp_y = gl_LocalInvocationID.y;
     uint linear_tid = warp_y * 32u + b;
 
-    uint n_vec4 = pc.d_model / 4u;
     uint n_blocks = pc.d_model / 64u;
     uint n_pairs = n_blocks >> 1u;
-
-#if USE_DP4A
-    // 128 threads = 32 blocks x 4 consecutive lanes/block (lockstep shuffle reduction)
-    uint q_blk = linear_tid >> 2u;
-    uint sub4 = linear_tid & 3u;
-    if (q_blk < n_blocks) {
-        uint vbase = q_blk * 16u + sub4 * 4u;
-        vec4 v0 = x_vec4[vbase + 0u];
-        vec4 v1 = x_vec4[vbase + 1u];
-        vec4 v2 = x_vec4[vbase + 2u];
-        vec4 v3 = x_vec4[vbase + 3u];
-        vec4 mv = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
-        float m = max(max(mv.x, mv.y), max(mv.z, mv.w));
-        m = max(m, subgroupShuffleXor(m, 1u));
-        m = max(m, subgroupShuffleXor(m, 2u));
-        float inv_m = (m > 1e-12) ? (1.0 / m) : 0.0;
-        s_x_q8[sub4 * 4u + 0u][q_blk] = int(packSnorm4x8(v0 * inv_m));
-        s_x_q8[sub4 * 4u + 1u][q_blk] = int(packSnorm4x8(v1 * inv_m));
-        s_x_q8[sub4 * 4u + 2u][q_blk] = int(packSnorm4x8(v2 * inv_m));
-        s_x_q8[sub4 * 4u + 3u][q_blk] = int(packSnorm4x8(v3 * inv_m));
-        if (sub4 == 0u) {
-            s_x_scale[q_blk] = m * (1.0 / 127.0);
-        }
-    }
-#else
-    for (uint i = linear_tid; i < n_vec4; i += 128u) {
-        s_x[i & 15u][i >> 4u] = x_vec4[i];
-    }
-#endif
-    barrier();
-
     uint row_idx = gl_WorkGroupID.x * 4u + warp_y;
+    uint row_u32_base = pc.weights_offset_u32 + row_idx * (n_pairs * 17u);
+
     float block_dot = 0.0;
 
-    if (row_idx < pc.n_rows && b < n_blocks) {
-        uint pair_idx = b >> 1u;
-        uint is_hi = b & 1u;
-        uint pair_base = pc.weights_offset_u32 + row_idx * (n_pairs * 17u) + pair_idx * 17u;
-        vec2 sp = unpackHalf2x16(weights_u32[pair_base]);
-        float w_scale = (is_hi == 0u) ? sp.x : sp.y;
-        uint grp_base = pair_base + 1u + is_hi * 8u;
+    for (uint k_base = 0u; k_base < n_blocks; k_base += 32u) {
+        uint tile_blocks = min(32u, n_blocks - k_base);
 
 #if USE_DP4A
-        int acc_i = 0;
-        for (uint j = 0u; j < 8u; j++) {
-            uint v = weights_u32[grp_base + j];
-            acc_i += dotPacked4x8EXT(unpack_i8x4_lo(v), s_x_q8[j * 2u + 0u][b]);
-            acc_i += dotPacked4x8EXT(unpack_i8x4_hi(v), s_x_q8[j * 2u + 1u][b]);
+        // 128 threads = 32 blocks x 4 consecutive lanes/block (lockstep shuffle reduction)
+        uint q_blk = linear_tid >> 2u;
+        uint sub4 = linear_tid & 3u;
+        if (q_blk < tile_blocks) {
+            uint vbase = (k_base + q_blk) * 16u + sub4 * 4u;
+            vec4 v0 = x_vec4[vbase + 0u];
+            vec4 v1 = x_vec4[vbase + 1u];
+            vec4 v2 = x_vec4[vbase + 2u];
+            vec4 v3 = x_vec4[vbase + 3u];
+            vec4 mv = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+            float m = max(max(mv.x, mv.y), max(mv.z, mv.w));
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            float inv_m = (m > 1e-12) ? (1.0 / m) : 0.0;
+            s_x_q8[sub4 * 4u + 0u][q_blk] = int(packSnorm4x8(v0 * inv_m));
+            s_x_q8[sub4 * 4u + 1u][q_blk] = int(packSnorm4x8(v1 * inv_m));
+            s_x_q8[sub4 * 4u + 2u][q_blk] = int(packSnorm4x8(v2 * inv_m));
+            s_x_q8[sub4 * 4u + 3u][q_blk] = int(packSnorm4x8(v3 * inv_m));
+            if (sub4 == 0u) {
+                s_x_scale[q_blk] = m * (1.0 / 127.0);
+            }
         }
-        block_dot = float(acc_i) * (w_scale * s_x_scale[b]);
 #else
-        float acc_f = 0.0;
-        for (uint j = 0u; j < 8u; j++) {
-            uint v = weights_u32[grp_base + j];
-            acc_f += dot(decode_f32_lo(v), s_x[j * 2u + 0u][b]);
-            acc_f += dot(decode_f32_hi(v), s_x[j * 2u + 1u][b]);
+        uint tile_vec4 = tile_blocks * 16u;
+        uint base_vec4 = k_base * 16u;
+        for (uint i = linear_tid; i < tile_vec4; i += 128u) {
+            s_x[i & 15u][i >> 4u] = x_vec4[base_vec4 + i];
         }
-        block_dot = acc_f * w_scale;
 #endif
+        barrier();
+
+        if (row_idx < pc.n_rows && b < tile_blocks) {
+            uint g_blk = k_base + b;
+            uint pair_idx = g_blk >> 1u;
+            uint is_hi = g_blk & 1u;
+            uint pair_base = row_u32_base + pair_idx * 17u;
+            vec2 sp = unpackHalf2x16(weights_u32[pair_base]);
+            float w_scale = (is_hi == 0u) ? sp.x : sp.y;
+            uint grp_base = pair_base + 1u + is_hi * 8u;
+
+#if USE_DP4A
+            int acc_i = 0;
+            for (uint j = 0u; j < 8u; j++) {
+                uint v = weights_u32[grp_base + j];
+                acc_i += dotPacked4x8EXT(unpack_i8x4_lo(v), s_x_q8[j * 2u + 0u][b]);
+                acc_i += dotPacked4x8EXT(unpack_i8x4_hi(v), s_x_q8[j * 2u + 1u][b]);
+            }
+            block_dot += float(acc_i) * (w_scale * s_x_scale[b]);
+#else
+            float acc_f = 0.0;
+            for (uint j = 0u; j < 8u; j++) {
+                uint v = weights_u32[grp_base + j];
+                acc_f += dot(decode_f32_lo(v), s_x[j * 2u + 0u][b]);
+                acc_f += dot(decode_f32_hi(v), s_x[j * 2u + 1u][b]);
+            }
+            block_dot += acc_f * w_scale;
+#endif
+        }
+        barrier();
     }
 
     if (gl_SubgroupSize == 32u) {
@@ -171,7 +176,8 @@ void main() {
         barrier();
         if (b == 0u && row_idx < pc.n_rows) {
             float total_dot = 0.0;
-            for (uint i = 0u; i < n_blocks; i++) {
+            uint active_lanes = min(32u, n_blocks);
+            for (uint i = 0u; i < active_lanes; i++) {
                 total_dot += s_fallback[warp_y][i];
             }
             uint target_idx = pc.out_offset + row_idx;

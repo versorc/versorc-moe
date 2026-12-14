@@ -2171,8 +2171,13 @@ impl VramFullModelPipeline {
             } else {
                 (1u32, q_dim as u32, 1u32, kv_dim as u32)
             };
-            let use_c3_dense_qkv = self.cfg.is_clifford3 && d_padded <= 2048 && self.c3_dense_aligned;
-            let use_c3_dense_o = self.cfg.is_clifford3 && q_padded <= 2048 && self.c3_dense_aligned;
+            let c3_gemv_unlimited = self.cfg.layer_quant_type == 9;
+            let use_c3_dense_qkv = self.cfg.is_clifford3
+                && (c3_gemv_unlimited || d_padded <= 2048)
+                && self.c3_dense_aligned;
+            let use_c3_dense_o = self.cfg.is_clifford3
+                && (c3_gemv_unlimited || q_padded <= 2048)
+                && self.c3_dense_aligned;
             let use_c3_moe_gu = self.cfg.is_clifford3 && d_padded <= 2048 && self.c3_moe_aligned;
             let use_c3_moe_down = self.cfg.is_clifford3 && ff_padded <= 2048 && self.c3_moe_aligned;
             let (qkv_pipe, qkv_layout) = if use_c3_dense_qkv {
@@ -3462,7 +3467,7 @@ impl VramFullModelPipeline {
                 let lm_is_clifford = matches!(self.cfg.lm_head_quant_type, 6 | 7 | 9);
                 let fuse_lm_rmsnorm = lm_is_clifford && block_d <= 2048;
                 let use_c3_lm = lm_is_clifford
-                    && d_padded <= 2048
+                    && (self.cfg.lm_head_quant_type == 9 || d_padded <= 2048)
                     && (self.cfg.lm_head_quant_type != 6 || (self.lm_head_offset_u32 & 3) == 0);
                 let lm_cols = if fuse_lm_rmsnorm {
                     dev.cmd_bind_pipeline(

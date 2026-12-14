@@ -929,8 +929,8 @@ impl VrcAutonomousModel {
         }
         let rows = (self.header.n_heads as usize).checked_mul(self.header.head_dim as usize)?;
         let cols = self.header.d_model as usize;
-        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            clifford3_matrix_bytes(rows, cols)
+        let bytes = if is_clifford_format(desc.format_flags) {
+            clifford_matrix_bytes_for_format(desc.format_flags, rows, cols)
         } else {
             (rows.checked_mul(cols)? / 64).checked_mul(36)?
         };
@@ -945,8 +945,8 @@ impl VrcAutonomousModel {
         }
         let rows = (self.header.n_kv_heads as usize).checked_mul(self.header.head_dim as usize)?;
         let cols = self.header.d_model as usize;
-        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            clifford3_matrix_bytes(rows, cols)
+        let bytes = if is_clifford_format(desc.format_flags) {
+            clifford_matrix_bytes_for_format(desc.format_flags, rows, cols)
         } else {
             (rows.checked_mul(cols)? / 64).checked_mul(36)?
         };
@@ -961,8 +961,8 @@ impl VrcAutonomousModel {
         }
         let rows = (self.header.n_kv_heads as usize).checked_mul(self.header.head_dim as usize)?;
         let cols = self.header.d_model as usize;
-        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            clifford3_matrix_bytes(rows, cols)
+        let bytes = if is_clifford_format(desc.format_flags) {
+            clifford_matrix_bytes_for_format(desc.format_flags, rows, cols)
         } else {
             (rows.checked_mul(cols)? / 64).checked_mul(36)?
         };
@@ -977,8 +977,8 @@ impl VrcAutonomousModel {
         }
         let rows = self.header.d_model as usize;
         let cols = (self.header.n_heads as usize).checked_mul(self.header.head_dim as usize)?;
-        let bytes = if desc.format_flags == VRC_TENSOR_FORMAT_CLIFFORD3 {
-            clifford3_matrix_bytes(rows, cols)
+        let bytes = if is_clifford_format(desc.format_flags) {
+            clifford_matrix_bytes_for_format(desc.format_flags, rows, cols)
         } else {
             (rows.checked_mul(cols)? / 64).checked_mul(36)?
         };
