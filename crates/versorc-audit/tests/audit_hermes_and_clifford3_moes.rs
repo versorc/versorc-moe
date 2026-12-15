@@ -147,11 +147,9 @@ fn test_hermes_multiturn_tool_call_and_kv_reuse() {
     let turn1_prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let mut cur = *t1_ids.last().unwrap();
-    let mut pos = pos1;
     let mut out1_ids = Vec::new();
-    for _ in 0..36 {
+    for pos in (pos1..).take(36) {
         m.forward_with_logits(cur, pos, true).unwrap();
-        pos += 1;
         let next = argmax(&m.logits) as u32;
         if Some(next) == m.tokenizer.eos_id {
             break;
@@ -188,11 +186,9 @@ fn test_hermes_multiturn_tool_call_and_kv_reuse() {
     let turn2_reuse_ms = t_reuse.elapsed().as_secs_f64() * 1e3;
 
     let mut cur2 = *t2_ids.last().unwrap();
-    let mut p2 = pos2;
     let mut out2_ids = Vec::new();
-    for _ in 0..28 {
+    for p2 in (pos2..).take(28) {
         m.forward_with_logits(cur2, p2, true).unwrap();
-        p2 += 1;
         let next = argmax(&m.logits) as u32;
         if Some(next) == m.tokenizer.eos_id {
             break;

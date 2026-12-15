@@ -95,9 +95,8 @@ fn encode_matrix_fmt(weights: &[f32], rows: usize, cols: usize, fmt: u32, seed: 
                     row_buf[cols..].fill(0.0);
                 }
                 versor.apply_in_place(&mut row_buf);
-                for blk in row_buf.chunks_exact(128) {
-                    let arr: &[f32; 128] = blk.try_into().unwrap();
-                    pairs.push(Clifford3G64Pair128::pack_128_refined(arr));
+                for blk in row_buf.as_chunks::<128>().0 {
+                    pairs.push(Clifford3G64Pair128::pack_128_refined(blk));
                 }
             }
             Clifford3G64Pair128::slice_to_le_bytes(&pairs)
@@ -110,9 +109,8 @@ fn encode_matrix_fmt(weights: &[f32], rows: usize, cols: usize, fmt: u32, seed: 
                     row_buf[cols..].fill(0.0);
                 }
                 versor.apply_in_place(&mut row_buf);
-                for blk in row_buf.chunks_exact(128) {
-                    let arr: &[f32; 128] = blk.try_into().unwrap();
-                    pairs.push(Clifford4Dp4aPair128::pack_128_refined(arr));
+                for blk in row_buf.as_chunks::<128>().0 {
+                    pairs.push(Clifford4Dp4aPair128::pack_128_refined(blk));
                 }
             }
             Clifford4Dp4aPair128::slice_to_le_bytes(&pairs)
@@ -125,9 +123,8 @@ fn encode_matrix_fmt(weights: &[f32], rows: usize, cols: usize, fmt: u32, seed: 
                     row_buf[cols..].fill(0.0);
                 }
                 versor.apply_in_place(&mut row_buf);
-                for blk in row_buf.chunks_exact(128) {
-                    let arr: &[f32; 128] = blk.try_into().unwrap();
-                    lines.push(Clifford3BitCacheLine64::pack_128_refined(arr));
+                for blk in row_buf.as_chunks::<128>().0 {
+                    lines.push(Clifford3BitCacheLine64::pack_128_refined(blk));
                 }
             }
             Clifford3BitCacheLine64::slice_as_bytes(&lines).to_vec()
@@ -1415,7 +1412,7 @@ fn test_e8_dp4a_tier3_nvme_and_qknorm_per_head_parity() {
         let p_full = std::env::temp_dir().join(format!("versorc_qkn_full_vec_{}.vrc", std::process::id()));
         build_qwen3_qknorm_fixture(&p_head, true);
         build_qwen3_qknorm_fixture(&p_full, false);
-        let prompt = vec![3u32, 17, 42, 99, 121, 7, 13, 55];
+        let prompt = [3u32, 17, 42, 99, 121, 7, 13, 55];
 
         let (gpu_dec, gpu_pre) = {
             let mut m = DeepSeekModel::open_autonomous(p_head.to_str().unwrap(), 128, false)
@@ -1493,14 +1490,12 @@ fn test_e8_dp4a_tier3_nvme_and_qknorm_per_head_parity() {
         let logits = m.logits.clone();
         let (top, _) = argmax(&logits);
         let mut gen_ids = vec![top as u32];
-        let mut cur_pos = pos + 1;
         let mut cur_tok = top as u32;
-        for _ in 0..31 {
+        for cur_pos in (pos + 1..).take(31) {
             m.forward_with_logits(cur_tok, cur_pos, true).unwrap();
             let (nxt, _) = argmax(&m.logits);
             gen_ids.push(nxt as u32);
             cur_tok = nxt as u32;
-            cur_pos += 1;
         }
         let gen_text = m.tokenizer.decode(&gen_ids);
         (logits, top, ids, gen_text)
@@ -1547,14 +1542,12 @@ fn test_e8_dp4a_tier3_nvme_and_qknorm_per_head_parity() {
             let logits = m.logits.clone();
             let (top, _) = argmax(&logits);
             let mut gen_ids = vec![top as u32];
-            let mut cur_pos = pos + 1;
             let mut cur_tok = top as u32;
-            for _ in 0..31 {
+            for cur_pos in (pos + 1..).take(31) {
                 m.forward_with_logits(cur_tok, cur_pos, true).unwrap();
                 let (nxt, _) = argmax(&m.logits);
                 gen_ids.push(nxt as u32);
                 cur_tok = nxt as u32;
-                cur_pos += 1;
             }
             let gen_text = m.tokenizer.decode(&gen_ids);
             (logits, top, gen_text)

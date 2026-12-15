@@ -51,8 +51,7 @@ fn greedy_generate_from_logits(
 ) -> (Vec<u32>, String) {
     let mut out = Vec::with_capacity(n_tokens);
     let mut tok = top_k_tokens(first_logits, 1)[0].0 as u32;
-    let mut pos = start_pos;
-    for _ in 0..n_tokens {
+    for pos in (start_pos..).take(n_tokens) {
         if Some(tok) == model.tokenizer.eos_id {
             break;
         }
@@ -60,7 +59,6 @@ fn greedy_generate_from_logits(
         if model.forward_with_logits(tok, pos, true).is_err() {
             break;
         }
-        pos += 1;
         tok = top_k_tokens(&model.logits, 1)[0].0 as u32;
     }
     let text = model.tokenizer.decode(&out);

@@ -22,96 +22,207 @@ pub mod serve;
 
 pub fn print_banner() {
     println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
-    println!("\x1b[38;2;0;225;255m║  VERSORC-MOE CLI v0.0.1 — Local & Distributed MoE Inference Engine           ║\x1b[0m");
+    println!(
+        "\x1b[38;2;0;225;255m║  VERSORC-MOE CLI v{:<6} — Multi-Tier Vulkan 1.3 MoE Inference Engine         ║\x1b[0m",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("\x1b[38;2;0;225;255m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
 }
 
 pub fn print_usage() {
     print_banner();
-    println!("Usage: versorc-moe <subcommand> [options]\n");
-    println!("Subcommands:");
-    println!("  worker     Spawns distributed MoE worker daemon (Exo-style remote expert compute)");
-    println!("             --model, -m <path.gguf>     Path to GGUF model");
-    println!(
-        "             --bind, -b <ip:port>        Listen socket address (default: 0.0.0.0:8089)\n"
-    );
-    println!("  models     Lists all models discovered across local, XDG, and Ollama stores\n");
-    println!("  discover   Scans physical CPU SIMD capabilities, Vulkan accelerators, and thermal state\n");
-    println!("  compile    Crystallizes a GGUF model into a 64B-aligned .vrc container");
-    println!("             --input, -i <path.gguf>      Path to input GGUF model");
-    println!("             --output, -o <path.vrc>     Path to output .vrc container");
-    println!("             --autonomous, --v6          Compile into standalone GGUF-free .vrc v6 DOP container");
-    println!("             --codec <mode>              Autonomous codec: 'asym64' (4.50 bpw), 'clifford3' (4.00 bpw),");
-    println!("                                         'clifford3-g64' (3.25 bpw), or 'clifford4-dp4a' (4.25 bpw HW DP4A)");
-    println!("             --clifford3, --3bit         Shorthand for --codec clifford3 (requires --autonomous)");
-    println!("             --versor-seed <u64>         PRNG seed for Clifford dyadic Walsh-Hadamard versor (decimal or 0x...)");
-    println!("             --hot-ratio <1.0>           FFN neurons stored in INT4, 0.0-1.0");
-    println!("                                         1.0 = full-FFN INT4 (4.02 bpw, recommended: 3.38 ms/layer)");
-    println!("                                         <1.0 keeps the archived 2-bit cold stratum (4.4x slower)");
-    println!("             --profile <name>            Hardware profile: 'dgpu-laptop', 'unified-uma', 'datacenter-hbm'");
-    println!("             --vram-budget <size>        VRAM capacity budget for ILP GAP solver (e.g. 2.0GB, 2048MB)");
-    println!("             --max-layers <N>            Limit compilation to first N layers\n");
-    println!("  inspect    Inspects headers, layer offsets, and layout of a .vrc container");
-    println!("             --model, -m <path.vrc>      Path to .vrc model container\n");
-    println!("  bench      Evaluates latency and throughput of .vrc runtime engine");
-    println!("             --model, -m <path.vrc>      Path to .vrc model container");
-    println!("             --tokens, -t <N>            Number of tokens to forward (default: 50)");
-    println!("             --device, -d <target>       Execution target: 'cpu', 'igpu', 'dgpu', or 'auto' (default: cpu)\n");
-    println!("  profile    Detailed microsecond latency profiling breakdown per layer");
-    println!("             --model, -m <path.vrc>      Path to .vrc model container");
-    println!("             --tokens, -t <N>            Number of tokens to profile (default: 10)");
-    println!("             --device, -d <target>       Execution target: 'cpu', 'igpu', 'dgpu', or 'auto' (default: cpu)\n");
-    println!("  agent      Native 64-bit DOP Agentic Workspace (PRIMARY: in-process tools, zero HTTP/SQLite)");
-    println!(
-        "             --model, -m <tag>           Model tag or path (default: qwen2.5-coder-1.5b)"
-    );
-    println!("             --shard-map <path|spec>     MoE shard map file or range spec (e.g. 0..16=local,16..32=host:8089)");
-    println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
-    println!("             --port, -p <port>           Background compatibility bridge port (default: 11434)");
-    println!("             --no-server                 Disable background compatibility server\n");
-    println!(
-        "  tui        Launches full-screen 64-byte aligned DOP Terminal UI (Ratatui paradigm)"
-    );
-    println!("             --model, -m <tag-or-path>   Model tag or path (default: auto-detected)");
-    println!("             --shard-map <path|spec>     MoE shard map file or range spec");
-    println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
-    println!("             --dram-budget, -d <size>    DRAM working arena budget (e.g. 6GB, 8GB, default: dynamic up to 6GB)");
-    println!("             --ctx-size, -c <N>          Maximum context length (default: 8192; use 2048/4096 on 2-4GB GPUs)");
-    println!("             --kv-cache <mode>           VRAM KV-cache precision: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
-    println!("             --max-tokens, -mt <N>       Maximum output tokens per turn (default: 2048, e.g. 500)");
-    println!("             --wide, -w                  Start in 100%-width response viewport mode (toggle with /wide)");
-    println!("             --no-telemetry, -nt         Disable live hardware telemetry polling");
-    println!("             --telemetry-interval, -ti   Sampling interval in seconds (default: 4.0s, range: 1.0-10.0s)");
-    println!("             --bench, -b                 Run zero-alloc 64-byte differential render benchmark\n");
-    println!("  chat       Interactive in-terminal conversation REPL (zero HTTP / zero sockets)");
-    println!("             --model, -m <path.vrc>      Path to .vrc model container or tag");
-    println!("             --shard-map <path|spec>     MoE shard map file or range spec");
-    println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding\n");
-    println!(
-        "  serve      Spawns high-throughput pure Rust OpenAI, Anthropic & Ollama HTTP server"
-    );
-    println!("             --model, -m <path.vrc>      Path to .vrc model container");
-    println!("             --shard-map <path|spec>     MoE shard map file or range spec");
-    println!("             --peers <host:port,...>     Comma-separated remote worker peer list for auto-sharding");
-    println!("             --port, -p <port>           Listening TCP port (default: 11434)");
-    println!("             --ctx-size, -c <N>          Maximum context length (default: 8192)");
-    println!("             --kv-cache <mode>           VRAM KV-cache precision: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
-    println!("             --allow-implicit-tool-mutations\n\
-                                                         Enable opt-in path deduplication & markdown-to-write_file recovery\n");
+    println!("Usage: versorc-moe <subcommand> [options]");
+    println!("       versorc-moe <subcommand> --help | versorc-moe help <subcommand>\n");
+    println!("Core Workflow:");
+    println!("  compile    Crystallize a GGUF model into a standalone 64B/4KB-aligned .vrc v6 container");
+    println!("             -i, --input <path.gguf>     Input GGUF model file");
+    println!("             -o, --output <path.vrc>     Output .vrc container path");
+    println!("             --autonomous, --v6          Emit standalone GGUF-free .vrc v6 container");
+    println!("             --codec <mode>              Primary codec: asym64 (4.50 bpw), clifford3 (4.00 bpw),");
+    println!("                                         clifford3-g64 (3.25 bpw), clifford4-dp4a (4.25 bpw),");
+    println!("                                         or e8-dp4a (2.25 bpw Gosset lattice)");
+    println!("             --cold-codec <mode>         Secondary codec for cold strata layers (e.g. e8-dp4a)");
+    println!("             --cold-from-layer <N>       First MoE layer quantized with --cold-codec");
+    println!("             --clifford4-dp4a | --c4-dp4a | --e8-dp4a | --e8 | --clifford3-g64 | --clifford3");
+    println!("                                         Shorthand codec flags (require --autonomous)");
+    println!("             --versor-seed <u64>         PRNG seed for Dyadic Walsh-Hadamard versor (dec or 0x...)");
+    println!("             --hot-ratio <0.0-1.0>       Legacy dense hot neuron ratio (default: 1.0)");
+    println!("             --profile <name>            Hardware profile: dgpu-laptop, unified-uma, datacenter-hbm");
+    println!("             --vram-budget <size>        VRAM budget for tier solver (e.g. 4GB, 4096MB)");
+    println!("             --max-layers <N>            Limit compilation to the first N layers\n");
+    println!("  tui        Launch full-screen 64B-aligned DOP Terminal UI");
+    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path (default: auto-detected)");
+    println!("             -g, --gguf <path.gguf>      Optional companion GGUF for legacy .vrc containers");
+    println!("             -c, --ctx-size <N>          Max context length (default: 8192; aliases: --ctx, --max-ctx)");
+    println!("             --kv-cache <mode>           VRAM KV-cache codec: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
+    println!("             -d, --dram-budget <size>    Host DRAM working arena budget (e.g. 6GB, 8GB)");
+    println!("             -dp, --dram-pct <N>         Host DRAM budget as percentage of available RAM");
+    println!("             -mt, --max-tokens <N>       Max output tokens per turn (default: 2048)");
+    println!("             -w, --wide                  Start in full-width response viewport (toggle via /wide)");
+    println!("             -nt, --no-telemetry         Disable live hardware telemetry polling");
+    println!("             -ti, --telemetry-interval <sec>  Telemetry interval in seconds (default: 4.0, range: 1.0-10.0)");
+    println!("             --bench-tokens <N>          Run headless token throughput benchmark in TUI harness");
+    println!("             -b, --bench | --render-bench  Run 64B differential terminal render benchmark\n");
+    println!("  serve      Start OpenAI, Anthropic & Ollama compatible HTTP/1.1 inference server");
+    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path");
+    println!("             -g, --gguf <path.gguf>      Optional companion GGUF for legacy .vrc containers");
+    println!("             -H, --host <addr>           Bind address (default: 127.0.0.1)");
+    println!("             -p, --port <port>           Listening TCP port (default: 11434)");
+    println!("             -c, --ctx-size <N>          Max context length (default: 8192)");
+    println!("             --kv-cache <mode>           VRAM KV-cache codec: f16 (default), q8, turboquant");
+    println!("             --allow-implicit-tool-mutations");
+    println!("                                         Opt-in markdown-to-write_file recovery and path dedup\n");
     println!("  harness    Configure & verify external coding harnesses (Claude Code, OpenCode, Hermes, Cline, Aider, Continue)");
-    println!("             list                        Show supported harnesses and meta-architectural synergies");
-    println!("             config <target>             Print drop-in config (--port 11434 --model <name>)");
-    println!("             verify [--port 11434]       Run live 5-protocol verification against running server\n");
-    println!("  session    Launches automated side-by-side contiguous split terminal workspace with hooks");
-    println!("             --model, -m <path.vrc>      Model tag (default: qwen2.5-coder-1.5b)");
-    println!("             --port, -p <port>           Server port (default: 11434)\n");
-    println!("  thermal    Queries live silicon thermal sensors and governor recommendations\n");
-    println!(
-        "  audit      Runs empirical Qwen3-Next / MoE verification and multi-strata audit battery"
-    );
-    println!("             --model, -m <tag-or-path>   Model tag or path (default: auto-detected Qwen3-Coder-Next)");
-    println!("             --tokens, -t <N>            Number of tokens to generate during coherence audit (default: 6)\n");
-    println!("  version    Prints CLI and C-ABI bridge version");
+    println!("             list                        List supported harnesses and protocol mappings");
+    println!("             config <target> [-p <port>] [-m <model>]  Print drop-in harness configuration");
+    println!("             verify [-p <port>]          Run live multi-protocol verification against running server\n");
+    println!("  chat       Interactive in-terminal conversation REPL (zero HTTP overhead)");
+    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path");
+    println!("             -g, --gguf <path.gguf>      Optional companion GGUF\n");
+    println!("  agent      In-process agentic coding CLI (direct tool execution without HTTP)");
+    println!("             -m, --model <tag|path>      Model tag or path");
+    println!("             -g, --gguf <path.gguf>      Optional companion GGUF");
+    println!("             -t, --task <prompt>         Single-shot task prompt");
+    println!("             -p, --port <port>           Background compatibility bridge port (default: 11434)");
+    println!("             --no-server                 Disable background compatibility server\n");
+    println!("Diagnostics & Utilities:");
+    println!("  models     List discovered models across local, XDG, Hugging Face, and Ollama stores");
+    println!("  discover   Probe CPU SIMD ISA, Vulkan 1.3 GPUs (dGPU/iGPU), subgroup widths, and thermal sensors");
+    println!("  inspect    Inspect headers, tensor formats, and strata layout of a .vrc container (-m <path.vrc>)");
+    println!("  bench      Measure forward latency and throughput (-m <path.vrc> [-t 50] [-d cpu|igpu|dgpu|auto])");
+    println!("  profile    Per-layer microsecond latency breakdown (-m <path.vrc> [-t 10] [-d cpu|igpu|dgpu|auto])");
+    println!("  thermal    Query live silicon temperature sensors and thermal governor state");
+    println!("  audit      Delegate to versorc-audit (e.g. 'audit silicon-roofline', 'audit module-matrix')");
+    println!("  session    Launch split terminal workspace with server + client hooks (-m <tag> [-p 11434])");
+    println!("  worker     Remote P2P worker daemon (requires external distributed transport build)");
+    println!("  version    Print CLI and C-ABI bridge version\n");
+    println!("Examples:");
+    println!("  versorc-moe discover");
+    println!("  versorc-moe compile --autonomous --codec clifford4-dp4a --cold-codec e8-dp4a --cold-from-layer 10 -i model.gguf -o model.vrc");
+    println!("  versorc-moe tui -m model.vrc --kv-cache q8 --ctx-size 4096");
+    println!("  versorc-moe serve -m model.vrc --kv-cache q8 --ctx-size 4096 --port 11434");
+    println!("  versorc-moe harness verify --port 11434");
+}
+
+fn print_subcommand_help(subcmd: &str) -> bool {
+    match subcmd {
+        "compile" => {
+            println!("Usage: versorc-moe compile -i <input.gguf> -o <output.vrc> [options]\n");
+            println!("Crystallizes a GGUF checkpoint into a standalone 64B/4096B page-aligned .vrc v6 container.\n");
+            println!("Options:");
+            println!("  -i, --input <path.gguf>       Source GGUF model file");
+            println!("  -o, --output <path.vrc>       Destination .vrc container path");
+            println!("  --autonomous, --v6            Emit self-contained GGUF-free .vrc v6 container");
+            println!("  --codec <mode>                Primary weight codec:");
+            println!("                                  asym64          4.50 bpw asymmetric INT4");
+            println!("                                  clifford3       4.00 bpw 3-bit Lloyd-Max + FWHT");
+            println!("                                  clifford3-g64   3.25 bpw grouped 3-bit + FWHT");
+            println!("                                  clifford4-dp4a  4.25 bpw symmetric INT4 HW DP4A + FWHT (recommended hot)");
+            println!("                                  e8-dp4a         2.25 bpw E8 Gosset lattice HW DP4A + FWHT (recommended cold)");
+            println!("  --cold-codec <mode>           Secondary codec for cold MoE strata (e.g. e8-dp4a)");
+            println!("  --cold-from-layer <N>         First MoE layer index using --cold-codec");
+            println!("  --versor-seed <u64>           Seed for Dyadic Walsh-Hadamard versor (decimal or 0x...)");
+            println!("  --hot-ratio <0.0-1.0>         Legacy dense hot neuron ratio (default: 1.0)");
+            println!("  --profile <name>              Hardware profile: dgpu-laptop | unified-uma | datacenter-hbm");
+            println!("  --vram-budget <size>          VRAM budget hint (e.g. 4GB, 4096MB)");
+            println!("  --max-layers <N>              Compile only the first N layers\n");
+            println!("Example (Mixed Strata for 6 GB VRAM + UMA + NVMe):");
+            println!("  versorc-moe compile --autonomous --codec clifford4-dp4a --cold-codec e8-dp4a --cold-from-layer 10 -i model.gguf -o model-mixed.vrc");
+            true
+        }
+        "serve" => {
+            println!("Usage: versorc-moe serve -m <model.vrc|tag> [options]\n");
+            println!("Starts a pure-Rust HTTP/1.1 server exposing OpenAI (/v1/chat/completions),");
+            println!("Anthropic (/v1/messages), and Ollama (/api/chat, /api/generate, /api/tags) endpoints.\n");
+            println!("Options:");
+            println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path");
+            println!("  -g, --gguf <path.gguf>        Companion GGUF for legacy non-autonomous .vrc");
+            println!("  -H, --host <addr>             Bind IP address (default: 127.0.0.1)");
+            println!("  -p, --port <port>             Listening TCP port (default: 11434)");
+            println!("  -c, --ctx-size <N>            Maximum KV context length (default: 8192)");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: f16 (default) | q8 | turboquant");
+            println!("  --allow-implicit-tool-mutations");
+            println!("                                Enable opt-in markdown-to-write_file recovery and path dedup");
+            true
+        }
+        "tui" => {
+            println!("Usage: versorc-moe tui [-m <model.vrc|tag>] [options]\n");
+            println!("Launches the 64-byte cache-aligned DOP Terminal UI with live silicon telemetry.\n");
+            println!("Options:");
+            println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path (auto-detected if omitted)");
+            println!("  -g, --gguf <path.gguf>        Companion GGUF for legacy .vrc");
+            println!("  -c, --ctx-size <N>            Max context length (default: 8192)");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: f16 (default) | q8 | turboquant");
+            println!("  -d, --dram-budget <size>      Host DRAM working arena budget (e.g. 6GB)");
+            println!("  -dp, --dram-pct <N>           Host DRAM budget percentage of available RAM");
+            println!("  -mt, --max-tokens <N>         Maximum generated tokens per turn (default: 2048)");
+            println!("  -w, --wide                    Start in 100%-width viewport mode");
+            println!("  -nt, --no-telemetry           Disable live hardware telemetry polling");
+            println!("  -ti, --telemetry-interval <s> Telemetry poll interval in seconds (1.0-10.0, default: 4.0)");
+            println!("  --bench-tokens <N>            Run headless inference token benchmark");
+            println!("  -b, --bench | --render-bench  Run 64B differential render benchmark");
+            true
+        }
+        "chat" => {
+            println!("Usage: versorc-moe chat [-m <model.vrc|tag>] [-g <base.gguf>]\n");
+            println!("Starts an interactive zero-HTTP terminal REPL directly over the local runtime.");
+            true
+        }
+        "agent" => {
+            println!("Usage: versorc-moe agent [-m <model.vrc|tag>] [-t <prompt>] [-p <port>] [--no-server]\n");
+            println!("Runs the in-process agentic coding CLI with native tool execution.");
+            true
+        }
+        "models" | "list" => {
+            println!("Usage: versorc-moe models\n");
+            println!("Lists all .vrc and .gguf models discovered in local, XDG, Hugging Face, and Ollama directories.");
+            true
+        }
+        "discover" => {
+            println!("Usage: versorc-moe discover\n");
+            println!("Reports CPU SIMD capabilities, Vulkan 1.3 GPUs (dGPU/iGPU), subgroup sizes, and silicon temperature.");
+            true
+        }
+        "inspect" => {
+            println!("Usage: versorc-moe inspect -m <path.vrc>\n");
+            println!("Displays .vrc container header metadata, tensor codecs, and 64B/4096B section layout.");
+            true
+        }
+        "bench" => {
+            println!("Usage: versorc-moe bench -m <path.vrc> [-t <tokens>] [-d cpu|igpu|dgpu|auto]\n");
+            println!("Benchmarks token generation latency and throughput on the selected execution target.");
+            true
+        }
+        "profile" => {
+            println!("Usage: versorc-moe profile -m <path.vrc> [-t <tokens>] [-d cpu|igpu|dgpu|auto]\n");
+            println!("Prints per-layer microsecond timing breakdown across attention, routing, and MoE stages.");
+            true
+        }
+        "thermal" => {
+            println!("Usage: versorc-moe thermal\n");
+            println!("Queries Linux sysfs/NVML thermal sensors and displays current thermal governor headroom.");
+            true
+        }
+        "session" => {
+            println!("Usage: versorc-moe session [-m <model>] [-p <port>]\n");
+            println!("Launches a split terminal workspace connecting the local inference server and coding client.");
+            true
+        }
+        "audit" => {
+            println!("Usage: versorc-moe audit [audit-subcommand] [options]\n");
+            println!("Delegates to the versorc-audit empirical verification binary.");
+            println!("Examples:");
+            println!("  versorc-moe audit silicon-roofline --vrc model.vrc --kv-cache q8 --ctx-size 4096");
+            println!("  versorc-moe audit module-matrix --vrc model.vrc --skip-cargo-tests");
+            println!("Run 'versorc-audit --help' for the complete list of verification stages.");
+            true
+        }
+        "version" => {
+            println!("Usage: versorc-moe version\n\nPrints CLI and C-ABI bridge versions.");
+            true
+        }
+        _ => false,
+    }
 }
 
 fn parse_byte_size(s: &str) -> Option<usize> {
@@ -1474,94 +1585,22 @@ fn handle_session(args: &[String]) {
 }
 
 fn handle_worker(args: &[String]) -> Result<(), String> {
-    #[cfg(feature = "moe")]
-    {
-        let model_path = args
-            .iter()
-            .position(|a| a == "--model" || a == "-m")
-            .and_then(|i| args.get(i + 1))
-            .map(|s| s.as_str())
-            .unwrap_or("models/deepseek-moe-16b-base-q4_k_m.gguf");
-
-        let bind_str = args
-            .iter()
-            .position(|a| a == "--bind" || a == "-b")
-            .and_then(|i| args.get(i + 1))
-            .map(|s| s.as_str())
-            .unwrap_or("0.0.0.0:8089");
-
-        let bind_addr: std::net::SocketAddr = bind_str
-            .parse()
-            .map_err(|e| format!("Invalid bind address '{}': {}", bind_str, e))?;
-
-        let path = std::path::Path::new(model_path);
-        if !path.exists() {
-            return Err(format!("Model file not found at '{}'", model_path));
-        }
-
-        println!("\x1b[38;2;0;225;255m[Versorc MoE Worker Node]\x1b[0m");
-        println!("  * Model:          {}", model_path);
-        println!("  * Bind Address:   {}", bind_addr);
-
-        let (shutdown, handle) = if let Ok(vrc_auto) =
-            versorc_core::vrc::VrcAutonomousModel::open(model_path)
-        {
-            let h = vrc_auto.header;
-            let codec_name = h.codec_display_name();
-            println!("  * Container:      Autonomous .vrc v6 ({})", codec_name);
-            println!(
-                "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
-                h.n_layers, h.d_model, h.n_experts, h.n_experts_active, h.moe_expert_dim
-            );
-            let server = versorc_runtime::moe_distributed::MoeWorkerServer::new_autonomous(
-                std::sync::Arc::new(vrc_auto),
-                bind_addr,
-            );
-            let s = server.shutdown.clone();
-            (s, server.spawn_background())
-        } else {
-            let reader = versorc_core::gguf::GgufMmapTensorReader::open(model_path)
-                .map(std::sync::Arc::new)
-                .map_err(|e| format!("Failed to open model: {}", e))?;
-
-            let shape = versorc_runtime::moe::MoeShape::from_reader(&reader)
-                .ok_or_else(|| "MoE shape metadata not found in model".to_string())?;
-
-            println!(
-                "  * MoE Topology:   L={} | d_model={} | E={} | top_k={} | d_ff_exp={}",
-                shape.n_layers, shape.d_model, shape.n_experts, shape.top_k, shape.d_ff_expert
-            );
-
-            let server =
-                versorc_runtime::moe_distributed::MoeWorkerServer::new(reader, shape, bind_addr);
-            let s = server.shutdown.clone();
-            (s, server.spawn_background())
-        };
-
-        println!("\x1b[32m[Worker] Daemon active. Serving MoE layer requests...\x1b[0m");
-
-        let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let r = running.clone();
-        let _ = ctrlc::set_handler(move || {
-            println!("\n[Worker] Stopping daemon...");
-            r.store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-
-        while running.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = std::net::TcpStream::connect(bind_addr);
-        let _ = handle.join();
-        println!("[Worker] Clean exit.");
-        Ok(())
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Usage: versorc-moe worker --model <path.gguf|.vrc> [--bind <addr:port>]");
+        println!();
+        println!("Options:");
+        println!("  --model, -m <path>        Path to MoE GGUF or autonomous .vrc v6 model");
+        println!("  --bind,  -b <addr:port>   TCP listen address (default: 0.0.0.0:8089)");
+        println!("  --help,  -h               Show this help message");
+        println!();
+        println!("Note: Standalone builds run single-node multi-tier execution (dGPU + iGPU + CPU + NVMe).");
+        println!("      Multi-node P2P worker transport requires an external distributed transport backend.");
+        return Ok(());
     }
-    #[cfg(not(feature = "moe"))]
-    {
-        let _ = args;
-        Err("The 'worker' command requires the 'moe' feature (recompile with: cargo build --features moe)".to_string())
-    }
+    Err(
+        "Remote P2P worker transport is unavailable in single-node standalone builds. Use 'versorc-moe serve' or 'versorc-moe tui' for local multi-tier inference."
+            .to_string(),
+    )
 }
 
 fn handle_audit(args: &[String]) -> Result<(), String> {
@@ -1601,8 +1640,35 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    match args[1].as_str() {
-        "worker" => handle_worker(&args[2..]),
+    let subcmd = args[1].as_str();
+    let sub_args = &args[2..];
+
+    if subcmd == "help" {
+        if let Some(target) = sub_args.first() {
+            if print_subcommand_help(target) {
+                return Ok(());
+            }
+        }
+        print_usage();
+        return Ok(());
+    }
+
+    if matches!(subcmd, "--help" | "-h") {
+        print_usage();
+        return Ok(());
+    }
+
+    if subcmd != "harness"
+        && subcmd != "worker"
+        && subcmd != "agent"
+        && sub_args.iter().any(|a| a == "--help" || a == "-h")
+        && print_subcommand_help(subcmd)
+    {
+        return Ok(());
+    }
+
+    match subcmd {
+        "worker" => handle_worker(sub_args),
         "models" | "list" => {
             handle_models();
             Ok(())
@@ -1611,21 +1677,21 @@ pub fn run() -> Result<(), String> {
             handle_discover();
             Ok(())
         }
-        "compile" => handle_compile(&args[2..]),
-        "inspect" => handle_inspect(&args[2..]),
-        "bench" => handle_bench(&args[2..]),
-        "profile" => handle_profile(&args[2..]),
-        "agent" => agent::handle_agent(&args[2..]),
+        "compile" => handle_compile(sub_args),
+        "inspect" => handle_inspect(sub_args),
+        "bench" => handle_bench(sub_args),
+        "profile" => handle_profile(sub_args),
+        "agent" => agent::handle_agent(sub_args),
         "tui" => {
-            dop_tui::handle_tui(&args[2..]);
+            dop_tui::handle_tui(sub_args);
             Ok(())
         }
-        "chat" => chat::handle_chat(&args[2..]),
-        "serve" => serve::handle_serve(&args[2..]),
-        "harness" => harness::handle_harness(&args[2..]),
-        "audit" => handle_audit(&args[2..]),
+        "chat" => chat::handle_chat(sub_args),
+        "serve" => serve::handle_serve(sub_args),
+        "harness" => harness::handle_harness(sub_args),
+        "audit" => handle_audit(sub_args),
         "session" => {
-            handle_session(&args[2..]);
+            handle_session(sub_args);
             Ok(())
         }
         "thermal" => {
@@ -1634,13 +1700,10 @@ pub fn run() -> Result<(), String> {
         }
         "version" => {
             println!(
-                "versorc-moe v0.0.1 (bridge C-ABI v{})",
+                "versorc-moe v{} (bridge C-ABI v{})",
+                env!("CARGO_PKG_VERSION"),
                 versorc_bridge_ffi::versorc_bridge_version()
             );
-            Ok(())
-        }
-        "help" | "--help" | "-h" => {
-            print_usage();
             Ok(())
         }
         other => {

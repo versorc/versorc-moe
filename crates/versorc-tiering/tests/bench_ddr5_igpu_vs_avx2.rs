@@ -29,7 +29,7 @@ fn silu(x: f32) -> f32 {
 fn bench_ddr5_ryzen_avx2_vs_radeon_igpu_uma() {
     let d = 2048usize;
     let n_ff = 1024usize;
-    let n_experts = 8usize;
+    let _n_experts = 8usize;
     let iters = 15usize;
 
     println!("\n========================================================================");
@@ -56,7 +56,7 @@ fn bench_ddr5_ryzen_avx2_vs_radeon_igpu_uma() {
                         let mut acc1 = 0u64;
                         let mut acc2 = 0u64;
                         let mut acc3 = 0u64;
-                        for w in ch.chunks_exact(4) {
+                        for w in ch.as_chunks::<4>().0 {
                             acc0 = acc0.wrapping_add(w[0]);
                             acc1 = acc1.wrapping_add(w[1]);
                             acc2 = acc2.wrapping_add(w[2]);
@@ -106,11 +106,11 @@ fn bench_ddr5_ryzen_avx2_vs_radeon_igpu_uma() {
 
     // Fill 32 experts (> 100 MB, strictly DDR5-resident, defeats L3 cache)
     let mut c4_pool = vec![0u8; pool_exps * c4_exp_bytes];
-    for chunk in c4_pool.chunks_exact_mut(CLIFFORD4_DP4A_PAIR_BYTES) {
+    for chunk in c4_pool.as_chunks_mut::<CLIFFORD4_DP4A_PAIR_BYTES>().0 {
         chunk.copy_from_slice(&sample_c4_pair);
     }
     let mut c3g_pool = vec![0u8; pool_exps * c3g_exp_bytes];
-    for chunk in c3g_pool.chunks_exact_mut(CLIFFORD3_G64_PAIR_BYTES) {
+    for chunk in c3g_pool.as_chunks_mut::<CLIFFORD3_G64_PAIR_BYTES>().0 {
         chunk.copy_from_slice(&sample_c3g_pair);
     }
     let mut a64_pool = vec![0u8; pool_exps * a64_exp_bytes];
@@ -354,8 +354,10 @@ fn bench_ddr5_ryzen_avx2_vs_radeon_igpu_uma() {
                 // Also test Clifford4-DP4A GEMV directly on Radeon 680M UMA!
                 let c4_spv: &[u8] = include_bytes!("../shaders/clifford4_dp4a_gemv_multirow.spv");
                 let c4_words: Vec<u32> = c4_spv
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
                 let dev = &igpu.device;
                 unsafe {

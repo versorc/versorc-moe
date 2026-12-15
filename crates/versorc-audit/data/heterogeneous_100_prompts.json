@@ -1,602 +1,602 @@
 [
   {
     "id": 1,
-    "category": "Sistemas_Rust",
-    "prompt": "Escribe un mutex lock-free en Rust usando operaciones atomicas CompareExchange.",
+    "category": "Rust_Systems",
+    "prompt": "Write a lock-free mutex in Rust using atomic CompareExchange operations.",
     "word_count": 10
   },
   {
     "id": 2,
-    "category": "Sistemas_Rust",
-    "prompt": "Explica la gestion de memoria con RAII en kernels modernos monoliticos.",
-    "word_count": 11
+    "category": "Rust_Systems",
+    "prompt": "Explain RAII memory management in modern monolithic operating system kernels.",
+    "word_count": 10
   },
   {
     "id": 3,
-    "category": "Sistemas_Rust",
-    "prompt": "Implementa un buffer circular sin asignaciones dinamicas para sistemas embebidos.",
+    "category": "Rust_Systems",
+    "prompt": "Implement a ring buffer without dynamic allocations for embedded systems.",
     "word_count": 10
   },
   {
     "id": 4,
-    "category": "Sistemas_Rust",
-    "prompt": "Como evita el compilador de Rust las condiciones de carrera concurrentes.",
-    "word_count": 11
+    "category": "Rust_Systems",
+    "prompt": "How does the Rust compiler prevent concurrent data races at compile time.",
+    "word_count": 12
   },
   {
     "id": 5,
-    "category": "Sistemas_Rust",
-    "prompt": "Optimiza un despacho dinamico mediante tablas virtuales en microarquitectura Zen.",
-    "word_count": 10
+    "category": "Rust_Systems",
+    "prompt": "Optimize dynamic dispatch through virtual tables on Zen microarchitectures.",
+    "word_count": 9
   },
   {
     "id": 6,
-    "category": "Sistemas_Rust",
-    "prompt": "Analiza las trampas de latencia en llamadas asincronas con io_uring.",
-    "word_count": 10
+    "category": "Rust_Systems",
+    "prompt": "Analyze latency pitfalls in asynchronous Linux io_uring system calls.",
+    "word_count": 9
   },
   {
     "id": 7,
-    "category": "Sistemas_Rust",
-    "prompt": "Disena un arbol B lock-free para almacenamiento en memoria NVMe.",
+    "category": "Rust_Systems",
+    "prompt": "Design a lock-free B-tree optimized for NVMe flash memory storage.",
     "word_count": 10
   },
   {
     "id": 8,
-    "category": "Sistemas_Rust",
-    "prompt": "Explica la alineacion de memoria cache L1d para estructuras SIMD.",
+    "category": "Rust_Systems",
+    "prompt": "Explain L1d cache line alignment requirements for high-throughput SIMD structs.",
     "word_count": 10
   },
   {
     "id": 9,
-    "category": "Sistemas_Rust",
-    "prompt": "Como predecir bifurcaciones de hardware en bucles tensoriales de alto rendimiento.",
-    "word_count": 11
+    "category": "Rust_Systems",
+    "prompt": "How to improve hardware branch prediction in high-performance tensor loops.",
+    "word_count": 10
   },
   {
     "id": 10,
-    "category": "Sistemas_Rust",
-    "prompt": "Implementa un iterador zero-cost abstraction para matrices dispersas en memoria contigua.",
-    "word_count": 11
+    "category": "Rust_Systems",
+    "prompt": "Implement a zero-cost iterator abstraction over contiguous sparse matrices.",
+    "word_count": 9
   },
   {
     "id": 11,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Describe la aromatizacion del anillo A en la biosintesis de estrogenos.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Describe A-ring aromatization during enzymatic estrogen biosynthesis pathways.",
+    "word_count": 8
   },
   {
     "id": 12,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Calcula la afinidad de union termodinamica del cortisol al receptor glucocorticoide.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Compute the thermodynamic binding affinity of cortisol to glucocorticoid receptors.",
+    "word_count": 10
   },
   {
     "id": 13,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Explica la hidroxilacion enzimatica del colesterol por el citocromo P450 mitocondrial.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Explain enzymatic cholesterol hydroxylation catalyzed by mitochondrial cytochrome P450.",
+    "word_count": 9
   },
   {
     "id": 14,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Cual es el mecanismo molecular de accion de la dexametasona celular.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "What is the cellular molecular mechanism of action of dexamethasone.",
+    "word_count": 10
   },
   {
     "id": 15,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Analiza la conformacion tridimensional silla-bote del nucleo ciclopentanoperhidrofenantreno en esteroides sinteticos.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Analyze three-dimensional chair-boat conformations of the steroid core nucleus.",
+    "word_count": 9
   },
   {
     "id": 16,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Que diferencias farmacologicas existen entre la espironolactona y la eplerenona renal.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Compare pharmacological differences between spironolactone and renal eplerenone.",
+    "word_count": 8
   },
   {
     "id": 17,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Modela el acoplamiento alosterico del receptor de androgenos con ligandos no esteroideos.",
-    "word_count": 12
+    "category": "Steroid_Biochemistry",
+    "prompt": "Model allosteric coupling of androgen receptors with non-steroidal ligands.",
+    "word_count": 9
   },
   {
     "id": 18,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Explica la sintesis quimica de derivados de diosgenina mediante degradacion Marker.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Explain chemical synthesis of diosgenin derivatives via Marker degradation.",
+    "word_count": 9
   },
   {
     "id": 19,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Como modula el colesterol la fluidez lipidica en membranas biologicas eucariotas.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "How does cholesterol modulate lipid fluidity across eukaryotic cell membranes.",
+    "word_count": 10
   },
   {
     "id": 20,
-    "category": "Bioquimica_Esteroides",
-    "prompt": "Describe la sulfatacion hepatica de esteroides como via de eliminacion metabolica.",
-    "word_count": 11
+    "category": "Steroid_Biochemistry",
+    "prompt": "Describe hepatic steroid sulfation as a metabolic elimination pathway.",
+    "word_count": 9
   },
   {
     "id": 21,
-    "category": "Fisica_Cuantica",
-    "prompt": "Calcula el entrelazamiento cuantico maximo en estados de Bell ortogonales.",
-    "word_count": 10
+    "category": "Quantum_Physics",
+    "prompt": "Compute maximal quantum entanglement across orthogonal Bell basis states.",
+    "word_count": 9
   },
   {
     "id": 22,
-    "category": "Fisica_Cuantica",
-    "prompt": "Explica el efecto tunel cuantico en junturas superconductoras de Josephson.",
-    "word_count": 10
+    "category": "Quantum_Physics",
+    "prompt": "Explain quantum tunneling across superconducting Josephson junction barriers.",
+    "word_count": 8
   },
   {
     "id": 23,
-    "category": "Fisica_Cuantica",
-    "prompt": "Describe la condensacion de Bose-Einstein en trampas atomicas de rubidio enfriado.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "Describe Bose-Einstein condensation inside laser-cooled rubidium atomic traps.",
+    "word_count": 8
   },
   {
     "id": 24,
-    "category": "Fisica_Cuantica",
-    "prompt": "Cual es la interpretacion geometrica de la fase topologica Berry adiabatica.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "What is the geometric interpretation of the adiabatic Berry phase.",
+    "word_count": 10
   },
   {
     "id": 25,
-    "category": "Fisica_Cuantica",
-    "prompt": "Analiza la decoherencia cuantica inducida por acoplamiento al bano termico ambiental.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "Analyze quantum decoherence induced by coupling to a thermal environment.",
+    "word_count": 10
   },
   {
     "id": 26,
-    "category": "Fisica_Cuantica",
-    "prompt": "Como describe la ecuacion de Dirac el espin y la antimateria.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "How does the Dirac equation describe electron spin and antimatter.",
+    "word_count": 10
   },
   {
     "id": 27,
-    "category": "Fisica_Cuantica",
-    "prompt": "Calcula la matriz de scattering para un potencial unidimensional en delta.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "Compute the scattering matrix for a one-dimensional delta potential.",
+    "word_count": 9
   },
   {
     "id": 28,
-    "category": "Fisica_Cuantica",
-    "prompt": "Explica la renormalizacion en electrodinamica cuantica frente a divergencias ultravioletas perturbativas.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "Explain renormalization in quantum electrodynamics against ultraviolet perturbative divergences.",
+    "word_count": 9
   },
   {
     "id": 29,
-    "category": "Fisica_Cuantica",
-    "prompt": "Que implica el teorema de no-clonacion para la criptografia cuantica moderna.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "What does the no-cloning theorem imply for modern quantum cryptography.",
+    "word_count": 10
   },
   {
     "id": 30,
-    "category": "Fisica_Cuantica",
-    "prompt": "Describe la polarizacion de fotones individuales atravesando moduladores electroopticos de niobato.",
-    "word_count": 11
+    "category": "Quantum_Physics",
+    "prompt": "Describe single-photon polarization passing through lithium niobate electro-optic modulators.",
+    "word_count": 9
   },
   {
     "id": 31,
-    "category": "Matematicas_Topologia",
-    "prompt": "Demuestra que todo espacio conexo y compacto es homeomorfo a intervalos.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Prove that every connected compact subspace of R is a closed interval.",
+    "word_count": 12
   },
   {
     "id": 32,
-    "category": "Matematicas_Topologia",
-    "prompt": "Explica la descomposicion en valores singulares truncada para reduccion dimensional estricta.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Explain truncated singular value decomposition for strict dimensionality reduction.",
+    "word_count": 9
   },
   {
     "id": 33,
-    "category": "Matematicas_Topologia",
-    "prompt": "Calcula los grupos de homologia simplicial de un toro bidimensional cerrado.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Compute the simplicial homology groups of a closed two-dimensional torus.",
+    "word_count": 10
   },
   {
     "id": 34,
-    "category": "Matematicas_Topologia",
-    "prompt": "Que establece el teorema de representacion de Riesz en espacios Hilbert.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "What does the Riesz representation theorem state for Hilbert spaces.",
+    "word_count": 10
   },
   {
     "id": 35,
-    "category": "Matematicas_Topologia",
-    "prompt": "Analiza la conjetura de Poincare en variedades tridimensionales con flujo Ricci.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Analyze the Poincare conjecture on three-manifolds using Ricci flow.",
+    "word_count": 9
   },
   {
     "id": 36,
-    "category": "Matematicas_Topologia",
-    "prompt": "Calcula el tensor de curvatura de Riemann sobre una hiperesfera unitaria.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Compute the Riemann curvature tensor on a unit hypersphere.",
+    "word_count": 9
   },
   {
     "id": 37,
-    "category": "Matematicas_Topologia",
-    "prompt": "Demuestra la ortogonalidad de polinomios de Chebyshev con peso especifico singular.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Prove orthogonality of Chebyshev polynomials under their singular weight function.",
+    "word_count": 10
   },
   {
     "id": 38,
-    "category": "Matematicas_Topologia",
-    "prompt": "Explica la convergencia debil de medidas probabilistas bajo la metrica Wasserstein.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Explain weak convergence of probability measures under the Wasserstein metric.",
+    "word_count": 10
   },
   {
     "id": 39,
-    "category": "Matematicas_Topologia",
-    "prompt": "Como se define la cohomologia de De Rham en variedades diferenciales.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "How is de Rham cohomology defined on smooth differential manifolds.",
+    "word_count": 10
   },
   {
     "id": 40,
-    "category": "Matematicas_Topologia",
-    "prompt": "Analiza las singularidades aisladas de funciones holomorfas mediante series de Laurent.",
-    "word_count": 11
+    "category": "Mathematics_Topology",
+    "prompt": "Analyze isolated singularities of holomorphic functions via Laurent series expansions.",
+    "word_count": 10
   },
   {
     "id": 41,
-    "category": "Derecho_Patentes",
-    "prompt": "Analiza los criterios de actividad inventiva segun el tratado PCT internacional.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Analyze inventive step criteria under the international PCT patent treaty.",
+    "word_count": 10
   },
   {
     "id": 42,
-    "category": "Derecho_Patentes",
-    "prompt": "Que requisitos exige el articulo cuarenta y siete para invenciones computacionales.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "What statutory requirements govern computer-implemented inventions in patent examination.",
+    "word_count": 9
   },
   {
     "id": 43,
-    "category": "Derecho_Patentes",
-    "prompt": "Redacta una reivindicacion de metodo tecnico para procesamiento espectral de datos.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Draft a technical method claim covering spectral signal data processing.",
+    "word_count": 10
   },
   {
     "id": 44,
-    "category": "Derecho_Patentes",
-    "prompt": "Diferencia la suficiencia de descripcion tecnica frente al secreto comercial industrial.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Contrast enablement disclosure requirements against industrial trade secret protection.",
+    "word_count": 9
   },
   {
     "id": 45,
-    "category": "Derecho_Patentes",
-    "prompt": "Como defender la novedad frente a un estado de la tecnica.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "How to defend patent novelty against prior art technical disclosures.",
+    "word_count": 10
   },
   {
     "id": 46,
-    "category": "Derecho_Patentes",
-    "prompt": "Explica la doctrina de los equivalentes en litigios de propiedad industrial.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Explain the doctrine of equivalents in industrial property infringement litigation.",
+    "word_count": 10
   },
   {
     "id": 47,
-    "category": "Derecho_Patentes",
-    "prompt": "Cuales son los limites del principio rector de unidad de invencion.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "What are the boundaries of the unity of invention principle.",
+    "word_count": 10
   },
   {
     "id": 48,
-    "category": "Derecho_Patentes",
-    "prompt": "Como registrar derechos de autor de software sin revelar algoritmos patentables.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "How to register software copyright without disclosing patentable internal algorithms.",
+    "word_count": 10
   },
   {
     "id": 49,
-    "category": "Derecho_Patentes",
-    "prompt": "Analiza las implicaciones legales de infraccion contributiva de patentes biotecnologicas complejas.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Analyze legal implications of contributory infringement in biotechnology patent disputes.",
+    "word_count": 10
   },
   {
     "id": 50,
-    "category": "Derecho_Patentes",
-    "prompt": "Determina la titularidad juridica de patentes desarrolladas dentro de instituciones universitarias.",
-    "word_count": 11
+    "category": "Patent_Law",
+    "prompt": "Determine legal ownership of patents developed within public research universities.",
+    "word_count": 10
   },
   {
     "id": 51,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Examina la solucion de Popper al clasico problema inductivo de Hume.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Examine Popper's falsificationist response to Hume's classical problem of induction.",
+    "word_count": 10
   },
   {
     "id": 52,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Cual es la distincion ontologica entre fenomeno y noumeno en Kant.",
+    "category": "Philosophy_Epistemology",
+    "prompt": "What is the ontological distinction between phenomenon and noumenon in Kant.",
     "word_count": 11
   },
   {
     "id": 53,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Analiza el argumento del cuarto oscuro de Searle contra inteligencia artificial.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Analyze Searle's Chinese Room argument against strong artificial intelligence.",
+    "word_count": 9
   },
   {
     "id": 54,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Explica la paradoja de Gettier y los limites del conocimiento justificado.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Explain the Gettier paradox and limits of justified true belief.",
+    "word_count": 10
   },
   {
     "id": 55,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Como reconcilia el compatibilismo el determinismo fisico con la voluntad libre.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "How does compatibilism reconcile physical determinism with moral free will.",
+    "word_count": 10
   },
   {
     "id": 56,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Describe la genealogia de la moral segun la perspectiva filosofica nietzscheana.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Describe the genealogy of morality from a Nietzschean philosophical perspective.",
+    "word_count": 10
   },
   {
     "id": 57,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Que constituye la identidad personal diacronica a traves del tiempo continuo.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "What constitutes diachronic personal identity across continuous intervals of time.",
+    "word_count": 10
   },
   {
     "id": 58,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Analiza la epistemologia pragmatista de Peirce sobre la creencia y duda.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Analyze Peirce's pragmatist epistemology regarding scientific belief and inquiry doubt.",
+    "word_count": 10
   },
   {
     "id": 59,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Explica la tesis de indeterminacion de la traduccion radical de Quine.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "Explain Quine's thesis on the indeterminacy of radical linguistic translation.",
+    "word_count": 10
   },
   {
     "id": 60,
-    "category": "Filosofia_Epistemologia",
-    "prompt": "Como desafia el relativismo epistemologico los canones universales de verdad cientifica.",
-    "word_count": 11
+    "category": "Philosophy_Epistemology",
+    "prompt": "How does epistemic relativism challenge universal canons of scientific truth.",
+    "word_count": 10
   },
   {
     "id": 61,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Calcula el precio teorico de opciones europeas mediante Black-Scholes continuo estocastico.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Compute European option pricing using continuous stochastic Black-Scholes equations.",
+    "word_count": 9
   },
   {
     "id": 62,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Explica la hipotesis de mercados eficientes en presencia de arbitraje estadistico.",
+    "category": "Finance_Cryptography",
+    "prompt": "Explain the efficient market hypothesis in the presence of statistical arbitrage.",
     "word_count": 11
   },
   {
     "id": 63,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Como funciona el protocolo de intercambio criptografico Diffie-Hellman en curvas elipticas.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "How does elliptic-curve Diffie-Hellman key exchange establish shared secrets.",
+    "word_count": 9
   },
   {
     "id": 64,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Analiza la resistencia de esquemas de encriptacion frente a ataques cuanticos.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Analyze cryptographic encryption resilience against post-quantum computing attacks.",
+    "word_count": 8
   },
   {
     "id": 65,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Modela el riesgo de credito sistemico con matrices de transicion Markov.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Model systemic credit default risk using discrete Markov transition matrices.",
+    "word_count": 10
   },
   {
     "id": 66,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Describe la generacion de firmas digitales seguras usando el algoritmo Ed25519.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Describe deterministic digital signature generation using the Ed25519 algorithm.",
+    "word_count": 9
   },
   {
     "id": 67,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Como calcular el Valor en Riesgo condicional mediante simulacion Monte Carlo.",
+    "category": "Finance_Cryptography",
+    "prompt": "How to estimate conditional Value at Risk via Monte Carlo simulation.",
     "word_count": 11
   },
   {
     "id": 68,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Explica el ataque del cincuenta y uno por ciento en blockchains.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Explain fifty-one percent consensus attacks on proof-of-work blockchain networks.",
+    "word_count": 9
   },
   {
     "id": 69,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Analiza la convergencia de carteras eficientes de Markowitz bajo restricciones convexas.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "Analyze Markowitz efficient portfolio convergence under convex linear constraints.",
+    "word_count": 9
   },
   {
     "id": 70,
-    "category": "Finanzas_Criptografia",
-    "prompt": "Que garantiza la seguridad de funciones hash resistentes a preimagenes criptograficas.",
-    "word_count": 11
+    "category": "Finance_Cryptography",
+    "prompt": "What guarantees security in preimage-resistant cryptographic hash functions.",
+    "word_count": 8
   },
   {
     "id": 71,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Distingue la relacion arbitraria entre significante y significado segun Ferdinand Saussure.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Distinguish the arbitrary relationship between signifier and signified in Saussure.",
+    "word_count": 10
   },
   {
     "id": 72,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Explica la hipotesis del periodo critico en la adquisicion fonologica infantil.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Explain the critical period hypothesis in early childhood phonological acquisition.",
+    "word_count": 10
   },
   {
     "id": 73,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Analiza el cambio vocalico historico del ingles medio al periodo moderno.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Analyze historical vowel shifts from Middle English to Modern English.",
+    "word_count": 10
   },
   {
     "id": 74,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Como clasifica la tipologia sintactica las lenguas ergativas frente a acusativas.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "How does syntactic typology classify ergative-absolutive versus nominative-accusative languages.",
+    "word_count": 9
   },
   {
     "id": 75,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Describe la teoria chomskiana de la gramatica universal y principios parametricos.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Describe Chomskyan universal grammar theory and parametric linguistic principles.",
+    "word_count": 9
   },
   {
     "id": 76,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Cual es la funcion pragmatica de los actos de habla ilocucionarios.",
+    "category": "Linguistics_Semiotics",
+    "prompt": "What is the pragmatic function of illocutionary speech acts in discourse.",
     "word_count": 11
   },
   {
     "id": 77,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Analiza la coalescencia fonetica y elisiones consonanticas en dialectos del espanol.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Analyze phonetic coalescence and consonant elision across regional spoken dialects.",
+    "word_count": 10
   },
   {
     "id": 78,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Explica como los modelos de lenguaje neuronales procesan dependencias sintacticas distantes.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "Explain how neural language models process long-distance syntactic dependencies.",
+    "word_count": 9
   },
   {
     "id": 79,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Que caracteriza el relativismo linguistico postulado en la hipotesis Sapir-Whorf moderna.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "What characterizes linguistic relativity in the modern Sapir-Whorf hypothesis.",
+    "word_count": 9
   },
   {
     "id": 80,
-    "category": "Linguistica_Semiotica",
-    "prompt": "Como opera la desambiguacion semantica contextual en oraciones altamente polisemanticas ambiguas.",
-    "word_count": 11
+    "category": "Linguistics_Semiotics",
+    "prompt": "How does contextual semantic disambiguation operate on highly polysemous sentences.",
+    "word_count": 10
   },
   {
     "id": 81,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Describe la cascada inflamatoria del shock septico refractario en terapia intensiva.",
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Describe the inflammatory cascade of refractory septic shock in critical care.",
     "word_count": 11
   },
   {
     "id": 82,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Explica la fisiopatologia de la cetoacidosis diabetica aguda en pacientes jovenes.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Explain the pathophysiology of acute diabetic ketoacidosis in young patients.",
+    "word_count": 10
   },
   {
     "id": 83,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Cual es el mecanismo biologico de la resistencia bacteriana a betalactamicos.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "What is the biological mechanism of bacterial beta-lactam antibiotic resistance.",
+    "word_count": 10
   },
   {
     "id": 84,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Analiza la genesis de arritmias ventriculares reentrantes tras infarto agudo miocardico.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Analyze the genesis of reentrant ventricular arrhythmias after myocardial infarction.",
+    "word_count": 10
   },
   {
     "id": 85,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Explica el ciclo del complemento inmunitario por la via de lectinas.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Explain immune complement system activation through the lectin pathway.",
+    "word_count": 9
   },
   {
     "id": 86,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Como diferenciar clinicamente un accidente cerebrovascular isquemico frente a hemorragia intraparenquimatosa.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "How to clinically differentiate ischemic stroke from intraparenchymal hemorrhage.",
+    "word_count": 9
   },
   {
     "id": 87,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Describe la alteracion hemodinamica de la hipertension pulmonar precapilar severa idiopatica.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Describe hemodynamic alterations in severe idiopathic precapillary pulmonary hypertension.",
+    "word_count": 9
   },
   {
     "id": 88,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Cual es el rol de los neutrofilos en la microangiopatia trombotica.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "What role do neutrophils play in thrombotic microangiopathy pathogenesis.",
+    "word_count": 9
   },
   {
     "id": 89,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Explica la fisiopatologia del edema pulmonar no cardiogenico en distres respiratorio.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Explain non-cardiogenic pulmonary edema mechanisms in acute respiratory distress.",
+    "word_count": 9
   },
   {
     "id": 90,
-    "category": "Medicina_Fisiopatologia",
-    "prompt": "Analiza los biomarcadores precoces de dano tubular agudo en insuficiencia renal.",
-    "word_count": 11
+    "category": "Medicine_Pathophysiology",
+    "prompt": "Analyze early biomarkers of acute tubular injury in renal failure.",
+    "word_count": 10
   },
   {
     "id": 91,
-    "category": "Literatura_Poesia",
-    "prompt": "Analiza la alegoria del descenso al infierno en la Divina Comedia.",
+    "category": "Literature_Poetics",
+    "prompt": "Analyze the allegory of descent into hell in Dante's Divine Comedy.",
     "word_count": 11
   },
   {
     "id": 92,
-    "category": "Literatura_Poesia",
-    "prompt": "Cual es la estructura metrica del endecasilabo petrarquista en sonetos clasicos.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "What is the metrical structure of classical Petrarchan sonnet verse.",
+    "word_count": 10
   },
   {
     "id": 93,
-    "category": "Literatura_Poesia",
-    "prompt": "Describe el flujo de conciencia estilistico en la novela vanguardista modernista.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Describe stylistic stream-of-consciousness techniques in modernist avant-garde novels.",
+    "word_count": 8
   },
   {
     "id": 94,
-    "category": "Literatura_Poesia",
-    "prompt": "Explica el simbolismo de la ballena blanca en la obra Melville.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Explain the symbolism of the white whale in Melville's Moby-Dick.",
+    "word_count": 10
   },
   {
     "id": 95,
-    "category": "Literatura_Poesia",
-    "prompt": "Como transforma el realismo magico la cronologia temporal en ficciones hispanoamericanas.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "How does magical realism transform temporal chronology in twentieth-century fiction.",
+    "word_count": 10
   },
   {
     "id": 96,
-    "category": "Literatura_Poesia",
-    "prompt": "Analiza el uso del correlativo objetivo en la poesia de Eliot.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Analyze the objective correlative device in T. S. Eliot's poetry.",
+    "word_count": 10
   },
   {
     "id": 97,
-    "category": "Literatura_Poesia",
-    "prompt": "Que funcion cumple el coro tragico en las obras de Sofocles.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "What structural role does the tragic chorus fulfill in Sophocles.",
+    "word_count": 10
   },
   {
     "id": 98,
-    "category": "Literatura_Poesia",
-    "prompt": "Describe la ruptura estetica de las vanguardias poeticas de entreguerras europeas.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Describe aesthetic ruptures across European interwar avant-garde poetic movements.",
+    "word_count": 9
   },
   {
     "id": 99,
-    "category": "Literatura_Poesia",
-    "prompt": "Explica la ironia romantica y el desdoblamiento del autor en textos.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Explain romantic irony and authorial self-reflexivity in narrative prose.",
+    "word_count": 9
   },
   {
     "id": 100,
-    "category": "Literatura_Poesia",
-    "prompt": "Analiza la metafora visual y tension existencial en el barroco gongorino.",
-    "word_count": 11
+    "category": "Literature_Poetics",
+    "prompt": "Analyze visual metaphor and existential tension in Baroque lyrical poetry.",
+    "word_count": 10
   }
 ]
