@@ -1356,6 +1356,82 @@ impl InferenceBackend {
             .map(|(t, _)| t)
     }
 
+    /// Concise live multi-tier silicon telemetry line reflecting actual Tier-0 VRAM,
+    /// Tier-1 iGPU UMA, Tier-2 Host DDR5, and Tier-3 NVMe `io_uring` residency/reads.
+    pub fn silicon_strata_summary(&self) -> Option<String> {
+        match self {
+            InferenceBackend::Dense(_) => None,
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => {
+                let guard = m.lock().unwrap();
+                let hw = guard.silicon_hardware_summary();
+                let uma_exp = guard
+                    .igpu_cold_moe
+                    .as_ref()
+                    .map(|i| i.resident_experts())
+                    .unwrap_or(0);
+                let kv_mode = guard
+                    .full_model_pipeline
+                    .as_ref()
+                    .map(|fp| format!("{:?}", fp.cfg.kv_cache_mode))
+                    .unwrap_or_else(|| "CPU".to_string());
+                let nvme_mib = hw.nvme_tier3_bytes as f64 / 1_048_576.0;
+                let ram_mib = hw.ram_tier2_bytes as f64 / 1_048_576.0;
+                Some(format!(
+                    "Tier-0 VRAM: {}/{} ({:.1}%) | Tier-1 iGPU UMA: {} | Tier-2 DDR5: {} ({:.0} MiB) | Tier-3 NVMe: {:.1} MiB ({} reads) | KV: {}",
+                    hw.vram_slots,
+                    hw.total_experts,
+                    if hw.total_experts > 0 {
+                        (hw.vram_slots as f64 / hw.total_experts as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                    uma_exp,
+                    hw.ram_tier2_experts,
+                    ram_mib,
+                    nvme_mib,
+                    hw.nvme_tier3_reads,
+                    kv_mode,
+                ))
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(_) => None,
+        }
+    }
+
+    /// Prefills `prompt_tokens` with KV prefix reuse when supported by the backend.
+    pub fn prefill_cached_exact(&self, prompt_tokens: &[u32]) -> Result<(usize, usize), String> {
+        match self {
+            InferenceBackend::Dense(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.reset_cache();
+                if prompt_tokens.len() > 1 {
+                    guard
+                        .prefill(&prompt_tokens[..prompt_tokens.len() - 1])
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok((prompt_tokens.len().saturating_sub(1), 0))
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::MoE(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.prefill_cached_with_progress(prompt_tokens, |_, _| true)
+            }
+            #[cfg(feature = "moe")]
+            InferenceBackend::Qwen3Next(m) => {
+                let mut guard = m.lock().unwrap();
+                guard.reset_cache();
+                let pre = if prompt_tokens.len() > 1 {
+                    &prompt_tokens[..prompt_tokens.len() - 1]
+                } else {
+                    &[]
+                };
+                guard.prefill_at(pre, 0)?;
+                Ok((pre.len(), 0))
+            }
+        }
+    }
+
     pub fn telemetry(&self) -> BackendTelemetry {
         match self {
             InferenceBackend::Dense(_) => BackendTelemetry::default(),
@@ -2479,7 +2555,8 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
-        .map(|s| s.as_str());
+        .map(|s| s.as_str())
+        .or_else(|| args.first().filter(|a| !a.starts_with('-')).map(|s| s.as_str()));
 
     let gguf_path = args
         .iter()
@@ -2504,7 +2581,7 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         })
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(8192);
+        .unwrap_or(4096);
 
     if let Some(kv_mode) = args
         .iter()

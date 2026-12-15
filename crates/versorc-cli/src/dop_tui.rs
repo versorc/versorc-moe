@@ -960,7 +960,7 @@ pub fn run_interactive_tui(args: &[String]) {
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse::<usize>().ok())
         .map(|n| n.clamp(512, 32768))
-        .unwrap_or(8192);
+        .unwrap_or(4096);
 
     if let Some(kv_mode) = args
         .iter()

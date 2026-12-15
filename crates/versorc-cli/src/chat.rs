@@ -1,17 +1,19 @@
 // ============================================================================
-// VERSORC-AI CLI: INTERACTIVE IN-TERMINAL REPL CHAT (Zero HTTP / Zero Sockets)
+// VERSORC-MOE CLI: INTERACTIVE IN-TERMINAL REPL CHAT (Zero HTTP / Zero Sockets)
 // License: Apache-2.0
 // ============================================================================
 
 use std::io::{self, BufRead, Write};
 use std::time::Instant;
 use versorc_runtime::sampler::SamplingParams;
+use versorc_runtime::tokenizer::Utf8StreamDecoder;
+
+use crate::serve::{format_chat_prompt, ChatMessage};
 
 /// Reads one line from `reader`.
 ///
 /// Returns `None` on EOF (`Ok(0)`) or on an I/O error, which is the signal the
-/// REPL uses to terminate. Without this, `read_line` returning `Ok(0)` looks
-/// like an empty line and the loop spins forever on a closed stdin.
+/// REPL uses to terminate.
 fn read_line_or_eof<R: BufRead>(reader: &mut R) -> Option<String> {
     let mut buf = String::new();
     match reader.read_line(&mut buf) {
@@ -28,7 +30,13 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
         .iter()
         .position(|a| a == "--model" || a == "-m")
         .and_then(|idx| args.get(idx + 1))
-        .map(|s| s.as_str());
+        .map(|s| s.as_str())
+        .or_else(|| {
+            // Allow positional model path/tag: `versorc-moe chat model.vrc`
+            args.first()
+                .filter(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+        });
 
     let gguf_path = args
         .iter()
@@ -42,19 +50,51 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let (backend, tokenizer, model_filename) = match crate::serve::load_configured_backend(
-        model_path,
-        gguf_path,
-        cluster_spec,
-    ) {
-        Ok(t) => t,
-        Err(e) => {
-            return Err(format!(
-                "{}\nUsage: versorc-moe chat [--model <tag-or-path>] [--gguf <base.gguf>] [--shard-map <path|spec>] [--peers <host:port,...>]\nTip: Run 'versorc-moe models' to see all available models in local and system stores.",
-                e
-            ));
-        }
-    };
+    let ctx_size: usize = args
+        .iter()
+        .position(|a| {
+            a == "--ctx"
+                || a == "--ctx-size"
+                || a == "-c"
+                || a == "--context-size"
+                || a == "--max-ctx"
+        })
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
+
+    let max_tokens_opt: Option<usize> = args
+        .iter()
+        .position(|a| a == "--max-tokens" || a == "-mt")
+        .and_then(|idx| args.get(idx + 1))
+        .and_then(|s| s.parse().ok());
+
+    if let Some(kv_mode) = args
+        .iter()
+        .position(|a| a == "--kv-cache")
+        .and_then(|idx| args.get(idx + 1))
+    {
+        std::env::set_var("VERSORC_KV_CACHE", kv_mode);
+    }
+
+    let mut no_think = args.iter().any(|a| a == "--no-think");
+
+    let (backend, tokenizer, model_filename) =
+        match crate::serve::load_configured_backend_with_dram_and_ctx(
+            model_path,
+            gguf_path,
+            cluster_spec,
+            None,
+            ctx_size,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                return Err(format!(
+                    "{}\nUsage: versorc-moe chat [<model.vrc|tag>] [-c 4096] [--kv-cache q8|f16|turboquant] [--no-think]\nTip: Run 'versorc-moe models' to see all available models.",
+                    e
+                ));
+            }
+        };
 
     println!("\n\x1b[32m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[32m║  VERSORC-MOE INTERACTIVE TERMINAL CHAT READY                                 ║\x1b[0m");
@@ -62,20 +102,31 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
     println!(
         "\x1b[32m║  Engine:       {:<61} ║\x1b[0m",
         if backend.is_moe() {
-            "Multi-Strata MoE (VRAM / DRAM / ZRAM LZ4 / NVMe Cold)"
+            "Multi-Tier Vulkan 1.3 MoE (VRAM + iGPU UMA + DDR5 + NVMe)"
         } else {
             "Dense INT4 VRC Engine"
         }
     );
     println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
-    println!("\x1b[90mCommands: '/exit' or 'exit' to quit | '/reset' to clear context\x1b[0m\n");
+    println!(
+        "\x1b[90mCommands: /exit to quit | /reset to clear context | /think to toggle reasoning ({})\x1b[0m\n",
+        if no_think { "direct mode" } else { "enabled" }
+    );
 
-    let is_olmoe = model_filename.to_lowercase().contains("olmoe");
+    let lower_name = model_filename.to_lowercase();
+    let is_olmoe = lower_name.contains("olmoe");
+    let is_base = lower_name.contains("-base");
+    let is_qwen3 = lower_name.contains("qwen3");
     let params = if is_olmoe {
         SamplingParams::new(0.2, 0.9, 1.1)
     } else {
-        SamplingParams::new(0.0, 0.9, 1.1)
+        SamplingParams::new(0.0, 0.9, 1.05)
     };
+
+    let mut history: Vec<ChatMessage> = vec![ChatMessage::text(
+        "system",
+        "You are a concise, helpful software engineering assistant.",
+    )];
 
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
@@ -87,7 +138,6 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
         let user_input = match read_line_or_eof(&mut stdin_lock) {
             Some(line) => line,
             None => {
-                // EOF or read error: terminate instead of spinning on closed stdin.
                 println!("\x1b[33mExiting VersorC Chat (stdin closed). Goodbye!\x1b[0m");
                 break;
             }
@@ -105,68 +155,73 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
 
         if trimmed == "/reset" || trimmed == "reset" {
             backend.reset_cache();
+            history.truncate(1);
             println!("\x1b[33m[Context Cleared]\x1b[0m\n");
             continue;
         }
 
-        // Format prompt according to model distribution (base vs instruct/chat/coder)
-        let lower_name = model_filename.to_lowercase();
-        let is_base = lower_name.contains("-base");
-        let is_granite = lower_name.contains("granite");
+        if trimmed == "/think" {
+            no_think = !no_think;
+            println!(
+                "\x1b[33m[Reasoning mode: {}]\x1b[0m\n",
+                if no_think { "direct (--no-think)" } else { "enabled" }
+            );
+            continue;
+        }
+
         let prompt_str = if is_base {
-            if trimmed.starts_with("def ")
-                || trimmed.starts_with("class ")
-                || trimmed.starts_with("import ")
-                || trimmed.contains('{')
-            {
-                format!("{}\n", trimmed)
-            } else if trimmed.ends_with(':')
-                || trimmed.ends_with(" is")
-                || trimmed.ends_with(" are")
-            {
-                format!("{} ", trimmed)
-            } else {
-                format!("User: {}\nAssistant: ", trimmed)
-            }
-        } else if is_granite {
-            format!(
-                "<|start_of_role|>system<|end_of_role|>You are Granite, developed by IBM. You are a helpful AI programming assistant.<|end_of_text|>\n<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
-                trimmed
-            )
+            format!("User: {}\nAssistant: ", trimmed)
         } else {
-            format!(
-                "<|im_start|>system\nYou are a helpful programming assistant.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                trimmed
-            )
+            history.push(ChatMessage::text("user", trimmed));
+            let mut formatted = format_chat_prompt(&tokenizer, &model_filename, &history, None);
+            if is_qwen3 && no_think && !formatted.ends_with("</think>\n\n") {
+                formatted.push_str("<think>\n\n</think>\n\n");
+            }
+            formatted
         };
+
         let mut prompt_tokens = tokenizer.encode(&prompt_str);
         if let Some(bos) = tokenizer.bos_id {
             if prompt_tokens.first() != Some(&bos) {
                 prompt_tokens.insert(0, bos);
             }
         }
+        if prompt_tokens.is_empty() {
+            continue;
+        }
 
         let t0 = Instant::now();
-        backend.reset_cache();
-        if prompt_tokens.len() > 1 {
-            let prefill_tokens = &prompt_tokens[..prompt_tokens.len() - 1];
+        let (prefill_pos, reused_tokens) = if prompt_tokens.len() > 1 {
             print!(
                 "\x1b[90m[prefilling {} prompt tokens...\x1b[0m",
-                prefill_tokens.len()
+                prompt_tokens.len().saturating_sub(1)
             );
             let _ = io::stdout().flush();
-            let _ = backend.prefill(prefill_tokens);
+            let (pos, reused) = backend.prefill_cached_exact(&prompt_tokens)?;
             let p_dur = t0.elapsed().as_secs_f64();
-            let p_tok_s = if p_dur > 0.0 {
-                prefill_tokens.len() as f64 / p_dur
+            let processed = prompt_tokens.len().saturating_sub(1).saturating_sub(reused);
+            let p_tok_s = if p_dur > 0.0 && processed > 0 {
+                processed as f64 / p_dur
             } else {
                 0.0
             };
-            println!(
-                "\x1b[90m done ({:.2}s | {:.1} tok/s)]\x1b[0m",
-                p_dur, p_tok_s
-            );
-        }
+            if reused > 0 {
+                println!(
+                    "\x1b[90m done ({:.2}s | {:.1} tok/s | {} cached)]\x1b[0m",
+                    p_dur, p_tok_s, reused
+                );
+            } else {
+                println!(
+                    "\x1b[90m done ({:.2}s | {:.1} tok/s)]\x1b[0m",
+                    p_dur, p_tok_s
+                );
+            }
+            (pos, reused)
+        } else {
+            backend.reset_cache();
+            (0, 0)
+        };
+        let _ = reused_tokens;
 
         print!("\x1b[1;32massistant>\x1b[0m ");
         let _ = io::stdout().flush();
@@ -174,12 +229,12 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
         let mut curr_token = *prompt_tokens.last().unwrap_or(&1);
         let mut gen_tokens = 0usize;
         let mut generated_text = String::new();
-        let max_gen = if is_base { 256 } else { 2048 };
+        let max_gen = max_tokens_opt.unwrap_or(if is_base { 256 } else { 2048 });
         let mut rng_state = 0x853c49e6748fea9b_u64.wrapping_add(trimmed.len() as u64);
+        let mut utf8_decoder = Utf8StreamDecoder::new();
 
         for step in 0..max_gen {
-            let gen_pos = prompt_tokens.len().saturating_sub(1) + step;
-            // Linear congruential generator for uniform rng_unit in [0.0, 1.0)
+            let gen_pos = prefill_pos + step;
             rng_state = rng_state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
@@ -191,27 +246,34 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
             };
             curr_token = next_tok;
 
-            let piece = tokenizer.decode(&[next_tok]);
+            let raw_piece = tokenizer.decode(&[next_tok]);
             let is_eos = tokenizer.eos_id.map(|e| e == next_tok).unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>")
-                || piece.contains("<|end_of_text|>")
-                || piece.contains("<|user|>")
-                || piece.contains("<|assistant|>");
+                || raw_piece.contains("<|im_end|>")
+                || raw_piece.contains("<|endoftext|>")
+                || raw_piece.contains("<|end_of_text|>")
+                || raw_piece.contains("<|user|>")
+                || raw_piece.contains("<|assistant|>");
 
             if is_eos {
+                let tail = utf8_decoder.flush_lossy();
+                if !tail.is_empty() {
+                    generated_text.push_str(&tail);
+                    print!("{}", tail);
+                    let _ = io::stdout().flush();
+                }
                 break;
             }
 
-            if gen_tokens == 0
-                && (piece == "\n" || piece == "\r" || piece == "\r\n" || piece.trim().is_empty())
-            {
+            let piece = utf8_decoder.push_token(&tokenizer, next_tok);
+            if gen_tokens == 0 && piece.trim().is_empty() {
                 continue;
             }
 
-            generated_text.push_str(&piece);
-            print!("{}", piece);
-            let _ = io::stdout().flush();
+            if !piece.is_empty() {
+                generated_text.push_str(&piece);
+                print!("{}", piece);
+                let _ = io::stdout().flush();
+            }
             gen_tokens += 1;
 
             if generated_text.ends_with("<|user|>")
@@ -232,6 +294,16 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
             }
         }
 
+        if !is_base && !generated_text.trim().is_empty() {
+            // Strip `<think>...</think>` blocks from stored history to preserve KV budget on next turn
+            let clean_reply = if let Some(idx) = generated_text.rfind("</think>") {
+                generated_text[idx + "</think>".len()..].trim().to_string()
+            } else {
+                generated_text.trim().to_string()
+            };
+            history.push(ChatMessage::text("assistant", clean_reply));
+        }
+
         let dur = t_gen_start.elapsed().as_secs_f64();
         let tok_s = if dur > 0.0 {
             gen_tokens as f64 / dur
@@ -243,28 +315,8 @@ pub fn handle_chat(args: &[String]) -> Result<(), String> {
             dur, tok_s, gen_tokens
         );
 
-        let telem = backend.telemetry();
-        if telem.is_moe {
-            let dram_lat =
-                telem.latencies_ns[versorc_tiering::MemoryTier::DramWarm as usize] as f64 / 1000.0;
-            let zram_lat =
-                telem.latencies_ns[versorc_tiering::MemoryTier::ZramCool as usize] as f64 / 1000.0;
-            let nvme_lat =
-                telem.latencies_ns[versorc_tiering::MemoryTier::NvmeCold as usize] as f64 / 1000.0;
-            println!(
-                "\x1b[36m[MoE Strata Telemetry] DRAM: {:.1} MB ({} hits) | ZRAM LZ4: {:.1} MB ({} hits, {} dem) | NVMe: {:.1} MB ({} hits, {} blks) | Lat: DRAM {:.1}µs, ZRAM {:.1}µs, NVMe {:.1}µs\x1b[0m\n",
-                telem.dram_bytes_used as f64 / 1_048_576.0,
-                telem.hits_dram_warm,
-                telem.zram_bytes_used as f64 / 1_048_576.0,
-                telem.hits_zram_cool,
-                telem.demotions_to_zram,
-                telem.bytes_read_nvme as f64 / 1_048_576.0,
-                telem.hits_nvme_cold,
-                telem.nvme_cold_blocks,
-                dram_lat,
-                zram_lat,
-                nvme_lat,
-            );
+        if let Some(strata_line) = backend.silicon_strata_summary() {
+            println!("\x1b[36m[Strata Telemetry] {}\x1b[0m\n", strata_line);
         }
     }
     Ok(())
@@ -277,9 +329,8 @@ mod tests {
 
     #[test]
     fn test_single_piped_line_then_eof_terminates() {
-        // Simulates `echo "hola" | versorc-ai chat`: one line, then EOF.
-        let mut input = Cursor::new(b"hola\n".to_vec());
-        assert_eq!(read_line_or_eof(&mut input), Some("hola\n".to_string()));
+        let mut input = Cursor::new(b"hello\n".to_vec());
+        assert_eq!(read_line_or_eof(&mut input), Some("hello\n".to_string()));
         assert_eq!(
             read_line_or_eof(&mut input),
             None,

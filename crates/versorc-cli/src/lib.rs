@@ -16,6 +16,7 @@ pub mod chat_template;
 pub mod dop_tui;
 pub mod hardware_telemetry;
 pub mod harness;
+pub mod hub;
 pub mod model_meta;
 pub mod resolver;
 pub mod serve;
@@ -34,27 +35,30 @@ pub fn print_usage() {
     println!("Usage: versorc-moe <subcommand> [options]");
     println!("       versorc-moe <subcommand> --help | versorc-moe help <subcommand>\n");
     println!("Core Workflow:");
+    println!("  run        One-command launch: resolves, pulls from Hugging Face if needed, compiles, and runs");
+    println!("             <model|alias|hf:owner/repo/file.gguf>  Local path, alias (granite-3b, olmoe-7b, qwen3-30b), or HF spec");
+    println!("             --chat (default) | --tui | --serve     Launch mode (forwards extra flags like --no-think, -p 11434)\n");
+    println!("  pull       Download a GGUF from Hugging Face Hub (with resume) and crystallize to .vrc v6");
+    println!("             <alias|hf:owner/repo/file.gguf|https://...>  Target model (--list to show curated aliases)");
+    println!("             --no-compile                Download only without compiling to .vrc");
+    println!("             --prune-gguf                Remove source .gguf after successful .vrc compilation");
+    println!("             --dir <path>                Override destination store (default: ~/.local/share/versorc/models)\n");
     println!("  compile    Crystallize a GGUF model into a standalone 64B/4KB-aligned .vrc v6 container");
-    println!("             -i, --input <path.gguf>     Input GGUF model file");
-    println!("             -o, --output <path.vrc>     Output .vrc container path");
-    println!("             --autonomous, --v6          Emit standalone GGUF-free .vrc v6 container");
-    println!("             --codec <mode>              Primary codec: asym64 (4.50 bpw), clifford3 (4.00 bpw),");
-    println!("                                         clifford3-g64 (3.25 bpw), clifford4-dp4a (4.25 bpw),");
-    println!("                                         or e8-dp4a (2.25 bpw Gosset lattice)");
-    println!("             --cold-codec <mode>         Secondary codec for cold strata layers (e.g. e8-dp4a)");
-    println!("             --cold-from-layer <N>       First MoE layer quantized with --cold-codec");
-    println!("             --clifford4-dp4a | --c4-dp4a | --e8-dp4a | --e8 | --clifford3-g64 | --clifford3");
-    println!("                                         Shorthand codec flags (require --autonomous)");
+    println!("             <input.gguf> | -i <path>    Input GGUF model file (positional or -i/--input)");
+    println!("             -o, --output <path.vrc>     Output .vrc container path (default: <input-stem>.vrc)");
+    println!("             --codec <mode>              Primary codec: clifford4-dp4a (default, 4.25 bpw), asym64 (4.50 bpw),");
+    println!("                                         clifford3 (4.00 bpw), clifford3-g64 (3.25 bpw), e8-dp4a (2.25 bpw)");
+    println!("             --cold-codec <mode>         Secondary codec for cold strata (auto-enabled when MoE overflows VRAM)");
+    println!("             --cold-from-layer <N>       First MoE layer quantized with --cold-codec (auto-computed if omitted)");
     println!("             --versor-seed <u64>         PRNG seed for Dyadic Walsh-Hadamard versor (dec or 0x...)");
-    println!("             --hot-ratio <0.0-1.0>       Legacy dense hot neuron ratio (default: 1.0)");
     println!("             --profile <name>            Hardware profile: dgpu-laptop, unified-uma, datacenter-hbm");
     println!("             --vram-budget <size>        VRAM budget for tier solver (e.g. 4GB, 4096MB)");
     println!("             --max-layers <N>            Limit compilation to the first N layers\n");
     println!("  tui        Launch full-screen 64B-aligned DOP Terminal UI");
-    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path (default: auto-detected)");
+    println!("             <model> | -m <tag|path>     Model tag or .vrc/.gguf path (default: auto-detected)");
     println!("             -g, --gguf <path.gguf>      Optional companion GGUF for legacy .vrc containers");
-    println!("             -c, --ctx-size <N>          Max context length (default: 8192; aliases: --ctx, --max-ctx)");
-    println!("             --kv-cache <mode>           VRAM KV-cache codec: f16 (default), q8 (-47% VRAM), turboquant (-72% VRAM)");
+    println!("             -c, --ctx-size <N>          Max context length (default: 4096; aliases: --ctx, --max-ctx)");
+    println!("             --kv-cache <mode>           VRAM KV-cache codec: q8 (default, -47% VRAM), f16, turboquant (-72% VRAM)");
     println!("             -d, --dram-budget <size>    Host DRAM working arena budget (e.g. 6GB, 8GB)");
     println!("             -dp, --dram-pct <N>         Host DRAM budget as percentage of available RAM");
     println!("             -mt, --max-tokens <N>       Max output tokens per turn (default: 2048)");
@@ -64,21 +68,24 @@ pub fn print_usage() {
     println!("             --bench-tokens <N>          Run headless token throughput benchmark in TUI harness");
     println!("             -b, --bench | --render-bench  Run 64B differential terminal render benchmark\n");
     println!("  serve      Start OpenAI, Anthropic & Ollama compatible HTTP/1.1 inference server");
-    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path");
+    println!("             <model> | -m <tag|path>     Model tag or .vrc/.gguf path");
     println!("             -g, --gguf <path.gguf>      Optional companion GGUF for legacy .vrc containers");
     println!("             -H, --host <addr>           Bind address (default: 127.0.0.1)");
     println!("             -p, --port <port>           Listening TCP port (default: 11434)");
-    println!("             -c, --ctx-size <N>          Max context length (default: 8192)");
-    println!("             --kv-cache <mode>           VRAM KV-cache codec: f16 (default), q8, turboquant");
+    println!("             -c, --ctx-size <N>          Max context length (default: 4096)");
+    println!("             --kv-cache <mode>           VRAM KV-cache codec: q8 (default), f16, turboquant");
     println!("             --allow-implicit-tool-mutations");
     println!("                                         Opt-in markdown-to-write_file recovery and path dedup\n");
     println!("  harness    Configure & verify external coding harnesses (Claude Code, OpenCode, Hermes, Cline, Aider, Continue)");
     println!("             list                        List supported harnesses and protocol mappings");
     println!("             config <target> [-p <port>] [-m <model>]  Print drop-in harness configuration");
     println!("             verify [-p <port>]          Run live multi-protocol verification against running server\n");
-    println!("  chat       Interactive in-terminal conversation REPL (zero HTTP overhead)");
-    println!("             -m, --model <tag|path>      Model tag or .vrc/.gguf path");
-    println!("             -g, --gguf <path.gguf>      Optional companion GGUF\n");
+    println!("  chat       Interactive in-terminal conversation REPL (zero HTTP overhead, multi-turn KV reuse)");
+    println!("             <model> | -m <tag|path>     Model tag or .vrc/.gguf path");
+    println!("             -c, --ctx-size <N>          Max context length (default: 4096)");
+    println!("             --kv-cache <mode>           VRAM KV-cache codec: q8 (default), f16, turboquant");
+    println!("             --max-tokens <N>            Max generated tokens per turn (default: 1024)");
+    println!("             --no-think                  Direct answers without reasoning block on Qwen3 (toggle via /think)\n");
     println!("  agent      In-process agentic coding CLI (direct tool execution without HTTP)");
     println!("             -m, --model <tag|path>      Model tag or path");
     println!("             -g, --gguf <path.gguf>      Optional companion GGUF");
@@ -98,61 +105,85 @@ pub fn print_usage() {
     println!("  version    Print CLI and C-ABI bridge version\n");
     println!("Examples:");
     println!("  versorc-moe discover");
-    println!("  versorc-moe compile --autonomous --codec clifford4-dp4a --cold-codec e8-dp4a --cold-from-layer 10 -i model.gguf -o model.vrc");
-    println!("  versorc-moe tui -m model.vrc --kv-cache q8 --ctx-size 4096");
-    println!("  versorc-moe serve -m model.vrc --kv-cache q8 --ctx-size 4096 --port 11434");
+    println!("  versorc-moe run granite-3b");
+    println!("  versorc-moe run qwen3-30b --no-think");
+    println!("  versorc-moe pull hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --prune-gguf");
+    println!("  versorc-moe compile model.gguf");
+    println!("  versorc-moe serve model.vrc --port 11434");
     println!("  versorc-moe harness verify --port 11434");
 }
 
 fn print_subcommand_help(subcmd: &str) -> bool {
     match subcmd {
-        "compile" => {
-            println!("Usage: versorc-moe compile -i <input.gguf> -o <output.vrc> [options]\n");
-            println!("Crystallizes a GGUF checkpoint into a standalone 64B/4096B page-aligned .vrc v6 container.\n");
+        "run" => {
+            println!("Usage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--chat | --tui | --serve] [options]\n");
+            println!("One-command launcher: resolves local .vrc/.gguf models, pulls missing models from");
+            println!("Hugging Face Hub, auto-crystallizes GGUF -> .vrc v6 with hardware-aware Mixed Strata");
+            println!("defaults, and immediately launches interactive chat, TUI, or HTTP server.\n");
+            println!("Curated aliases: granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
+            println!("Examples:");
+            println!("  versorc-moe run granite-3b");
+            println!("  versorc-moe run qwen3-30b --no-think");
+            println!("  versorc-moe run olmoe-7b --tui");
+            println!("  versorc-moe run qwen3-30b --serve --port 11434");
+            true
+        }
+        "pull" => {
+            println!("Usage: versorc-moe pull <alias|hf:owner/repo/file.gguf|https://...> [options]\n");
+            println!("Downloads a GGUF model with HTTP resume into ~/.local/share/versorc/models and");
+            println!("crystallizes it into a standalone .vrc v6 container using smart hardware defaults.\n");
             println!("Options:");
-            println!("  -i, --input <path.gguf>       Source GGUF model file");
-            println!("  -o, --output <path.vrc>       Destination .vrc container path");
-            println!("  --autonomous, --v6            Emit self-contained GGUF-free .vrc v6 container");
-            println!("  --codec <mode>                Primary weight codec:");
-            println!("                                  asym64          4.50 bpw asymmetric INT4");
-            println!("                                  clifford3       4.00 bpw 3-bit Lloyd-Max + FWHT");
-            println!("                                  clifford3-g64   3.25 bpw grouped 3-bit + FWHT");
-            println!("                                  clifford4-dp4a  4.25 bpw symmetric INT4 HW DP4A + FWHT (recommended hot)");
-            println!("                                  e8-dp4a         2.25 bpw E8 Gosset lattice HW DP4A + FWHT (recommended cold)");
-            println!("  --cold-codec <mode>           Secondary codec for cold MoE strata (e.g. e8-dp4a)");
+            println!("  --list, -l           Show curated MoE model aliases and Hugging Face sources");
+            println!("  --no-compile         Download raw GGUF without compiling to .vrc");
+            println!("  --prune-gguf         Delete source GGUF after successful .vrc compilation");
+            println!("  --force              Re-download and re-compile even if already cached");
+            println!("  --dir, -d <path>     Override destination store directory\n");
+            println!("Set HF_TOKEN in the environment to access gated Hugging Face repositories.");
+            true
+        }
+        "compile" => {
+            println!("Usage: versorc-moe compile <input.gguf> [-o <output.vrc>] [options]\n");
+            println!("Crystallizes a GGUF checkpoint into a standalone 64B/4096B page-aligned .vrc v6 container.");
+            println!("Defaults: --autonomous --codec clifford4-dp4a + automatic Mixed Strata E8-DP4A cold tail when MoE overflows dGPU VRAM.\n");
+            println!("Options:");
+            println!("  -i, --input <path.gguf>       Source GGUF model file (also accepted positionally)");
+            println!("  -o, --output <path.vrc>       Destination .vrc container path (default: <input>.vrc)");
+            println!("  --codec <mode>                Primary weight codec: clifford4-dp4a (default), asym64,");
+            println!("                                clifford3, clifford3-g64, or e8-dp4a (2.25 bpw Gosset lattice)");
+            println!("  --cold-codec <mode>           Secondary codec for cold MoE strata (auto-selected on overflow)");
             println!("  --cold-from-layer <N>         First MoE layer index using --cold-codec");
             println!("  --versor-seed <u64>           Seed for Dyadic Walsh-Hadamard versor (decimal or 0x...)");
-            println!("  --hot-ratio <0.0-1.0>         Legacy dense hot neuron ratio (default: 1.0)");
             println!("  --profile <name>              Hardware profile: dgpu-laptop | unified-uma | datacenter-hbm");
             println!("  --vram-budget <size>          VRAM budget hint (e.g. 4GB, 4096MB)");
             println!("  --max-layers <N>              Compile only the first N layers\n");
-            println!("Example (Mixed Strata for 6 GB VRAM + UMA + NVMe):");
-            println!("  versorc-moe compile --autonomous --codec clifford4-dp4a --cold-codec e8-dp4a --cold-from-layer 10 -i model.gguf -o model-mixed.vrc");
+            println!("Examples:");
+            println!("  versorc-moe compile model.gguf");
+            println!("  versorc-moe compile model.gguf -o model-mixed.vrc --cold-codec e8-dp4a --cold-from-layer 10");
             true
         }
         "serve" => {
-            println!("Usage: versorc-moe serve -m <model.vrc|tag> [options]\n");
+            println!("Usage: versorc-moe serve [<model.vrc|tag>] [options]\n");
             println!("Starts a pure-Rust HTTP/1.1 server exposing OpenAI (/v1/chat/completions),");
             println!("Anthropic (/v1/messages), and Ollama (/api/chat, /api/generate, /api/tags) endpoints.\n");
             println!("Options:");
-            println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path");
+            println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path (also accepted positionally)");
             println!("  -g, --gguf <path.gguf>        Companion GGUF for legacy non-autonomous .vrc");
             println!("  -H, --host <addr>             Bind IP address (default: 127.0.0.1)");
             println!("  -p, --port <port>             Listening TCP port (default: 11434)");
-            println!("  -c, --ctx-size <N>            Maximum KV context length (default: 8192)");
-            println!("  --kv-cache <mode>             VRAM KV-cache codec: f16 (default) | q8 | turboquant");
+            println!("  -c, --ctx-size <N>            Maximum KV context length (default: 4096)");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: q8 (default) | f16 | turboquant");
             println!("  --allow-implicit-tool-mutations");
             println!("                                Enable opt-in markdown-to-write_file recovery and path dedup");
             true
         }
         "tui" => {
-            println!("Usage: versorc-moe tui [-m <model.vrc|tag>] [options]\n");
+            println!("Usage: versorc-moe tui [<model.vrc|tag>] [options]\n");
             println!("Launches the 64-byte cache-aligned DOP Terminal UI with live silicon telemetry.\n");
             println!("Options:");
             println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path (auto-detected if omitted)");
             println!("  -g, --gguf <path.gguf>        Companion GGUF for legacy .vrc");
-            println!("  -c, --ctx-size <N>            Max context length (default: 8192)");
-            println!("  --kv-cache <mode>             VRAM KV-cache codec: f16 (default) | q8 | turboquant");
+            println!("  -c, --ctx-size <N>            Max context length (default: 4096)");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: q8 (default) | f16 | turboquant");
             println!("  -d, --dram-budget <size>      Host DRAM working arena budget (e.g. 6GB)");
             println!("  -dp, --dram-pct <N>           Host DRAM budget percentage of available RAM");
             println!("  -mt, --max-tokens <N>         Maximum generated tokens per turn (default: 2048)");
@@ -164,8 +195,15 @@ fn print_subcommand_help(subcmd: &str) -> bool {
             true
         }
         "chat" => {
-            println!("Usage: versorc-moe chat [-m <model.vrc|tag>] [-g <base.gguf>]\n");
-            println!("Starts an interactive zero-HTTP terminal REPL directly over the local runtime.");
+            println!("Usage: versorc-moe chat [<model.vrc|tag>] [options]\n");
+            println!("Starts an interactive zero-HTTP terminal REPL directly over the local runtime with");
+            println!("multi-turn KV prefix reuse, live multi-tier strata telemetry, and UTF-8 streaming.\n");
+            println!("Options:");
+            println!("  -m, --model <tag|path>        Model tag or .vrc/.gguf path (also accepted positionally)");
+            println!("  -c, --ctx-size <N>            Max context length (default: 4096)");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: q8 (default) | f16 | turboquant");
+            println!("  --max-tokens <N>              Max generated tokens per turn (default: 1024)");
+            println!("  --no-think                    Direct answers on Qwen3 without <think> block (toggle via /think)");
             true
         }
         "agent" => {
@@ -272,12 +310,65 @@ fn handle_discover() {
     println!("\n  * Execution Readiness:      AVX2 integer kernels (VPMADDUBSW/VPMADDWD) | Vulkan loader operational\n");
 }
 
+fn auto_detect_mixed_cold_override(
+    input_path: &str,
+    hot_codec: versorc_compiler::VrcCodecMode,
+) -> Option<(usize, versorc_compiler::VrcCodecMode)> {
+    if hot_codec != versorc_compiler::VrcCodecMode::Clifford4Dp4a {
+        return None;
+    }
+    let gguf = versorc_core::gguf::GgufMmapTensorReader::open(input_path).ok()?;
+    let arch = gguf.get_string("general.architecture").unwrap_or("llama");
+    let n_layers = gguf
+        .get_u32_meta(&format!("{}.block_count", arch))
+        .or_else(|| gguf.get_u32_meta("llama.block_count"))? as usize;
+    let n_experts = gguf
+        .get_u32_meta(&format!("{}.expert_count", arch))
+        .unwrap_or(0) as usize;
+    if n_experts == 0 || n_layers < 2 {
+        return None;
+    }
+    let d_model = gguf
+        .get_u32_meta(&format!("{}.embedding_length", arch))
+        .or_else(|| gguf.get_u32_meta("llama.embedding_length"))? as usize;
+    let d_ff_exp = gguf
+        .get_u32_meta(&format!("{}.expert_feed_forward_length", arch))
+        .or_else(|| gguf.get_u32_meta(&format!("{}.feed_forward_length", arch)))
+        .unwrap_or(d_model as u32) as usize;
+
+    let d_pad = d_model.div_ceil(128) * 128;
+    let ff_pad = d_ff_exp.div_ceil(128) * 128;
+    let exp_c4_bytes = ((2 * d_ff_exp * (d_pad / 128)) + (d_model * (ff_pad / 128))) * 68;
+    let layer_c4_bytes = exp_c4_bytes * n_experts;
+    let total_exp_c4_bytes = layer_c4_bytes * n_layers;
+
+    let gpu_vram = versorc_tiering::probe_discrete_gpu_vram(0.75)
+        .ok()
+        .map(|p| p.tier0_budget_bytes as usize)?;
+    // Reserve ~900 MiB for dense attention projections, LM head, Q8 KV-cache, and scratchpads.
+    let vram_for_experts = gpu_vram.saturating_sub(900 * 1024 * 1024);
+    if total_exp_c4_bytes <= vram_for_experts || layer_c4_bytes == 0 {
+        return None;
+    }
+    let hot_layers = (vram_for_experts / layer_c4_bytes).clamp(1, n_layers - 1);
+    println!(
+        "\x1b[36m[AUTO-STRATA] MoE experts ({:.2} GiB C4) exceed dGPU VRAM budget ({:.2} GiB) -> Mixed Strata: hot C4 L0..{}, cold E8-DP4A (2.25 bpw) L{}..{}\x1b[0m",
+        total_exp_c4_bytes as f64 / 1_073_741_824.0,
+        vram_for_experts as f64 / 1_073_741_824.0,
+        hot_layers,
+        hot_layers,
+        n_layers
+    );
+    Some((hot_layers, versorc_compiler::VrcCodecMode::E8Dp4a))
+}
+
 fn handle_compile(args: &[String]) -> Result<(), String> {
     let input = args
         .iter()
         .position(|a| a == "--input" || a == "-i")
         .and_then(|idx| args.get(idx + 1))
-        .map(|s| s.as_str());
+        .map(|s| s.as_str())
+        .or_else(|| args.first().filter(|a| !a.starts_with('-')).map(|s| s.as_str()));
 
     let output = args
         .iter()
@@ -286,7 +377,6 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         .map(|s| s.as_str());
 
     let has_hot_ratio = args.iter().any(|a| a == "--hot-ratio");
-    // 1.0 = full-FFN INT4 (no 2-bit cold stratum), avoiding the slower 2-bit cold residual path.
     let hot_ratio: f32 = args
         .iter()
         .position(|a| a == "--hot-ratio")
@@ -318,12 +408,28 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse().ok());
 
-    let input_path = input.ok_or_else(|| "Missing --input <model.gguf>".to_string())?;
+    let input_path = input.ok_or_else(|| {
+        "Missing input GGUF model. Usage: versorc-moe compile <model.gguf> [-o output.vrc]".to_string()
+    })?;
 
-    let default_output = input_path.replace(".gguf", ".vrc");
+    let default_output = if input_path.ends_with(".gguf") {
+        input_path.replace(".gguf", ".vrc")
+    } else {
+        format!("{}.vrc", input_path)
+    };
     let output_path = output.unwrap_or(&default_output);
 
-    let autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
+    let explicit_legacy = args.iter().any(|a| a == "--legacy-v4")
+        || has_hot_ratio
+        || profile_name.is_some()
+        || vram_budget_str.is_some()
+        || max_layers.is_some();
+    let explicit_autonomous = args.iter().any(|a| a == "--autonomous" || a == "--v6");
+    if explicit_autonomous && explicit_legacy {
+        return Err("Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)".to_string());
+    }
+    let autonomous = explicit_autonomous || !explicit_legacy;
+
     let codec_arg = args
         .iter()
         .position(|a| a == "--codec")
@@ -354,6 +460,10 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         || matches!(codec_arg.as_deref(), Some("clifford3" | "3bit"))
     {
         versorc_compiler::VrcCodecMode::Clifford3
+    } else if matches!(codec_arg.as_deref(), Some("asym64")) {
+        versorc_compiler::VrcCodecMode::Asym64
+    } else if autonomous {
+        versorc_compiler::VrcCodecMode::Clifford4Dp4a
     } else {
         versorc_compiler::VrcCodecMode::Asym64
     };
@@ -369,6 +479,7 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         .and_then(|idx| args.get(idx + 1))
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
+    let no_auto_strata = args.iter().any(|a| a == "--no-auto-strata");
     let cold_override = match cold_codec_arg.as_deref() {
         Some("e8-dp4a" | "e8") => Some((cold_from_layer, versorc_compiler::VrcCodecMode::E8Dp4a)),
         Some("clifford3-g64" | "c3-g64" | "g64") => {
@@ -377,15 +488,12 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         Some("clifford4-dp4a" | "clifford4") => {
             Some((cold_from_layer, versorc_compiler::VrcCodecMode::Clifford4Dp4a))
         }
+        Some("none") => None,
+        _ if autonomous && !no_auto_strata && codec_arg.is_none() => {
+            auto_detect_mixed_cold_override(input_path, parsed_codec)
+        }
         _ => None,
     };
-
-    if parsed_codec.is_clifford_rotated() && !autonomous {
-        return Err(
-            "Clifford/E8 codecs (--codec clifford3|clifford3-g64|clifford4-dp4a|e8-dp4a) require --autonomous (--v6)"
-                .to_string(),
-        );
-    }
 
     let versor_seed: u64 = args
         .iter()
@@ -403,15 +511,6 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
             }
         })
         .unwrap_or(versorc_core::vrc::VRC_CLIFFORD3_DEFAULT_SEED);
-
-    if autonomous
-        && (has_hot_ratio
-            || profile_name.is_some()
-            || vram_budget_str.is_some()
-            || max_layers.is_some())
-    {
-        return Err("Cannot mix --autonomous v6 flags with v4 stratum options (--hot-ratio, --profile, --vram-budget, --max-layers)".to_string());
-    }
 
     if autonomous {
         match parsed_codec {
@@ -1668,6 +1767,8 @@ pub fn run() -> Result<(), String> {
     }
 
     match subcmd {
+        "pull" => hub::handle_pull(sub_args),
+        "run" => hub::handle_run(sub_args),
         "worker" => handle_worker(sub_args),
         "models" | "list" => {
             handle_models();
