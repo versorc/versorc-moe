@@ -87,16 +87,16 @@ pub fn maddness_lut_gemm_block_avx2(
 ///
 /// # Safety
 ///
-/// Requires `avx2` and `packed_bytes_ptr` 32-byte aligned and valid for 32 readable bytes.
+/// Requires `avx2` and `packed_bytes_ptr` valid for 32 readable bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub unsafe fn maddness_lut_gemm_block_avx2_fixed(
     lut_duplicated_ymm: __m256i, // 16-byte LUT replicated across lo128 and hi128
-    packed_bytes_ptr: *const __m256i, // 64 packed nibbles (32 bytes aligned to 32B)
+    packed_bytes_ptr: *const __m256i, // 64 packed nibbles (32 bytes)
     acc_i16_lo: &mut __m256i,    // SIMD accumulator (16 lower i16 lanes)
     acc_i16_hi: &mut __m256i,    // SIMD accumulator (16 upper i16 lanes)
 ) {
-    let raw_bytes = _mm256_load_si256(packed_bytes_ptr);
+    let raw_bytes = _mm256_loadu_si256(packed_bytes_ptr);
     let mask_low = _mm256_set1_epi8(0x0F);
 
     // 1. Isolate lower nibbles (bits 0..3) and upper nibbles (bits 4..7)
@@ -225,19 +225,22 @@ mod tests {
         if !is_x86_feature_detected!("avx2") {
             return;
         }
-        unsafe {
+        #[target_feature(enable = "avx2")]
+        unsafe fn run_avx2() -> ([i16; 16], [i16; 16]) {
             let lut_entries = [1i8, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3, -4, -5, -6, -7, -8];
             let lut128 = _mm_loadu_si128(lut_entries.as_ptr() as *const __m128i);
             let lut256 = _mm256_broadcastsi128_si256(lut128);
 
             // Packed bytes with low nibbles = 1 and high nibbles = 2 (byte = 0x21)
-            let packed_bytes = [0x21u8; 32];
+            #[repr(C, align(32))]
+            struct Aligned32([u8; 32]);
+            let packed_bytes = Aligned32([0x21u8; 32]);
             let mut acc_lo = _mm256_setzero_si256();
             let mut acc_hi = _mm256_setzero_si256();
 
             maddness_lut_gemm_block_avx2_fixed(
                 lut256,
-                packed_bytes.as_ptr() as *const __m256i,
+                packed_bytes.0.as_ptr() as *const __m256i,
                 &mut acc_lo,
                 &mut acc_hi,
             );
@@ -247,11 +250,12 @@ mod tests {
             let mut hi_arr = [0i16; 16];
             _mm256_storeu_si256(lo_arr.as_mut_ptr() as *mut __m256i, acc_lo);
             _mm256_storeu_si256(hi_arr.as_mut_ptr() as *mut __m256i, acc_hi);
-
-            for i in 0..16 {
-                assert_eq!(lo_arr[i], 5, "acc_lo[{}] was {}", i, lo_arr[i]);
-                assert_eq!(hi_arr[i], 5, "acc_hi[{}] was {}", i, hi_arr[i]);
-            }
+            (lo_arr, hi_arr)
+        }
+        let (lo_arr, hi_arr) = unsafe { run_avx2() };
+        for i in 0..16 {
+            assert_eq!(lo_arr[i], 5, "acc_lo[{}] was {}", i, lo_arr[i]);
+            assert_eq!(hi_arr[i], 5, "acc_hi[{}] was {}", i, hi_arr[i]);
         }
     }
 

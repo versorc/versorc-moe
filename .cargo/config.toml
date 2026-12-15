@@ -1,5 +1,4 @@
 [build]
 rustflags = [
-    "--remap-path-prefix=/home=/build",
-    "-C", "target-cpu=x86-64-v3"
+    "--remap-path-prefix=/home=/build"
 ]

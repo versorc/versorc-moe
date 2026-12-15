@@ -1126,7 +1126,7 @@ impl PhysicalTierStore {
         let vram_loc = { self.secondary_store.read().get(id).cloned() };
         if let Some(PhysicalLocation::VramSlot { slot_idx, len }) = vram_loc {
             if let Some(ref vram) = self.vram_arena {
-                let offset = (slot_idx as usize * vram.slot_size_bytes) as u64;
+                let offset = vram.slot_byte_offset(slot_idx as usize) as u64;
                 return Some((vram.buffer, offset, len));
             }
         }
@@ -1186,7 +1186,7 @@ impl PhysicalTierStore {
             );
         }
 
-        let word_off = ((slot_idx as usize * vram.slot_size_bytes) / 4) as u32;
+        let word_off = (vram.slot_byte_offset(slot_idx as usize) / 4) as u32;
         Ok(word_off)
     }
 

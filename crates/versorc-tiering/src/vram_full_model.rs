@@ -127,6 +127,26 @@ pub static CLIFFORD4_FP32_MOE_GROUPED_GATE_UP_GEMM_SPV: &[u8] =
 pub static CLIFFORD4_FP32_MOE_GROUPED_DOWN_GEMM_SPV: &[u8] =
     include_bytes!("../shaders/clifford4_fp32_moe_grouped_down_gemm.spv");
 
+// Gosset E8-DP4A (2.25 bpw, quant_type == 10) HW DP4A + portable FP32 fallback shaders
+// for Mixed-Strata Tier-0 VRAM co-dispatch alongside Clifford4-DP4A layers.
+pub static E8_DP4A_MOE_GATE_UP_BATCHED_SPV: &[u8] =
+    include_bytes!("../shaders/e8_dp4a_moe_gate_up_batched.spv");
+pub static E8_DP4A_MOE_DOWN_BATCHED_SPV: &[u8] =
+    include_bytes!("../shaders/e8_dp4a_moe_down_batched.spv");
+pub static E8_DP4A_MOE_GROUPED_GATE_UP_GEMM_SPV: &[u8] =
+    include_bytes!("../shaders/e8_dp4a_moe_grouped_gate_up_gemm.spv");
+pub static E8_DP4A_MOE_GROUPED_DOWN_GEMM_SPV: &[u8] =
+    include_bytes!("../shaders/e8_dp4a_moe_grouped_down_gemm.spv");
+
+pub static E8_FP32_MOE_GATE_UP_BATCHED_SPV: &[u8] =
+    include_bytes!("../shaders/e8_fp32_moe_gate_up_batched.spv");
+pub static E8_FP32_MOE_DOWN_BATCHED_SPV: &[u8] =
+    include_bytes!("../shaders/e8_fp32_moe_down_batched.spv");
+pub static E8_FP32_MOE_GROUPED_GATE_UP_GEMM_SPV: &[u8] =
+    include_bytes!("../shaders/e8_fp32_moe_grouped_gate_up_gemm.spv");
+pub static E8_FP32_MOE_GROUPED_DOWN_GEMM_SPV: &[u8] =
+    include_bytes!("../shaders/e8_fp32_moe_grouped_down_gemm.spv");
+
 /// Maximum number of prompt tokens processed in a single Vulkan batched prefill submission.
 pub const MAX_PREFILL_BATCH: usize = 256;
 /// Maximum Split-K partitions for long-context FlashDecoding SDPA.
@@ -261,9 +281,9 @@ pub(crate) fn build_rademacher_sign_mask(padded_dim: usize, seed: u64) -> Vec<u3
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KvCacheMode {
     /// Standard IEEE-754 FP16 (`2.00 B/elem`, `128 B / 64 elems`).
-    #[default]
     Fp16,
     /// Symmetric Q8_0 (`KvQ8Block64`: `1.0625 B/elem`, `68 B / 64 elems`, `-46.9%` VRAM & GDDR6 BW).
+    #[default]
     Q8,
     /// Clifford FWHT + 3-bit Lloyd-Max + 1-bit QJL (`TurboQuantBlock64`: `0.5625 B/elem`,
     /// `36 B / 64 elems`, `-71.9%` / `3.56x` VRAM & GDDR6 BW reduction).
@@ -271,7 +291,7 @@ pub enum KvCacheMode {
 }
 
 impl KvCacheMode {
-    /// Parses `VERSORC_KV_CACHE` (`f16` | `q8` | `turboquant` | `fwht4`).
+    /// Parses `VERSORC_KV_CACHE` (`q8` [default] | `f16` | `turboquant` | `fwht4`).
     pub fn from_env() -> Self {
         match std::env::var("VERSORC_KV_CACHE")
             .unwrap_or_default()
@@ -279,17 +299,17 @@ impl KvCacheMode {
             .to_ascii_lowercase()
             .as_str()
         {
-            "q8" | "int8" | "q8_0" => Self::Q8,
+            "f16" | "fp16" => Self::Fp16,
             "turboquant" | "tq" | "fwht4" | "q4" => Self::TurboQuant,
-            _ => Self::Fp16,
+            _ => Self::Q8,
         }
     }
 
     pub fn parse_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "q8" | "int8" | "q8_0" => Self::Q8,
+            "f16" | "fp16" => Self::Fp16,
             "turboquant" | "tq" | "fwht4" | "q4" => Self::TurboQuant,
-            _ => Self::Fp16,
+            _ => Self::Q8,
         }
     }
 
@@ -357,6 +377,12 @@ pub struct FullModelGpuConfig {
     pub versor_seed: u64,
     pub attention_scale: Option<f32>,
     pub residual_scale: f32,
+    /// Optional layer index where Mixed-Strata `E8-DP4A` (`quant_type == 10`) routed experts begin,
+    /// allowing Tier-0 dGPU VRAM to pack `E8` experts into empty VRAM headroom alongside `Clifford4`.
+    pub e8_start_layer: Option<usize>,
+    pub e8_gate_u32_len: u32,
+    pub e8_up_u32_len: u32,
+    pub e8_expert_bytes: u64,
 }
 
 pub struct LayerDenseOffsets {
@@ -628,6 +654,12 @@ pub struct VramFullModelPipeline {
     pub c3_moe_grouped_down_layout: vk::DescriptorSetLayout,
     pub c3_moe_grouped_down_pipe_layout: vk::PipelineLayout,
     pub c3_moe_grouped_down_pipeline: vk::Pipeline,
+
+    // Optional Mixed-Strata E8-DP4A MoE Pipelines (built only when `cfg.e8_start_layer.is_some()`)
+    pub e8_moe_gate_up: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    pub e8_moe_down: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    pub e8_moe_grouped_gate_up: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
+    pub e8_moe_grouped_down: Option<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline)>,
 
     pub vec_add_layout: vk::DescriptorSetLayout,
     pub vec_add_pipe_layout: vk::PipelineLayout,
@@ -1348,6 +1380,52 @@ impl VramFullModelPipeline {
             std::mem::size_of::<VecAddPushConstants>(),
             VEC_ADD_SPV,
         )?;
+        let (e8_moe_gate_up, e8_moe_down, e8_moe_grouped_gate_up, e8_moe_grouped_down) =
+            if cfg.e8_start_layer.is_some() {
+                let (e8_gu_spv, e8_dn_spv, e8_ggu_spv, e8_gdn_spv) = if use_dp4a {
+                    (
+                        E8_DP4A_MOE_GATE_UP_BATCHED_SPV,
+                        E8_DP4A_MOE_DOWN_BATCHED_SPV,
+                        E8_DP4A_MOE_GROUPED_GATE_UP_GEMM_SPV,
+                        E8_DP4A_MOE_GROUPED_DOWN_GEMM_SPV,
+                    )
+                } else {
+                    (
+                        E8_FP32_MOE_GATE_UP_BATCHED_SPV,
+                        E8_FP32_MOE_DOWN_BATCHED_SPV,
+                        E8_FP32_MOE_GROUPED_GATE_UP_GEMM_SPV,
+                        E8_FP32_MOE_GROUPED_DOWN_GEMM_SPV,
+                    )
+                };
+                (
+                    Some(Self::build_pipeline(
+                        &device,
+                        &[sb(0), sb(1), sb(2), sb(3), sb(4)],
+                        std::mem::size_of::<MoeBatchedPushConstants>(),
+                        e8_gu_spv,
+                    )?),
+                    Some(Self::build_pipeline(
+                        &device,
+                        &[sb(0), sb(1), sb(2), sb(3)],
+                        std::mem::size_of::<MoeBatchedPushConstants>(),
+                        e8_dn_spv,
+                    )?),
+                    Some(Self::build_pipeline(
+                        &device,
+                        &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
+                        std::mem::size_of::<MoeBatchedPushConstants>(),
+                        e8_ggu_spv,
+                    )?),
+                    Some(Self::build_pipeline(
+                        &device,
+                        &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
+                        std::mem::size_of::<MoeBatchedPushConstants>(),
+                        e8_gdn_spv,
+                    )?),
+                )
+            } else {
+                (None, None, None, None)
+            };
 
         // 7. Allocate and Permanently Bind All Descriptor Sets
         let pool_sizes = [vk::DescriptorPoolSize::default()
@@ -1754,6 +1832,10 @@ impl VramFullModelPipeline {
             c3_moe_grouped_down_layout,
             c3_moe_grouped_down_pipe_layout,
             c3_moe_grouped_down_pipeline,
+            e8_moe_gate_up,
+            e8_moe_down,
+            e8_moe_grouped_gate_up,
+            e8_moe_grouped_down,
             vec_add_layout,
             vec_add_pipe_layout,
             vec_add_pipeline,
@@ -2057,6 +2139,7 @@ impl VramFullModelPipeline {
         let mut prof_zero_cold_splits = 0u32;
         let mut prof_cold_count = 0usize;
         let mut prof_vram_count = 0usize;
+        let mut prof_vram_e8_count = 0usize;
         let mut prof_max_cold_in_layer = 0u32;
         let mut prof_cold_hist = [0u32; 16];
 
@@ -2079,6 +2162,9 @@ impl VramFullModelPipeline {
             if !needs_record {
                 if silicon_prof {
                     prof_vram_count = self.cfg.n_layers * top_k;
+                    if let Some(s) = self.cfg.e8_start_layer {
+                        prof_vram_e8_count = self.cfg.n_layers.saturating_sub(s) * top_k;
+                    }
                 }
             } else {
             dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -2203,6 +2289,26 @@ impl VramFullModelPipeline {
 
             for l in 0..self.cfg.n_layers {
                 let lo = &self.layer_offsets[l];
+                let is_e8_layer = self.cfg.e8_start_layer.is_some_and(|s| l >= s)
+                    && self.e8_moe_gate_up.is_some()
+                    && self.e8_moe_down.is_some();
+                let (l_gate_u32, l_up_u32, l_quant_type) = if is_e8_layer {
+                    (self.cfg.e8_gate_u32_len, self.cfg.e8_up_u32_len, 10u32)
+                } else {
+                    (self.cfg.gate_u32_len, self.cfg.up_u32_len, layer_quant_type)
+                };
+                let (l_moe_gu_pipe, l_moe_gu_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_gate_up.unwrap();
+                    (pipe, pl)
+                } else {
+                    (moe_gu_pipe, moe_gu_layout)
+                };
+                let (l_moe_down_pipe, l_moe_down_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_down.unwrap();
+                    (pipe, pl)
+                } else {
+                    (moe_down_pipe, moe_down_layout)
+                };
 
                 // 1. Attention Pre-RMSNorm: x_buf -> normed_buf (or fused -> normed_rot_buf for Clifford3)
                 if fuse_rmsnorm_d {
@@ -2946,8 +3052,8 @@ impl VramFullModelPipeline {
                     top_k: top_k as u32,
                     norm_topk_prob: if self.cfg.norm_topk_prob { 1 } else { 0 },
                     routed_scale: self.cfg.routed_scale * self.cfg.residual_scale,
-                    gate_u32_len: self.cfg.gate_u32_len,
-                    up_u32_len: self.cfg.up_u32_len,
+                    gate_u32_len: l_gate_u32,
+                    up_u32_len: l_up_u32,
                 };
                 dev.cmd_push_constants(
                     cmd,
@@ -3094,6 +3200,9 @@ impl VramFullModelPipeline {
                         }
                         prof_cold_count += n_cold;
                         prof_vram_count += vram_hits;
+                        if is_e8_layer {
+                            prof_vram_e8_count += vram_hits;
+                        }
                         prof_max_cold_in_layer = prof_max_cold_in_layer.max(n_cold as u32);
                         prof_cold_hist[n_cold.min(15)] += 1;
                     }
@@ -3143,15 +3252,18 @@ impl VramFullModelPipeline {
                     }
                 } else if silicon_prof {
                     prof_vram_count += top_k;
+                    if is_e8_layer {
+                        prof_vram_e8_count += top_k;
+                    }
                 }
 
                 // 10. Batched Multi-Expert Gate + Up Projections (all VRAM-resident top_k experts)
                 if run_gpu_moe {
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, moe_gu_pipe);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_moe_gu_pipe);
                 dev.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    moe_gu_layout,
+                    l_moe_gu_layout,
                     0,
                     &[self.ds_moe_gate_up],
                     &[],
@@ -3160,11 +3272,11 @@ impl VramFullModelPipeline {
                     d_model: gemv_d_cols,
                     n_ff: n_ff as u32,
                     top_k: top_k as u32,
-                    quant_type: layer_quant_type,
+                    quant_type: l_quant_type,
                 };
                 dev.cmd_push_constants(
                     cmd,
-                    moe_gu_layout,
+                    l_moe_gu_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     bytemuck::bytes_of(&pc_moe_gu),
@@ -3284,11 +3396,11 @@ impl VramFullModelPipeline {
                 }
 
                 // 12. Batched Multi-Expert Down Projection + Fused Residual Add into x_buf
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, moe_down_pipe);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_moe_down_pipe);
                 dev.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
-                    moe_down_layout,
+                    l_moe_down_layout,
                     0,
                     &[self.ds_moe_down],
                     &[],
@@ -3297,11 +3409,11 @@ impl VramFullModelPipeline {
                     d_model: d as u32,
                     n_ff: moe_ff_cols,
                     top_k: top_k as u32,
-                    quant_type: layer_quant_type,
+                    quant_type: l_quant_type,
                 };
                 dev.cmd_push_constants(
                     cmd,
-                    moe_down_layout,
+                    l_moe_down_layout,
                     vk::ShaderStageFlags::COMPUTE,
                     0,
                     bytemuck::bytes_of(&pc_moe_down),
@@ -3669,8 +3781,16 @@ impl VramFullModelPipeline {
                     } else {
                         (self.lm_head_offset_u32 as u64) * 4
                     } + self.routers_bytes;
-                    let active_bytes_dgpu =
-                        dense_read + kv_read_bytes + (prof_vram_count as u64) * self.expert_bytes;
+                    let vram_primary_hits = prof_vram_count.saturating_sub(prof_vram_e8_count);
+                    let e8_exp_b = if self.cfg.e8_expert_bytes > 0 {
+                        self.cfg.e8_expert_bytes
+                    } else {
+                        self.expert_bytes
+                    };
+                    let active_bytes_dgpu = dense_read
+                        + kv_read_bytes
+                        + (vram_primary_hits as u64) * self.expert_bytes
+                        + (prof_vram_e8_count as u64) * e8_exp_b;
                     let cold_exp_b = self
                         .cold_expert_bytes
                         .load(std::sync::atomic::Ordering::Relaxed);
@@ -3967,6 +4087,40 @@ impl VramFullModelPipeline {
 
             for l in 0..self.cfg.n_layers {
                 let lo = &self.layer_offsets[l];
+                let is_e8_layer = self.cfg.e8_start_layer.is_some_and(|s| l >= s)
+                    && self.e8_moe_gate_up.is_some()
+                    && self.e8_moe_down.is_some()
+                    && self.e8_moe_grouped_gate_up.is_some()
+                    && self.e8_moe_grouped_down.is_some();
+                let (l_gate_u32, l_up_u32, l_quant_type) = if is_e8_layer {
+                    (self.cfg.e8_gate_u32_len, self.cfg.e8_up_u32_len, 10u32)
+                } else {
+                    (self.cfg.gate_u32_len, self.cfg.up_u32_len, layer_quant_type)
+                };
+                let (l_moe_gu_pipe, l_moe_gu_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_gate_up.unwrap();
+                    (pipe, pl)
+                } else {
+                    (moe_gu_pipe, moe_gu_layout)
+                };
+                let (l_moe_down_pipe, l_moe_down_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_down.unwrap();
+                    (pipe, pl)
+                } else {
+                    (moe_down_pipe, moe_down_layout)
+                };
+                let (l_grp_gu_pipe, l_grp_gu_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_grouped_gate_up.unwrap();
+                    (pipe, pl)
+                } else {
+                    (grp_gu_pipe, grp_gu_layout)
+                };
+                let (l_grp_down_pipe, l_grp_down_layout) = if is_e8_layer {
+                    let (_, pl, pipe) = self.e8_moe_grouped_down.unwrap();
+                    (pipe, pl)
+                } else {
+                    (grp_down_pipe, grp_down_layout)
+                };
 
                 // 1. Batched Attention Pre-RMSNorm: x_buf[B, d] -> normed_buf / normed_rot_buf
                 if fuse_rmsnorm_d {
@@ -4709,8 +4863,8 @@ impl VramFullModelPipeline {
                     top_k: top_k as u32,
                     norm_topk_prob: if self.cfg.norm_topk_prob { 1 } else { 0 },
                     routed_scale: self.cfg.routed_scale * self.cfg.residual_scale,
-                    gate_u32_len: self.cfg.gate_u32_len,
-                    up_u32_len: self.cfg.up_u32_len,
+                    gate_u32_len: l_gate_u32,
+                    up_u32_len: l_up_u32,
                 };
                 dev.cmd_push_constants(
                     cmd,
@@ -4869,8 +5023,8 @@ impl VramFullModelPipeline {
                         batch_size: batch_u32,
                         n_experts: n_experts as u32,
                         top_k: top_k as u32,
-                        gate_u32_len: self.cfg.gate_u32_len,
-                        up_u32_len: self.cfg.up_u32_len,
+                        gate_u32_len: l_gate_u32,
+                        up_u32_len: l_up_u32,
                         tile_m: 8,
                         _pad0: 0,
                     };
@@ -4894,11 +5048,11 @@ impl VramFullModelPipeline {
                     );
 
                     // 10b. Grouped TILE_M=8 Gate + Up GEMM (reads each expert weight block ONCE per 8 tokens)
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, grp_gu_pipe);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_grp_gu_pipe);
                     dev.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::COMPUTE,
-                        grp_gu_layout,
+                        l_grp_gu_layout,
                         0,
                         &[self.ds_moe_grouped_gate_up],
                         &[],
@@ -4907,22 +5061,22 @@ impl VramFullModelPipeline {
                         d_model: gemv_d_cols,
                         n_ff: n_ff as u32,
                         top_k: top_k as u32,
-                        quant_type: layer_quant_type,
+                        quant_type: l_quant_type,
                     };
                     dev.cmd_push_constants(
                         cmd,
-                        grp_gu_layout,
+                        l_grp_gu_layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         bytemuck::bytes_of(&pc_moe_gu),
                     );
                     dev.cmd_dispatch(cmd, wg_nff_8, max_moe_tiles, 2);
                 } else {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, moe_gu_pipe);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_moe_gu_pipe);
                     dev.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::COMPUTE,
-                        moe_gu_layout,
+                        l_moe_gu_layout,
                         0,
                         &[self.ds_moe_gate_up],
                         &[],
@@ -4931,11 +5085,11 @@ impl VramFullModelPipeline {
                         d_model: gemv_d_cols,
                         n_ff: n_ff as u32,
                         top_k: top_k as u32,
-                        quant_type: layer_quant_type,
+                        quant_type: l_quant_type,
                     };
                     dev.cmd_push_constants(
                         cmd,
-                        moe_gu_layout,
+                        l_moe_gu_layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         bytemuck::bytes_of(&pc_moe_gu),
@@ -5063,11 +5217,11 @@ impl VramFullModelPipeline {
                 // 12. Batched Multi-Token Multi-Expert Down + Residual Add into x_buf[B, d]
                 if use_grouped_moe {
                     // 12a. Grouped TILE_M=8 Down GEMM -> race-free moe_down_out_buf
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, grp_down_pipe);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_grp_down_pipe);
                     dev.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::COMPUTE,
-                        grp_down_layout,
+                        l_grp_down_layout,
                         0,
                         &[self.ds_moe_grouped_down],
                         &[],
@@ -5076,11 +5230,11 @@ impl VramFullModelPipeline {
                         d_model: d as u32,
                         n_ff: moe_ff_cols,
                         top_k: top_k as u32,
-                        quant_type: layer_quant_type,
+                        quant_type: l_quant_type,
                     };
                     dev.cmd_push_constants(
                         cmd,
-                        grp_down_layout,
+                        l_grp_down_layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         bytemuck::bytes_of(&pc_moe_down),
@@ -5126,11 +5280,11 @@ impl VramFullModelPipeline {
                     );
                     dev.cmd_dispatch(cmd, wg_res_reduce, batch_u32, 1);
                 } else {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, moe_down_pipe);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, l_moe_down_pipe);
                     dev.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::COMPUTE,
-                        moe_down_layout,
+                        l_moe_down_layout,
                         0,
                         &[self.ds_moe_down],
                         &[],
@@ -5139,11 +5293,11 @@ impl VramFullModelPipeline {
                         d_model: d as u32,
                         n_ff: moe_ff_cols,
                         top_k: top_k as u32,
-                        quant_type: layer_quant_type,
+                        quant_type: l_quant_type,
                     };
                     dev.cmd_push_constants(
                         cmd,
-                        moe_down_layout,
+                        l_moe_down_layout,
                         vk::ShaderStageFlags::COMPUTE,
                         0,
                         bytemuck::bytes_of(&pc_moe_down),
@@ -5634,6 +5788,19 @@ impl Drop for VramFullModelPipeline {
                     self.vec_add_layout,
                 ),
             ] {
+                dev.destroy_pipeline(pipe, None);
+                dev.destroy_pipeline_layout(playout, None);
+                dev.destroy_descriptor_set_layout(dlayout, None);
+            }
+            for (dlayout, playout, pipe) in [
+                self.e8_moe_gate_up,
+                self.e8_moe_down,
+                self.e8_moe_grouped_gate_up,
+                self.e8_moe_grouped_down,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 dev.destroy_pipeline(pipe, None);
                 dev.destroy_pipeline_layout(playout, None);
                 dev.destroy_descriptor_set_layout(dlayout, None);

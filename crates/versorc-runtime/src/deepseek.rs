@@ -284,6 +284,12 @@ pub struct DeepSeekModel {
     /// Heterogeneous Dual-GPU Strata Engine v2: Integrated GPU UMA cold-expert pipeline
     /// (e.g. AMD Radeon 680M @ ~32 GB/s direct DDR5 co-executing with discrete GPU).
     pub igpu_cold_moe: Option<Arc<versorc_tiering::IgpuUmaColdMoePipeline>>,
+    /// Tier-2 Pinned Host DDR5 Cold-Expert Pool (indexed by `l * n_experts + e`).
+    /// Holds overflow experts that exceed Tier-1 iGPU UMA heap caps in fast host DDR5 RAM
+    /// before spilling to Tier-3 NVMe `io_uring`, streamed directly into the iGPU DP4A staging ring.
+    pub ram_tier2_experts: Vec<Option<Vec<u8>>>,
+    pub ram_tier2_count: usize,
+    pub ram_tier2_bytes: usize,
     /// Tier-3 NVMe Cold-Expert Reader (`io_uring` async batch reads, zero mmap `majflt`).
     #[cfg(target_os = "linux")]
     pub nvme_tier3_reader: Option<Arc<versorc_tiering::IoUringNvmeDirectReader>>,
@@ -380,6 +386,8 @@ pub struct SiliconHardwareSummary {
     pub zipf_thrash_evictions: u64,
     pub zipf_mmap_fallbacks: u64,
     pub kv_prefix_evictions: u64,
+    pub ram_tier2_experts: usize,
+    pub ram_tier2_bytes: usize,
     pub nvme_tier3_reads: u64,
     pub nvme_tier3_bytes: u64,
 }
@@ -891,6 +899,47 @@ impl DeepSeekModel {
         let is_clifford3_container = h.is_clifford_rotated()
             || versorc_core::vrc::is_clifford_format(detected_quant_type);
 
+        // Detect Mixed-Strata Clifford4 + E8 containers (e.g. L0..L9 Clifford4, L10..L47 E8-DP4A)
+        // so Tier-0 dGPU VRAM can compactly pack E8 experts into unused VRAM headroom instead of
+        // wasting 1+ GiB of empty Clifford4 slots.
+        let mut mixed_e8_info: Option<(usize, usize, u32, u32, u64)> = None; // (start_layer, e8_slot_size, gate_u32, up_u32, e8_bytes)
+        if detected_quant_type != 10 && cfg.n_layers > cfg.n_dense_layers {
+            let first_e8 = (cfg.n_dense_layers..cfg.n_layers).find(|&l| {
+                vrc.moe_expert_entry(l, 0)
+                    .is_some_and(|e| e.format_type == 10)
+            });
+            if let Some(s) = first_e8 {
+                let all_pre_match = (cfg.n_dense_layers..s).all(|l| {
+                    (0..cfg.n_experts).all(|e| {
+                        vrc.moe_expert_entry(l, e)
+                            .is_some_and(|en| en.format_type == detected_quant_type)
+                    })
+                });
+                let all_post_e8 = (s..cfg.n_layers).all(|l| {
+                    (0..cfg.n_experts).all(|e| {
+                        vrc.moe_expert_entry(l, e)
+                            .is_some_and(|en| en.format_type == 10)
+                    })
+                });
+                if all_pre_match && all_post_e8 {
+                    if let Some(en) = vrc.moe_expert_entry(s, 0) {
+                        let e8_bytes = (en.gate_bytes + en.up_bytes + en.down_bytes) as u64;
+                        let e8_slot_sz = (e8_bytes as usize).div_ceil(256) * 256;
+                        if e8_slot_sz > 0 {
+                            mixed_e8_info = Some((
+                                s,
+                                e8_slot_sz,
+                                en.gate_bytes / 4,
+                                en.up_bytes / 4,
+                                e8_bytes,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut vram_has_packed_e8 = false;
+
         type VulkanMoEPipelineBundle = (
             Option<Arc<versorc_tiering::VramHotExpertArena>>,
             Option<Arc<versorc_tiering::VulkanTriAttractorPipeline>>,
@@ -951,37 +1000,96 @@ impl DeepSeekModel {
                         let vram_max_slots_override = std::env::var("VERSORC_VRAM_MAX_SLOTS")
                             .ok()
                             .and_then(|s| s.parse::<usize>().ok());
-                        let mut safe_slots = (budget / slot_size.max(1024))
-                            .min(total_model_experts);
-                        if let Some(cap) = vram_max_slots_override {
-                            safe_slots = safe_slots.min(cap);
-                        } else if safe_slots == 0 && total_model_experts > 0 && budget >= slot_size {
-                            safe_slots = 1;
-                        }
-                        let min_slots = total_model_experts.clamp(1, 16).min(safe_slots).max(1);
+                        // Respect Vulkan `maxStorageBufferRange` (~4 GiB - 1) on a single SSBO.
+                        let max_ssbo_bytes: usize = 3_980 * 1024 * 1024;
+                        let effective_budget = budget.min(max_ssbo_bytes);
+
                         let mut arena_opt = None;
-                        while safe_slots >= min_slots && safe_slots > 0 {
-                            let vram_cap = safe_slots * slot_size;
-                            match versorc_tiering::VramHotExpertArena::new(
-                                Arc::clone(dgpu),
-                                vram_cap,
-                                slot_size,
-                            ) {
-                                Ok(arena) => {
-                                    println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
-                                vram_cap as f64 / 1_048_576.0,
-                                arena.total_slots,
-                                slot_size,
-                                dgpu.device_name
-                            );
-                                    arena_opt = Some(Arc::new(arena));
-                                    break;
+                        if let Some((e8_start, e8_slot_sz, _, _, _)) = mixed_e8_info {
+                            let tier_a_req = (e8_start - cfg.n_dense_layers) * cfg.n_experts;
+                            let tier_a_bytes = tier_a_req * slot_size;
+                            let total_e8_experts = (cfg.n_layers - e8_start) * cfg.n_experts;
+                            let cap_allows_tier_b = vram_max_slots_override
+                                .is_none_or(|cap| cap > tier_a_req);
+                            if effective_budget > tier_a_bytes + e8_slot_sz && cap_allows_tier_b {
+                                let rem_bytes = effective_budget.saturating_sub(tier_a_bytes);
+                                let mut tier_b_slots =
+                                    (rem_bytes / e8_slot_sz).min(total_e8_experts);
+                                if let Some(cap) = vram_max_slots_override {
+                                    tier_b_slots = tier_b_slots.min(cap.saturating_sub(tier_a_req));
                                 }
-                                Err(e) => {
-                                    eprintln!("\x1b[33m[WARN] VRAM allocation for {:.1} MB failed ({}), backing off by 25%...\x1b[0m",
-                                vram_cap as f64 / 1_048_576.0, e
-                            );
-                                    safe_slots = (safe_slots * 3) / 4;
+                                while tier_b_slots > 0 {
+                                    let vram_cap =
+                                        tier_a_bytes + tier_b_slots * e8_slot_sz;
+                                    match versorc_tiering::VramHotExpertArena::new_two_tier(
+                                        Arc::clone(dgpu),
+                                        tier_a_req,
+                                        slot_size,
+                                        tier_b_slots,
+                                        e8_slot_sz,
+                                    ) {
+                                        Ok(arena) => {
+                                            println!(
+                                                "\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB two-tier VRAM arena ({} primary @ {} B + {} E8 @ {} B) on {}\x1b[0m",
+                                                vram_cap as f64 / 1_048_576.0,
+                                                tier_a_req,
+                                                slot_size,
+                                                tier_b_slots,
+                                                e8_slot_sz,
+                                                dgpu.device_name
+                                            );
+                                            arena_opt = Some(Arc::new(arena));
+                                            vram_has_packed_e8 = true;
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "\x1b[33m[WARN] Two-tier VRAM allocation for {:.1} MB failed ({}), backing off E8 slots...\x1b[0m",
+                                                vram_cap as f64 / 1_048_576.0,
+                                                e
+                                            );
+                                            tier_b_slots = (tier_b_slots * 3) / 4;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if arena_opt.is_none() {
+                            let mut safe_slots = (effective_budget / slot_size.max(1024))
+                                .min(total_model_experts);
+                            if let Some(cap) = vram_max_slots_override {
+                                safe_slots = safe_slots.min(cap);
+                            } else if safe_slots == 0
+                                && total_model_experts > 0
+                                && effective_budget >= slot_size
+                            {
+                                safe_slots = 1;
+                            }
+                            let min_slots = total_model_experts.clamp(1, 16).min(safe_slots).max(1);
+                            while safe_slots >= min_slots && safe_slots > 0 {
+                                let vram_cap = safe_slots * slot_size;
+                                match versorc_tiering::VramHotExpertArena::new(
+                                    Arc::clone(dgpu),
+                                    vram_cap,
+                                    slot_size,
+                                ) {
+                                    Ok(arena) => {
+                                        println!("\x1b[38;2;0;225;255m[VRAM HARDWARE FAST-PATH] Pinned {:.1} MB VRAM arena ({} slots, {} B/slot) on {}\x1b[0m",
+                                    vram_cap as f64 / 1_048_576.0,
+                                    arena.total_slots,
+                                    slot_size,
+                                    dgpu.device_name
+                                );
+                                        arena_opt = Some(Arc::new(arena));
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("\x1b[33m[WARN] VRAM allocation for {:.1} MB failed ({}), backing off by 25%...\x1b[0m",
+                                    vram_cap as f64 / 1_048_576.0, e
+                                );
+                                        safe_slots = (safe_slots * 3) / 4;
+                                    }
                                 }
                             }
                         }
@@ -1133,9 +1241,12 @@ impl DeepSeekModel {
                         );
                         let off = entry.cold_payload_offset;
                         let len = slice.len();
-                        // HOBBIT / Mixed-Strata guard: only pin experts matching the dGPU VRAM codec;
-                        // narrower tail experts (e.g. E8-DP4A 2.25 bpw) stay offloaded to iGPU UMA.
-                        let format_matches_vram = entry.format_type == detected_quant_type;
+                        // HOBBIT / Mixed-Strata guard: pin primary codec experts plus E8-DP4A
+                        // experts when two-tier packed VRAM E8 dispatch is active.
+                        let format_matches_vram = entry.format_type == detected_quant_type
+                            || (vram_has_packed_e8
+                                && mixed_e8_info.is_some_and(|(s, _, _, _, _)| l >= s)
+                                && entry.format_type == 10);
                         let pin_vram = format_matches_vram
                             && if balanced || clustered {
                                 e < layer_quota && store.vram_hot_blocks() < vram_cap_slots
@@ -1339,6 +1450,16 @@ impl DeepSeekModel {
                 let up_u32_len = vram_entry_sample.map(|e| e.up_bytes / 4).unwrap_or(0);
 
                 if let Some(arena_buf) = arena_buf_handle.filter(|_| build_ok && gate_u32_len > 0) {
+                    let (e8_start_layer, e8_gate_u32_len, e8_up_u32_len, e8_expert_bytes) =
+                        if vram_has_packed_e8 {
+                            if let Some((s, _, g32, u32l, b)) = mixed_e8_info {
+                                (Some(s), g32, u32l, b)
+                            } else {
+                                (None, 0, 0, 0)
+                            }
+                        } else {
+                            (None, 0, 0, 0)
+                        };
                     let full_cfg = versorc_tiering::FullModelGpuConfig {
                         n_layers: cfg.n_layers,
                         d_model: cfg.d_model,
@@ -1366,6 +1487,10 @@ impl DeepSeekModel {
                         attention_scale: cfg.attention_scale,
                         residual_scale: cfg.residual_scale,
                         kv_cache_mode,
+                        e8_start_layer,
+                        e8_gate_u32_len,
+                        e8_up_u32_len,
+                        e8_expert_bytes,
                     };
                     match versorc_tiering::VramFullModelPipeline::create(
                         Arc::clone(&g_pipe.device),
@@ -1467,7 +1592,30 @@ impl DeepSeekModel {
                         (sample.gate_bytes + sample.up_bytes + sample.down_bytes) as usize;
                     fp.set_cold_expert_bytes(cold_bytes_per_exp as u64);
                     let cold_slot_size = cold_bytes_per_exp.div_ceil(256) * 256;
-                    let igpu_budget = (i_pipe.device.heap_budget_bytes as f64 * 0.72) as usize;
+                    // Release clean file page-cache pages for VRAM-pinned experts before sizing UMA + GTT.
+                    #[cfg(target_os = "linux")]
+                    for l in cfg.n_dense_layers..cfg.n_layers {
+                        for e in 0..cfg.n_experts {
+                            let id = versorc_tiering::BlockId::new(
+                                l as u16,
+                                e as u16,
+                                versorc_tiering::BlockKind::RoutedExpert,
+                            );
+                            if store.get_vram_slot_info(&id).is_some() {
+                                if let Some(en) = vrc.moe_expert_entry(l, e) {
+                                    vrc.release_cached_range(
+                                        en.cold_payload_offset,
+                                        en.cold_payload_bytes as u64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Primary DEVICE_LOCAL UMA heap (respecting single-SSBO 4 GiB limit)
+                    let max_ssbo_uma: usize = 3_880 * 1024 * 1024;
+                    let igpu_budget =
+                        ((i_pipe.device.heap_budget_bytes as f64 * 0.80) as usize).min(max_ssbo_uma);
                     let uma_cap_override = std::env::var("VERSORC_MAX_UMA_SLOTS")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok());
@@ -1478,11 +1626,50 @@ impl DeepSeekModel {
                                 .is_some_and(|en| en.format_type == sample.format_type)
                         })
                         .count();
-                    let mut max_uma_slots = matching_cold_count
-                        .min(igpu_budget / cold_slot_size.max(1024));
+                    let staging_reserve = cfg.top_k.clamp(1, 16).max(16);
+                    let uma_budget_slots = (igpu_budget / cold_slot_size.max(1024))
+                        .saturating_sub(staging_reserve);
+                    let mut max_uma_slots = matching_cold_count.min(uma_budget_slots);
                     if let Some(cap) = uma_cap_override {
                         max_uma_slots = max_uma_slots.min(cap);
                     }
+
+                    // Secondary zero-copy GTT arena (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`)
+                    // captures remaining cold experts on iGPU HW DP4A with ZERO per-token memcpy!
+                    let disable_gtt_ext = std::env::var("VERSORC_DISABLE_IGPU_GTT_EXT")
+                        .is_ok_and(|v| !v.is_empty() && v != "0");
+                    let max_ext_slots = if !disable_gtt_ext
+                        && uma_cap_override.is_none()
+                        && matching_cold_count > max_uma_slots
+                    {
+                        let remaining = matching_cold_count - max_uma_slots;
+                        let gtt_heap_budget =
+                            (i_pipe.device.host_visible_gtt_heap_bytes() as f64 * 0.85) as usize;
+                        let mem_avail_bytes: usize = std::fs::read_to_string("/proc/meminfo")
+                            .ok()
+                            .and_then(|s| {
+                                s.lines()
+                                    .find(|ln| ln.starts_with("MemAvailable:"))
+                                    .and_then(|ln| ln.split_whitespace().nth(1))
+                                    .and_then(|kb| kb.parse::<usize>().ok())
+                                    .map(|kb| kb * 1024)
+                            })
+                            .unwrap_or(0);
+                        let primary_alloc_bytes =
+                            (max_uma_slots + staging_reserve) * cold_slot_size;
+                        let os_floor = 1800 * 1024 * 1024 + vrc.token_embd_bytes().len();
+                        let ram_headroom =
+                            mem_avail_bytes.saturating_sub(os_floor + primary_alloc_bytes);
+                        let ext_budget = gtt_heap_budget.min(ram_headroom).min(max_ssbo_uma);
+                        if ext_budget >= 64 * 1024 * 1024 {
+                            remaining.min(ext_budget / cold_slot_size.max(1024))
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+
                     if max_uma_slots > 0 {
                         let uma_cfg = versorc_tiering::IgpuUmaColdMoeConfig {
                             n_layers: cfg.n_layers,
@@ -1497,24 +1684,61 @@ impl DeepSeekModel {
                             up_u32_len: sample.up_bytes / 4,
                             slot_size_bytes: cold_slot_size,
                             max_slots: max_uma_slots,
+                            max_ext_slots,
                         };
                         match versorc_tiering::IgpuUmaColdMoePipeline::create(
                             Arc::clone(&i_pipe.device),
                             uma_cfg,
                         ) {
                             Ok(pipe) => {
+                                // Install whole layers cleanly inside primary UMA or secondary GTT
+                                // so every layer executes in ONE Vulkan submit with zero arena splits.
+                                let total_cap = max_uma_slots + max_ext_slots;
                                 let mut installed = 0usize;
-                                for &(l, e) in &cold_experts {
-                                    if installed >= max_uma_slots {
+                                for l in cfg.n_dense_layers..cfg.n_layers {
+                                    if installed >= total_cap {
                                         break;
                                     }
-                                    if vrc
-                                        .moe_expert_entry(l, e)
-                                        .is_some_and(|en| en.format_type == sample.format_type)
-                                    {
-                                        if let Some(bytes) = vrc.moe_expert_bytes(l, e) {
-                                            if pipe.install_expert(l, e, bytes).unwrap_or(false) {
+                                    let layer_cold: Vec<usize> = cold_experts
+                                        .iter()
+                                        .filter_map(|&(cl, ce)| {
+                                            if cl == l
+                                                && vrc.moe_expert_entry(cl, ce).is_some_and(|en| {
+                                                    en.format_type == sample.format_type
+                                                })
+                                            {
+                                                Some(ce)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    if layer_cold.is_empty() {
+                                        continue;
+                                    }
+                                    let prefer_ext = layer_cold.len() > pipe.primary_free_slots()
+                                        && layer_cold.len() <= pipe.ext_free_slots();
+                                    for e in layer_cold {
+                                        if installed >= total_cap {
+                                            break;
+                                        }
+                                        if let (Some(en), Some(bytes)) = (
+                                            vrc.moe_expert_entry(l, e),
+                                            vrc.moe_expert_bytes(l, e),
+                                        ) {
+                                            let ok = if prefer_ext {
+                                                pipe.install_expert_in_ext(l, e, bytes)
+                                                    .unwrap_or(false)
+                                            } else {
+                                                pipe.install_expert(l, e, bytes).unwrap_or(false)
+                                            };
+                                            if ok {
                                                 installed += 1;
+                                                #[cfg(target_os = "linux")]
+                                                vrc.release_cached_range(
+                                                    en.cold_payload_offset,
+                                                    en.cold_payload_bytes as u64,
+                                                );
                                             }
                                         }
                                     }
@@ -1526,16 +1750,33 @@ impl DeepSeekModel {
                                     6 => "Clifford3 (4.00 bpw)",
                                     _ => "VrcAsym64 (4.50 bpw)",
                                 };
-                                println!(
-                                    "\x1b[38;2;0;255;180m[STRATA v2 DUAL-GPU UMA READY] {}/{} cold experts pinned in {} UMA DDR5 ({:.1} MB, codec={}, DP4A={}) — Co-executing with {}\x1b[0m",
-                                    installed,
-                                    cold_experts.len(),
-                                    i_pipe.device.device_name,
-                                    (installed * cold_slot_size) as f64 / 1_048_576.0,
-                                    cold_codec_name,
-                                    i_pipe.device.supports_integer_dot_product,
-                                    fp.device.device_name
-                                );
+                                let prim_res = pipe.resident_primary_experts();
+                                let ext_res = pipe.resident_ext_experts();
+                                if ext_res > 0 {
+                                    println!(
+                                        "\x1b[38;2;0;255;180m[STRATA v2 DUAL-GPU UMA+GTT READY] {}/{} cold experts zero-copy on {} ({} UMA + {} GTT, {:.1} MB, codec={}, DP4A={}) — Co-executing with {}\x1b[0m",
+                                        installed,
+                                        cold_experts.len(),
+                                        i_pipe.device.device_name,
+                                        prim_res,
+                                        ext_res,
+                                        (installed * cold_slot_size) as f64 / 1_048_576.0,
+                                        cold_codec_name,
+                                        i_pipe.device.supports_integer_dot_product,
+                                        fp.device.device_name
+                                    );
+                                } else {
+                                    println!(
+                                        "\x1b[38;2;0;255;180m[STRATA v2 DUAL-GPU UMA READY] {}/{} cold experts pinned in {} UMA DDR5 ({:.1} MB, codec={}, DP4A={}) — Co-executing with {}\x1b[0m",
+                                        installed,
+                                        cold_experts.len(),
+                                        i_pipe.device.device_name,
+                                        (installed * cold_slot_size) as f64 / 1_048_576.0,
+                                        cold_codec_name,
+                                        i_pipe.device.supports_integer_dot_product,
+                                        fp.device.device_name
+                                    );
+                                }
                                 Some(Arc::new(pipe))
                             }
                             Err(e) => {
@@ -1559,10 +1800,123 @@ impl DeepSeekModel {
             None
         };
 
+        // Tier-2 Pinned Host DDR5 Expert Pool:
+        // Captures cold experts that overflow Tier-1 iGPU UMA heap caps (e.g. RADV ~3.5 GB cap)
+        // in fast anonymous Host DDR5 RAM while enforcing a strict 1.8 GiB OS headroom floor,
+        // so overflow experts stream directly into the iGPU HW DP4A staging ring instead of SSD/CPU.
+        let mut ram_tier2_experts: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut ram_tier2_count = 0usize;
+        let mut ram_tier2_bytes = 0usize;
+        if let Some(ref fp) = full_model_pipeline {
+            if fp.has_offloaded_experts {
+                let ram_cap_override = std::env::var("VERSORC_MAX_RAM_EXPERTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok());
+                let disable_tier2 = ram_cap_override == Some(0);
+                if !disable_tier2 {
+                    // Release clean file page-cache pages for VRAM/UMA experts before probing MemAvailable.
+                    #[cfg(target_os = "linux")]
+                    {
+                        for l in cfg.n_dense_layers..cfg.n_layers {
+                            for e in 0..cfg.n_experts {
+                                let id = versorc_tiering::BlockId::new(
+                                    l as u16,
+                                    e as u16,
+                                    versorc_tiering::BlockKind::RoutedExpert,
+                                );
+                                let in_vram = tier_store
+                                    .as_ref()
+                                    .is_some_and(|s| s.get_vram_slot_info(&id).is_some());
+                                let in_uma = igpu_cold_moe
+                                    .as_ref()
+                                    .is_some_and(|ig| ig.is_resident(l, e));
+                                if in_vram || in_uma {
+                                    if let Some(en) = vrc.moe_expert_entry(l, e) {
+                                        vrc.release_cached_range(
+                                            en.cold_payload_offset,
+                                            en.cold_payload_bytes as u64,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut overflow_list: Vec<(usize, usize)> = Vec::new();
+                    for l in cfg.n_dense_layers..cfg.n_layers {
+                        for e in 0..cfg.n_experts {
+                            let id = versorc_tiering::BlockId::new(
+                                l as u16,
+                                e as u16,
+                                versorc_tiering::BlockKind::RoutedExpert,
+                            );
+                            let in_vram = tier_store
+                                .as_ref()
+                                .is_some_and(|s| s.get_vram_slot_info(&id).is_some());
+                            let in_uma = igpu_cold_moe
+                                .as_ref()
+                                .is_some_and(|ig| ig.is_resident(l, e));
+                            if !in_vram && !in_uma {
+                                overflow_list.push((l, e));
+                            }
+                        }
+                    }
+
+                    if !overflow_list.is_empty() {
+                        let mem_avail_bytes: usize = std::fs::read_to_string("/proc/meminfo")
+                            .ok()
+                            .and_then(|s| {
+                                s.lines()
+                                    .find(|ln| ln.starts_with("MemAvailable:"))
+                                    .and_then(|ln| ln.split_whitespace().nth(1))
+                                    .and_then(|kb| kb.parse::<usize>().ok())
+                                    .map(|kb| kb * 1024)
+                            })
+                            .unwrap_or(0);
+                        // Keep a strict 1.8 GiB OS/token_embd safety margin.
+                        let os_floor = 1800 * 1024 * 1024 + vrc.token_embd_bytes().len();
+                        let tier2_budget = mem_avail_bytes.saturating_sub(os_floor);
+                        let max_ram_slots = ram_cap_override.unwrap_or(overflow_list.len());
+                        if tier2_budget > 64 * 1024 * 1024 && max_ram_slots > 0 {
+                            ram_tier2_experts = vec![None; cfg.n_layers * cfg.n_experts];
+                            for &(l, e) in &overflow_list {
+                                if ram_tier2_count >= max_ram_slots {
+                                    break;
+                                }
+                                if let (Some(en), Some(slice)) =
+                                    (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
+                                {
+                                    if ram_tier2_bytes + slice.len() > tier2_budget {
+                                        break;
+                                    }
+                                    ram_tier2_experts[l * cfg.n_experts + e] = Some(slice.to_vec());
+                                    ram_tier2_bytes += slice.len();
+                                    ram_tier2_count += 1;
+                                    #[cfg(target_os = "linux")]
+                                    vrc.release_cached_range(
+                                        en.cold_payload_offset,
+                                        en.cold_payload_bytes as u64,
+                                    );
+                                }
+                            }
+                            if ram_tier2_count > 0 {
+                                println!(
+                                    "\x1b[38;2;100;210;255m[STRATA v2 TIER-2 HOST DDR5 READY] {}/{} overflow experts pinned in Host DDR5 RAM ({:.1} MB) -> iGPU DP4A staging ring\x1b[0m",
+                                    ram_tier2_count,
+                                    overflow_list.len(),
+                                    ram_tier2_bytes as f64 / 1_048_576.0
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // WS-3 Tier-3 NVMe `io_uring` Cold-Expert Streaming Backend:
-        // Activated automatically whenever cold experts overflow Tier-1 iGPU UMA capacity
+        // Activated automatically whenever cold experts overflow Tier-1 iGPU UMA + Tier-2 Host DDR5
         // (or explicitly via `VERSORC_FORCE_NVME_TIER3=1`), reading 4096B-aligned `.vrc v6`
-        // payloads via async `io_uring` batch reads with ZERO mmap major page faults (`majflt == 0`).
+        // payloads via async `io_uring` batch reads directly into the iGPU staging ring (0 mmap majflt).
         #[cfg(target_os = "linux")]
         let nvme_tier3_reader: Option<Arc<versorc_tiering::IoUringNvmeDirectReader>> =
             if let Some(ref fp) = full_model_pipeline {
@@ -1576,7 +1930,7 @@ impl DeepSeekModel {
                     .as_ref()
                     .map(|i| i.resident_experts())
                     .unwrap_or(0);
-                let nvme_overflow = expected_cold.saturating_sub(uma_resident);
+                let nvme_overflow = expected_cold.saturating_sub(uma_resident + ram_tier2_count);
                 let force_nvme = std::env::var("VERSORC_FORCE_NVME_TIER3")
                     .is_ok_and(|v| !v.is_empty() && v != "0");
                 let disable_nvme = std::env::var("VERSORC_DISABLE_NVME_TIER3")
@@ -1585,7 +1939,7 @@ impl DeepSeekModel {
                     match versorc_tiering::IoUringNvmeDirectReader::open(vrc_path, 64) {
                         Ok(reader) => {
                             println!(
-                                "\x1b[38;2;255;190;0m[STRATA v2 TIER-3 NVME IO_URING READY] {} experts overflow UMA -> async Linux io_uring batch reader active (0 mmap majflt) on {}\x1b[0m",
+                                "\x1b[38;2;255;190;0m[STRATA v2 TIER-3 NVME IO_URING READY] {} experts overflow UMA+DDR5 -> async Linux io_uring batch reader active (0 mmap majflt) on {}\x1b[0m",
                                 nvme_overflow, vrc_path
                             );
                             Some(Arc::new(reader))
@@ -1631,7 +1985,7 @@ impl DeepSeekModel {
                         );
                     igpu.resident_experts() >= expected_cold
                 });
-            if all_cold_in_uma || nvme_tier3_reader.is_some() {
+            if all_cold_in_uma || ram_tier2_count > 0 || nvme_tier3_reader.is_some() {
                 vrc.release_cached_range(
                     vrc.global_tensors.token_embd_offset,
                     vrc.global_tensors.token_embd_bytes,
@@ -1723,6 +2077,9 @@ impl DeepSeekModel {
             fused_moe_pipeline,
             full_model_pipeline,
             igpu_cold_moe,
+            ram_tier2_experts,
+            ram_tier2_count,
+            ram_tier2_bytes,
             #[cfg(target_os = "linux")]
             nvme_tier3_reader,
             #[cfg(target_os = "linux")]
@@ -2254,6 +2611,9 @@ impl DeepSeekModel {
             fused_moe_pipeline,
             full_model_pipeline: None,
             igpu_cold_moe: None,
+            ram_tier2_experts: Vec::new(),
+            ram_tier2_count: 0,
+            ram_tier2_bytes: 0,
             #[cfg(target_os = "linux")]
             nvme_tier3_reader: None,
             #[cfg(target_os = "linux")]
@@ -2344,6 +2704,14 @@ impl DeepSeekModel {
         let n_layers = self.cfg.n_layers;
         let n_experts = self.cfg.n_experts;
         let vram_fmt = full_pipe.cfg.layer_quant_type;
+        let e8_start = full_pipe.cfg.e8_start_layer;
+        let layer_vram_fmt = |l: usize| -> u32 {
+            if e8_start.is_some_and(|s| l >= s) {
+                10
+            } else {
+                vram_fmt
+            }
+        };
         let scope = std::env::var("VERSORC_ZIPF_SCOPE")
             .unwrap_or_else(|_| "clustered".to_string())
             .to_ascii_lowercase();
@@ -2383,7 +2751,7 @@ impl DeepSeekModel {
                     let Some(entry) = vrc.moe_expert_entry(l, e) else {
                         continue;
                     };
-                    if entry.format_type != vram_fmt {
+                    if entry.format_type != layer_vram_fmt(l) {
                         continue;
                     }
                     let freq = self.zipf_expert_freq[l * n_experts + e];
@@ -2430,7 +2798,8 @@ impl DeepSeekModel {
                         let Some(entry) = vrc.moe_expert_entry(l, e) else {
                             continue;
                         };
-                        if entry.format_type != vram_fmt {
+                        let target_fmt = if e8_start.is_some() { 10 } else { vram_fmt };
+                        if entry.format_type != target_fmt {
                             continue;
                         }
                         let freq = self.zipf_expert_freq[l * n_experts + e];
@@ -2484,6 +2853,9 @@ impl DeepSeekModel {
             ) else {
                 continue;
             };
+            if in_entry.format_type != out_entry.format_type {
+                continue;
+            }
             let in_len = (in_entry.gate_bytes + in_entry.up_bytes + in_entry.down_bytes) as usize;
             let out_len = (out_entry.gate_bytes + out_entry.up_bytes + out_entry.down_bytes) as usize;
             if in_len == 0 || out_len == 0 {
@@ -2679,6 +3051,8 @@ impl DeepSeekModel {
                 zipf_thrash_evictions: self.zipf_thrash_evictions,
                 zipf_mmap_fallbacks: self.zipf_mmap_fallbacks,
                 kv_prefix_evictions: self.kv_prefix_evictions,
+                ram_tier2_experts: self.ram_tier2_count,
+                ram_tier2_bytes: self.ram_tier2_bytes,
                 nvme_tier3_reads: self
                     .nvme_tier3_reads
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -2705,6 +3079,8 @@ impl DeepSeekModel {
                 zipf_thrash_evictions: self.zipf_thrash_evictions,
                 zipf_mmap_fallbacks: self.zipf_mmap_fallbacks,
                 kv_prefix_evictions: self.kv_prefix_evictions,
+                ram_tier2_experts: self.ram_tier2_count,
+                ram_tier2_bytes: self.ram_tier2_bytes,
                 nvme_tier3_reads: self
                     .nvme_tier3_reads
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -3230,6 +3606,82 @@ impl DeepSeekModel {
             }
         }
         dram_accum
+    }
+
+    /// Fills iGPU UMA staging slots for overflow cold experts from Tier-2 Host DDR5 RAM
+    /// (zero-syscall direct `memcpy`) or Tier-3 NVMe `io_uring` (direct batch read into mapped UMA).
+    /// Returns a per-request boolean mask indicating which experts matched `expected_quant_type` and were staged.
+    fn stage_overflow_experts_into_uma(
+        l: usize,
+        n_experts: usize,
+        expected_quant_type: u32,
+        reqs: &[(usize, *mut u8, usize)],
+        ram_tier2: &[Option<Vec<u8>>],
+        vrc: &versorc_core::vrc::VrcAutonomousModel,
+        #[cfg(target_os = "linux")] nvme_tier3: Option<(
+            &versorc_tiering::IoUringNvmeDirectReader,
+            &std::sync::atomic::AtomicU64,
+            &std::sync::atomic::AtomicU64,
+        )>,
+    ) -> Vec<bool> {
+        let mut ok_mask = vec![false; reqs.len()];
+        #[cfg(target_os = "linux")]
+        let mut nvme_batch: Vec<(usize, u64, usize, *mut u8)> = Vec::new();
+        let layer_base = l * n_experts;
+
+        for (idx, &(e, dst_ptr, stride)) in reqs.iter().enumerate() {
+            let Some(entry) = vrc.moe_expert_entry(l, e) else {
+                continue;
+            };
+            if entry.format_type != expected_quant_type {
+                continue;
+            }
+            let need = (entry.gate_bytes + entry.up_bytes + entry.down_bytes) as usize;
+            if need == 0 || need > stride {
+                continue;
+            }
+            if let Some(bytes) = ram_tier2.get(layer_base + e).and_then(|o| o.as_deref()) {
+                if bytes.len() >= need {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, need);
+                    }
+                    ok_mask[idx] = true;
+                    continue;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if nvme_tier3.is_some() {
+                nvme_batch.push((idx, entry.cold_payload_offset, need, dst_ptr));
+                continue;
+            }
+            if let Some(bytes) = vrc.moe_expert_bytes(l, e) {
+                if bytes.len() >= need {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, need);
+                    }
+                    ok_mask[idx] = true;
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let (Some((nvme, reads_ctr, bytes_ctr)), false) = (nvme_tier3, nvme_batch.is_empty()) {
+            let raw_reqs: Vec<(u64, usize, *mut u8)> = nvme_batch
+                .iter()
+                .map(|&(_, off, len, ptr)| (off, len, ptr))
+                .collect();
+            if nvme.submit_batch_reads(&raw_reqs).is_ok() {
+                let mut tot_bytes = 0u64;
+                for &(idx, _, len, _) in &nvme_batch {
+                    ok_mask[idx] = true;
+                    tot_bytes += len as u64;
+                }
+                reads_ctr.fetch_add(nvme_batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                bytes_ctr.fetch_add(tot_bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        ok_mask
     }
 
     /// Strata Engine v2 (Single-Token Cold DRAM Evaluator):
@@ -4379,6 +4831,8 @@ impl DeepSeekModel {
                         let v_seed = self.versor_seed;
                         let v_ff = self.versor_ff_exp.as_ref();
                         let igpu_cold = self.igpu_cold_moe.as_deref();
+                        let ram_tier2 = self.ram_tier2_experts.as_slice();
+                        let n_experts_cfg = self.cfg.n_experts;
                         #[cfg(target_os = "linux")]
                         let nvme_tier3 = self.nvme_tier3_reader.as_deref().map(|r| {
                             (
@@ -4387,6 +4841,10 @@ impl DeepSeekModel {
                                 &self.nvme_tier3_reads,
                                 &self.nvme_tier3_bytes,
                             )
+                        });
+                        #[cfg(target_os = "linux")]
+                        let nvme_stage = self.nvme_tier3_reader.as_deref().map(|r| {
+                            (r, &self.nvme_tier3_reads, &self.nvme_tier3_bytes)
                         });
                         let mut fallback_misses: Vec<(usize, f32)> = Vec::with_capacity(16);
                         let mut uma_hits_tok: u32 = 0;
@@ -4403,15 +4861,28 @@ impl DeepSeekModel {
                             |l, norm_slice, cold_misses, host_out| {
                                 let t_cold = Instant::now();
                                 if let Some(igpu_pipe) = igpu_cold {
-                                    match igpu_pipe.eval_cold_token(
+                                    let igpu_qtype = igpu_pipe.cfg.quant_type;
+                                    match igpu_pipe.eval_cold_token_with_staging(
                                         l,
                                         norm_slice,
                                         cold_misses,
                                         host_out,
                                         &mut fallback_misses,
+                                        |reqs| {
+                                            Self::stage_overflow_experts_into_uma(
+                                                l,
+                                                n_experts_cfg,
+                                                igpu_qtype,
+                                                reqs,
+                                                ram_tier2,
+                                                vrc,
+                                                #[cfg(target_os = "linux")]
+                                                nvme_stage,
+                                            )
+                                        },
                                     ) {
-                                        Ok(n_igpu) => {
-                                            uma_hits_tok += n_igpu as u32;
+                                        Ok((n_uma, n_staged)) => {
+                                            uma_hits_tok += (n_uma + n_staged) as u32;
                                             if !fallback_misses.is_empty() {
                                                 Self::eval_cold_experts_prerotated(
                                                     l,
@@ -5653,6 +6124,7 @@ impl DeepSeekModel {
                 let v_seed = self.versor_seed;
                 let v_ff = self.versor_ff_exp.as_ref();
                 let igpu_cold = self.igpu_cold_moe.as_deref();
+                let ram_tier2 = self.ram_tier2_experts.as_slice();
                 #[cfg(target_os = "linux")]
                 let nvme_tier3 = self.nvme_tier3_reader.as_deref().map(|r| {
                     (r, &self.nvme_tier3_reads, &self.nvme_tier3_bytes)
@@ -5666,15 +6138,28 @@ impl DeepSeekModel {
                     |l, batch_n, norm_slice, ae_slice, host_add_out| {
                         let t_cold = Instant::now();
                         let misses = if let Some(igpu_pipe) = igpu_cold {
-                            match igpu_pipe.eval_cold_batch(
+                            let igpu_qtype = igpu_pipe.cfg.quant_type;
+                            match igpu_pipe.eval_cold_batch_with_staging(
                                 l,
                                 batch_n,
                                 norm_slice,
                                 ae_slice,
                                 host_add_out,
                                 &mut fallback_ae,
+                                |reqs| {
+                                    Self::stage_overflow_experts_into_uma(
+                                        l,
+                                        n_experts,
+                                        igpu_qtype,
+                                        reqs,
+                                        ram_tier2,
+                                        &vrc,
+                                        #[cfg(target_os = "linux")]
+                                        nvme_tier3,
+                                    )
+                                },
                             ) {
-                                Ok((igpu_cnt, fb_cnt)) => {
+                                Ok((uma_cnt, staged_cnt, fb_cnt)) => {
                                     if fb_cnt > 0 {
                                         let _ = Self::eval_cold_batch_prerotated(
                                             l,
@@ -5694,7 +6179,7 @@ impl DeepSeekModel {
                                             host_add_out,
                                         );
                                     }
-                                    igpu_cnt + fb_cnt
+                                    uma_cnt + staged_cnt + fb_cnt
                                 }
                                 Err(_) => Self::eval_cold_batch_prerotated(
                                     l,
@@ -6336,11 +6821,22 @@ mod tests {
             "[Test VramFullModelPipeline Clifford3] cos={:.6}, max_err={:.6}",
             cos, max_err
         );
+        // Default GPU pipeline uses Q8_0 KV-cache (vs FP32 CPU reference), so allow Q8 tolerance while enforcing >0.99995 cosine parity.
+        let max_err_tol = if model_gpu
+            .full_model_pipeline
+            .as_ref()
+            .is_some_and(|fp| fp.cfg.kv_cache_mode == versorc_tiering::KvCacheMode::Fp16)
+        {
+            1e-3
+        } else {
+            5e-3
+        };
         assert!(
-            cos > 0.9999 && max_err < 1e-3,
-            "Full-model GPU Clifford3 parity failed: cos={}, max_err={}",
+            cos > 0.99995 && max_err < max_err_tol,
+            "Full-model GPU Clifford3 parity failed: cos={}, max_err={} (tol={})",
             cos,
-            max_err
+            max_err,
+            max_err_tol
         );
 
         let _ = std::fs::remove_file(vrc_path);

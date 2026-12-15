@@ -464,10 +464,24 @@ impl VersorCTokenizer {
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut special_tokens = Vec::new();
 
+        let is_xml_control = |tok: &str| {
+            matches!(
+                tok,
+                "<think>"
+                    | "</think>"
+                    | "<tool_call>"
+                    | "</tool_call>"
+                    | "<tool_response>"
+                    | "</tool_response>"
+            )
+        };
         for (id, token) in tokens.iter().enumerate() {
             token_to_id.insert(token.clone(), id as u32);
             // Identify standard control and special tokens
-            if (token.starts_with("<|") && token.ends_with("|>")) || token.starts_with("<0x") {
+            if (token.starts_with("<|") && token.ends_with("|>"))
+                || token.starts_with("<0x")
+                || is_xml_control(token)
+            {
                 special_tokens.push((token.clone(), id as u32));
             }
         }
@@ -645,7 +659,18 @@ impl VersorCTokenizer {
                         byte_to_token[b as usize] = id as u32;
                     }
                 }
-                if (slice.starts_with(b"<|") && slice.ends_with(b"|>")) || slice.starts_with(b"<0x")
+                let is_xml_control_bytes = matches!(
+                    slice,
+                    b"<think>"
+                        | b"</think>"
+                        | b"<tool_call>"
+                        | b"</tool_call>"
+                        | b"<tool_response>"
+                        | b"</tool_response>"
+                );
+                if (slice.starts_with(b"<|") && slice.ends_with(b"|>"))
+                    || slice.starts_with(b"<0x")
+                    || is_xml_control_bytes
                 {
                     if let Ok(st) = std::str::from_utf8(slice) {
                         special_tokens.push((st.to_string(), id as u32));

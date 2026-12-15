@@ -95,15 +95,22 @@ pub struct IgpuUmaColdMoeConfig {
     pub up_u32_len: u32,
     pub slot_size_bytes: usize,
     pub max_slots: usize,
+    /// Optional secondary zero-copy GTT (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) arena slot
+    /// capacity for models whose cold experts overflow the primary `DEVICE_LOCAL` UMA heap.
+    pub max_ext_slots: usize,
 }
 
 struct UmaSlotTable {
-    /// Maps `layer * n_experts + expert -> u32 word offset` in `arena.buffer`, or `SLOT_OFFLOAD_SENTINEL`.
+    /// Maps `layer * n_experts + expert -> u32 word offset` in its owning arena (`arena` or `arena_ext`),
+    /// or `SLOT_OFFLOAD_SENTINEL`.
     offsets_u32: Vec<u32>,
-    /// Maps `layer * n_experts + expert -> physical slot index` in `arena`, if resident.
-    expert_to_slot: Vec<Option<usize>>,
-    /// Free physical slot indices available for `install_expert`.
+    /// Maps `layer * n_experts + expert -> (arena_id, physical slot index)` where `0` = primary
+    /// `DEVICE_LOCAL` UMA arena and `1` = secondary zero-copy GTT `arena_ext`.
+    expert_to_slot: Vec<Option<(u8, usize)>>,
+    /// Free physical slot indices in primary `arena` (`0..resident_slot_cap`).
     free_slots: Vec<usize>,
+    /// Free physical slot indices in secondary `arena_ext` (`0..ext_slot_cap`).
+    free_slots_ext: Vec<usize>,
 }
 
 /// Heterogeneous UMA Cold-Expert Pipeline running on the Integrated GPU (`Device #0`, e.g. Radeon 680M).
@@ -111,6 +118,17 @@ pub struct IgpuUmaColdMoePipeline {
     pub device: Arc<GpuDeviceContext>,
     pub cfg: IgpuUmaColdMoeConfig,
     pub arena: Arc<VramHotExpertArena>,
+    /// Optional secondary zero-copy GTT (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) arena so
+    /// giant MoE models exceeding the single-buffer `maxStorageBufferRange` / `DEVICE_LOCAL` heap
+    /// execute directly on iGPU HW DP4A with zero per-token staging `memcpy`.
+    arena_ext: Option<OwnedVkBuffer>,
+    /// Permanent Tier-1 UMA resident slot capacity in primary `arena` (`0..resident_slot_cap`).
+    resident_slot_cap: usize,
+    /// Permanent zero-copy GTT resident slot capacity in `arena_ext` (`0..ext_slot_cap`).
+    ext_slot_cap: usize,
+    /// Transient staging slots reserved at tail of `arena` (`resident_slot_cap..resident_slot_cap + staging_slots`)
+    /// for zero-CPU-AVX2 evaluation of Tier-2 Host DDR5 and Tier-3 NVMe `io_uring` experts on iGPU HW DP4A.
+    staging_slots: usize,
     slot_table: RwLock<UmaSlotTable>,
 
     // Host-visible UMA staging buffers (RAII)
@@ -169,6 +187,11 @@ pub struct IgpuUmaColdMoePipeline {
     ds_moe_grp_gu: vk::DescriptorSet,
     ds_moe_grp_down: vk::DescriptorSet,
     ds_res_reduce: vk::DescriptorSet,
+    // Optional descriptor sets bound to `arena_ext` (zero-copy GTT secondary arena)
+    ds_moe_gu_ext: Option<vk::DescriptorSet>,
+    ds_moe_down_ext: Option<vk::DescriptorSet>,
+    ds_moe_grp_gu_ext: Option<vk::DescriptorSet>,
+    ds_moe_grp_down_ext: Option<vk::DescriptorSet>,
 
     // Command execution primitives (serialized by `exec_lock`)
     command_pool: vk::CommandPool,
@@ -255,12 +278,39 @@ impl IgpuUmaColdMoePipeline {
         let ff_padded = n_ff.div_ceil(128) * 128;
         let block_ff = clifford3_dyadic_block_size(ff_padded);
 
-        let arena_bytes = cfg.max_slots * cfg.slot_size_bytes;
+        let staging_slots_req = cfg.top_k.clamp(1, 16).max(16);
+        let total_arena_slots = cfg.max_slots + staging_slots_req;
+        let arena_bytes = total_arena_slots * cfg.slot_size_bytes;
         let arena = Arc::new(VramHotExpertArena::new(
             Arc::clone(&device),
             arena_bytes,
             cfg.slot_size_bytes,
         )?);
+        let resident_slot_cap = cfg.max_slots.min(arena.total_slots);
+        let staging_slots = if arena.mapped_ptr.is_some() {
+            arena.total_slots.saturating_sub(resident_slot_cap)
+        } else {
+            0
+        };
+
+        // Optional secondary zero-copy GTT arena (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`)
+        let (arena_ext, ext_slot_cap) = if cfg.max_ext_slots > 0 {
+            let ext_bytes = (cfg.max_ext_slots * cfg.slot_size_bytes) as u64;
+            match OwnedVkBuffer::new_host_visible_staging(Arc::clone(&device), ext_bytes) {
+                Ok(buf) if buf.mapped_ptr.is_some() => (Some(buf), cfg.max_ext_slots),
+                Ok(_) => (None, 0),
+                Err(e) => {
+                    eprintln!(
+                        "\x1b[33m[WARN] iGPU secondary GTT arena ({:.1} MB) failed ({}), falling back to staging ring\x1b[0m",
+                        ext_bytes as f64 / 1_048_576.0,
+                        e
+                    );
+                    (None, 0)
+                }
+            }
+        } else {
+            (None, 0)
+        };
 
         let max_b = MAX_PREFILL_BATCH;
         let x_in_buf = OwnedVkBuffer::new_host_visible_staging(
@@ -439,11 +489,11 @@ impl IgpuUmaColdMoePipeline {
         let dev = &device.device;
         let pool_sizes = [vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(48)];
+            .descriptor_count(80)];
         let descriptor_pool = unsafe {
             dev.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(7)
+                    .max_sets(11)
                     .pool_sizes(&pool_sizes),
                 None,
             )
@@ -566,6 +616,75 @@ impl IgpuUmaColdMoePipeline {
         );
         bind_set(ds_res_reduce, &[moe_down_out_buf.buffer, y_out_buf.buffer]);
 
+        let (ds_moe_gu_ext, ds_moe_down_ext, ds_moe_grp_gu_ext, ds_moe_grp_down_ext) =
+            if let Some(ref ext_buf) = arena_ext {
+                let ext_layouts = [
+                    moe_gu_layout,
+                    moe_down_layout,
+                    moe_grp_gu_layout,
+                    moe_grp_down_layout,
+                ];
+                let ext_sets = unsafe {
+                    dev.allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(descriptor_pool)
+                            .set_layouts(&ext_layouts),
+                    )
+                    .map_err(|e| format!("igpu allocate_descriptor_sets (ext) failed: {}", e))?
+                };
+                bind_set(
+                    ext_sets[0],
+                    &[
+                        ext_buf.buffer,
+                        x_in_buf.buffer,
+                        active_exp_buf.buffer,
+                        gate_buf.buffer,
+                        up_buf.buffer,
+                    ],
+                );
+                bind_set(
+                    ext_sets[1],
+                    &[
+                        ext_buf.buffer,
+                        down_act_buf,
+                        active_exp_buf.buffer,
+                        y_out_buf.buffer,
+                    ],
+                );
+                bind_set(
+                    ext_sets[2],
+                    &[
+                        ext_buf.buffer,
+                        x_in_buf.buffer,
+                        group_pairs_buf.buffer,
+                        group_tiles_buf.buffer,
+                        group_meta_buf.buffer,
+                        gate_buf.buffer,
+                        up_buf.buffer,
+                    ],
+                );
+                bind_set(
+                    ext_sets[3],
+                    &[
+                        ext_buf.buffer,
+                        down_act_buf,
+                        active_exp_buf.buffer,
+                        group_pairs_buf.buffer,
+                        group_tiles_buf.buffer,
+                        group_meta_buf.buffer,
+                        moe_down_out_buf.buffer,
+                    ],
+                );
+                (
+                    Some(ext_sets[0]),
+                    Some(ext_sets[1]),
+                    Some(ext_sets[2]),
+                    Some(ext_sets[3]),
+                )
+            } else {
+                (None, None, None, None)
+            };
+
         let command_pool = unsafe {
             dev.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -591,16 +710,22 @@ impl IgpuUmaColdMoePipeline {
         let timestamp_pool = device.create_timestamp_query_pool(2);
 
         let total = cfg.n_layers * cfg.n_experts;
-        let free_slots: Vec<usize> = (0..arena.total_slots).rev().collect();
+        let free_slots: Vec<usize> = (0..resident_slot_cap).rev().collect();
+        let free_slots_ext: Vec<usize> = (0..ext_slot_cap).rev().collect();
 
         Ok(Self {
             device,
             cfg,
             arena,
+            arena_ext,
+            resident_slot_cap,
+            ext_slot_cap,
+            staging_slots,
             slot_table: RwLock::new(UmaSlotTable {
                 offsets_u32: vec![SLOT_OFFLOAD_SENTINEL; total],
                 expert_to_slot: vec![None; total],
                 free_slots,
+                free_slots_ext,
             }),
             x_in_buf,
             active_exp_buf,
@@ -644,6 +769,10 @@ impl IgpuUmaColdMoePipeline {
             ds_moe_grp_gu,
             ds_moe_grp_down,
             ds_res_reduce,
+            ds_moe_gu_ext,
+            ds_moe_down_ext,
+            ds_moe_grp_gu_ext,
+            ds_moe_grp_down_ext,
             command_pool,
             command_buffer,
             fence,
@@ -668,61 +797,202 @@ impl IgpuUmaColdMoePipeline {
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Uploads a DRAM-offloaded expert into an available iGPU UMA slot.
-    /// Returns `Ok(true)` if installed in UMA, or `Ok(false)` if the UMA arena is full.
+    fn write_ext_slot(&self, slot_idx: usize, bytes: &[u8]) -> Result<(), String> {
+        let ext = self
+            .arena_ext
+            .as_ref()
+            .ok_or_else(|| "secondary GTT arena not initialized".to_string())?;
+        let ptr = ext
+            .mapped_ptr
+            .ok_or_else(|| "secondary GTT arena not host-mapped".to_string())?;
+        let stride = self.cfg.slot_size_bytes;
+        if slot_idx >= self.ext_slot_cap || bytes.len() > stride {
+            return Err(format!(
+                "secondary GTT write out of bounds: slot={} cap={} len={} stride={}",
+                slot_idx,
+                self.ext_slot_cap,
+                bytes.len(),
+                stride
+            ));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.add(slot_idx * stride), bytes.len());
+        }
+        Ok(())
+    }
+
+    fn read_ext_slot(&self, slot_idx: usize, out: &mut [u8]) -> Result<(), String> {
+        let ext = self
+            .arena_ext
+            .as_ref()
+            .ok_or_else(|| "secondary GTT arena not initialized".to_string())?;
+        let ptr = ext
+            .mapped_ptr
+            .ok_or_else(|| "secondary GTT arena not host-mapped".to_string())?;
+        let stride = self.cfg.slot_size_bytes;
+        if slot_idx >= self.ext_slot_cap || out.len() > stride {
+            return Err(format!(
+                "secondary GTT read out of bounds: slot={} cap={} len={} stride={}",
+                slot_idx,
+                self.ext_slot_cap,
+                out.len(),
+                stride
+            ));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(slot_idx * stride), out.as_mut_ptr(), out.len());
+        }
+        Ok(())
+    }
+
+    /// Uploads a DRAM-offloaded expert into an available iGPU UMA slot (primary `DEVICE_LOCAL`
+    /// first, then secondary zero-copy GTT `arena_ext` if enabled).
+    /// Returns `Ok(true)` if installed zero-copy on iGPU, or `Ok(false)` if both arenas are full.
     pub fn install_expert(&self, layer: usize, expert: usize, bytes: &[u8]) -> Result<bool, String> {
+        self.install_expert_impl(layer, expert, bytes, false)
+    }
+
+    /// Uploads a cold expert directly into the secondary zero-copy GTT arena (`arena_ext`)
+    /// so whole layers stay unsplit inside one Vulkan storage buffer.
+    pub fn install_expert_in_ext(
+        &self,
+        layer: usize,
+        expert: usize,
+        bytes: &[u8],
+    ) -> Result<bool, String> {
+        self.install_expert_impl(layer, expert, bytes, true)
+    }
+
+    fn install_expert_impl(
+        &self,
+        layer: usize,
+        expert: usize,
+        bytes: &[u8],
+        prefer_ext: bool,
+    ) -> Result<bool, String> {
         let key = layer * self.cfg.n_experts + expert;
         let mut st = self.slot_table.write();
         if key >= st.offsets_u32.len() {
             return Err(format!("iGPU UMA expert key ({},{}) out of range", layer, expert));
         }
-        if let Some(existing_slot) = st.expert_to_slot[key] {
-            self.arena.write_slot(existing_slot, bytes)?;
+        if let Some((arena_id, existing_slot)) = st.expert_to_slot[key] {
+            if arena_id == 0 {
+                self.arena.write_slot(existing_slot, bytes)?;
+            } else {
+                self.write_ext_slot(existing_slot, bytes)?;
+            }
             return Ok(true);
         }
-        let Some(slot_idx) = st.free_slots.pop() else {
-            return Ok(false);
-        };
-        self.arena.write_slot(slot_idx, bytes)?;
-        let word_off = ((slot_idx * self.arena.slot_size_bytes) / 4) as u32;
-        st.offsets_u32[key] = word_off;
-        st.expert_to_slot[key] = Some(slot_idx);
-        Ok(true)
+        if !prefer_ext {
+            if let Some(slot_idx) = st.free_slots.pop() {
+                self.arena.write_slot(slot_idx, bytes)?;
+                let word_off = ((slot_idx * self.arena.slot_size_bytes) / 4) as u32;
+                st.offsets_u32[key] = word_off;
+                st.expert_to_slot[key] = Some((0, slot_idx));
+                return Ok(true);
+            }
+        }
+        if self.arena_ext.is_some() {
+            if let Some(slot_idx) = st.free_slots_ext.pop() {
+                self.write_ext_slot(slot_idx, bytes)?;
+                let word_off = ((slot_idx * self.cfg.slot_size_bytes) / 4) as u32;
+                st.offsets_u32[key] = word_off;
+                st.expert_to_slot[key] = Some((1, slot_idx));
+                return Ok(true);
+            }
+        }
+        if prefer_ext {
+            if let Some(slot_idx) = st.free_slots.pop() {
+                self.arena.write_slot(slot_idx, bytes)?;
+                let word_off = ((slot_idx * self.arena.slot_size_bytes) / 4) as u32;
+                st.offsets_u32[key] = word_off;
+                st.expert_to_slot[key] = Some((0, slot_idx));
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Reads an expert's resident bytes directly from the iGPU UMA arena (zero disk/mmap I/O).
-    /// Returns `Ok(true)` if the expert was resident in UMA and copied into `out`, or `Ok(false)` otherwise.
+    /// Reads an expert's resident bytes directly from the iGPU UMA/GTT arena (zero disk/mmap I/O).
+    /// Returns `Ok(true)` if the expert was resident and copied into `out`, or `Ok(false)` otherwise.
     pub fn read_expert(&self, layer: usize, expert: usize, out: &mut [u8]) -> Result<bool, String> {
         let key = layer * self.cfg.n_experts + expert;
         let slot_opt = {
             let st = self.slot_table.read();
             st.expert_to_slot.get(key).copied().flatten()
         };
-        let Some(slot_idx) = slot_opt else {
+        let Some((arena_id, slot_idx)) = slot_opt else {
             return Ok(false);
         };
-        let len = out.len().min(self.arena.slot_size_bytes);
-        self.arena.read_slot(slot_idx, &mut out[..len])?;
+        if arena_id == 0 {
+            let len = out.len().min(self.arena.slot_size_bytes);
+            self.arena.read_slot(slot_idx, &mut out[..len])?;
+        } else {
+            let len = out.len().min(self.cfg.slot_size_bytes);
+            self.read_ext_slot(slot_idx, &mut out[..len])?;
+        }
         Ok(true)
     }
 
-    /// Evicts an expert from iGPU UMA (e.g. when Online Zipf promotes it to dGPU VRAM),
-    /// freeing its UMA slot for the newly demoted dGPU expert.
+    /// Evicts an expert from iGPU UMA/GTT (e.g. when Online Zipf promotes it to dGPU VRAM),
+    /// freeing its slot for the newly demoted dGPU expert.
     pub fn evict_expert(&self, layer: usize, expert: usize) {
         let key = layer * self.cfg.n_experts + expert;
         let mut st = self.slot_table.write();
         if key < st.offsets_u32.len() {
-            if let Some(slot_idx) = st.expert_to_slot[key].take() {
+            if let Some((arena_id, slot_idx)) = st.expert_to_slot[key].take() {
                 st.offsets_u32[key] = SLOT_OFFLOAD_SENTINEL;
-                st.free_slots.push(slot_idx);
+                if arena_id == 0 {
+                    st.free_slots.push(slot_idx);
+                } else {
+                    st.free_slots_ext.push(slot_idx);
+                }
             }
         }
     }
 
-    /// Returns the number of cold experts currently resident in iGPU UMA.
+    /// Returns `true` if `(layer, expert)` is permanently pinned in Tier-1 iGPU UMA or zero-copy GTT.
+    pub fn is_resident(&self, layer: usize, expert: usize) -> bool {
+        let key = layer * self.cfg.n_experts + expert;
+        let st = self.slot_table.read();
+        st.offsets_u32
+            .get(key)
+            .copied()
+            .is_some_and(|off| off != SLOT_OFFLOAD_SENTINEL)
+    }
+
+    /// Returns the total number of permanent zero-copy experts resident across primary UMA + GTT.
     pub fn resident_experts(&self) -> usize {
         let st = self.slot_table.read();
-        self.arena.total_slots.saturating_sub(st.free_slots.len())
+        self.resident_slot_cap.saturating_sub(st.free_slots.len())
+            + self.ext_slot_cap.saturating_sub(st.free_slots_ext.len())
+    }
+
+    /// Returns the number of permanent experts resident in primary `DEVICE_LOCAL` UMA.
+    pub fn resident_primary_experts(&self) -> usize {
+        let st = self.slot_table.read();
+        self.resident_slot_cap.saturating_sub(st.free_slots.len())
+    }
+
+    /// Returns the number of permanent experts resident in secondary zero-copy GTT.
+    pub fn resident_ext_experts(&self) -> usize {
+        let st = self.slot_table.read();
+        self.ext_slot_cap.saturating_sub(st.free_slots_ext.len())
+    }
+
+    /// Returns the number of free slots remaining in primary `DEVICE_LOCAL` UMA.
+    pub fn primary_free_slots(&self) -> usize {
+        self.slot_table.read().free_slots.len()
+    }
+
+    /// Returns the number of free slots remaining in secondary zero-copy GTT.
+    pub fn ext_free_slots(&self) -> usize {
+        self.slot_table.read().free_slots_ext.len()
+    }
+
+    /// Returns the number of transient UMA staging slots reserved for Tier-2/Tier-3 iGPU execution.
+    pub fn staging_capacity(&self) -> usize {
+        self.staging_slots
     }
 
     /// Evaluates single-token cold misses resident in iGPU UMA in ONE single Vulkan submit,
@@ -736,37 +1006,163 @@ impl IgpuUmaColdMoePipeline {
         out: &mut [f32],
         fallback_misses: &mut Vec<(usize, f32)>,
     ) -> Result<usize, String> {
+        let (uma_hits, _) = self.eval_cold_token_with_staging(
+            layer,
+            norm_slice,
+            cold_misses,
+            out,
+            fallback_misses,
+            |_| Vec::new(),
+        )?;
+        Ok(uma_hits)
+    }
+
+    /// Evaluates single-token cold misses across BOTH Tier-1 UMA-resident experts AND transient
+    /// Tier-2 Host DDR5 / Tier-3 NVMe `io_uring` experts staged directly into the host-mapped UMA
+    /// ring buffer in ONE single Radeon/iGPU hardware `DP4A` Vulkan submit.
+    ///
+    /// `fill_staging` receives `[(expert_id, dst_ptr, slot_stride_bytes)]` pointing directly at
+    /// exclusive transient slots in `self.arena.mapped_ptr` and returns a `Vec<bool>` indicating
+    /// which experts were populated (same format as `self.cfg.quant_type`). Any unpopulated expert
+    /// is appended to `fallback_misses` for CPU evaluation.
+    ///
+    /// Returns `Ok((tier1_uma_hits, staged_hits))`.
+    pub fn eval_cold_token_with_staging<F>(
+        &self,
+        layer: usize,
+        norm_slice: &[f32],
+        cold_misses: &[(usize, f32)],
+        out: &mut [f32],
+        fallback_misses: &mut Vec<(usize, f32)>,
+        mut fill_staging: F,
+    ) -> Result<(usize, usize), String>
+    where
+        F: FnMut(&[(usize, *mut u8, usize)]) -> Vec<bool>,
+    {
         fallback_misses.clear();
         if cold_misses.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
 
-        let mut igpu_entries: [[u32; 4]; 32] = [[SLOT_OFFLOAD_SENTINEL; 4]; 32];
-        let mut n_igpu = 0usize;
+        let _guard = self.exec_lock.lock();
+        let mut prim_entries: [[u32; 4]; 32] = [[SLOT_OFFLOAD_SENTINEL; 4]; 32];
+        let mut n_prim = 0usize;
+        let mut ext_entries: [[u32; 4]; 32] = [[SLOT_OFFLOAD_SENTINEL; 4]; 32];
+        let mut n_ext = 0usize;
+        let mut n_uma = 0usize;
+        let mut overflow_candidates: [(usize, f32); 32] = [(0, 0.0); 32];
+        let mut n_overflow = 0usize;
         {
             let st = self.slot_table.read();
             let layer_base = layer * self.cfg.n_experts;
             for &(e, w) in cold_misses {
+                let key = layer_base + e;
                 let g_off = st
                     .offsets_u32
-                    .get(layer_base + e)
+                    .get(key)
                     .copied()
                     .unwrap_or(SLOT_OFFLOAD_SENTINEL);
-                if g_off != SLOT_OFFLOAD_SENTINEL && n_igpu < igpu_entries.len() {
+                let arena_id = st
+                    .expert_to_slot
+                    .get(key)
+                    .copied()
+                    .flatten()
+                    .map(|(aid, _)| aid);
+                if g_off != SLOT_OFFLOAD_SENTINEL && arena_id == Some(0) && n_prim < prim_entries.len()
+                {
                     let u_off = g_off + self.cfg.gate_u32_len;
                     let d_off = u_off + self.cfg.up_u32_len;
-                    igpu_entries[n_igpu] = [g_off, u_off, d_off, w.to_bits()];
-                    n_igpu += 1;
+                    prim_entries[n_prim] = [g_off, u_off, d_off, w.to_bits()];
+                    n_prim += 1;
+                    n_uma += 1;
+                } else if g_off != SLOT_OFFLOAD_SENTINEL
+                    && arena_id == Some(1)
+                    && self.ds_moe_gu_ext.is_some()
+                    && n_ext < ext_entries.len()
+                {
+                    let u_off = g_off + self.cfg.gate_u32_len;
+                    let d_off = u_off + self.cfg.up_u32_len;
+                    ext_entries[n_ext] = [g_off, u_off, d_off, w.to_bits()];
+                    n_ext += 1;
+                    n_uma += 1;
+                } else if self.staging_slots > 0
+                    && self.arena.mapped_ptr.is_some()
+                    && n_overflow < self.staging_slots
+                    && n_prim + n_overflow < prim_entries.len()
+                {
+                    overflow_candidates[n_overflow] = (e, w);
+                    n_overflow += 1;
                 } else {
                     fallback_misses.push((e, w));
                 }
             }
         }
-        if n_igpu == 0 {
-            return Ok(0);
+
+        let mut n_staged = 0usize;
+        if n_overflow > 0 {
+            if let Some(base_ptr) = self.arena.mapped_ptr {
+                let stride = self.arena.slot_size_bytes;
+                let mut reqs: Vec<(usize, *mut u8, usize)> = Vec::with_capacity(n_overflow);
+                for (s, &(e, _)) in overflow_candidates[..n_overflow].iter().enumerate() {
+                    let slot_idx = self.resident_slot_cap + s;
+                    let dst = unsafe { base_ptr.add(slot_idx * stride) };
+                    reqs.push((e, dst, stride));
+                }
+                let ok_mask = fill_staging(&reqs);
+                for (s, &(e, w)) in overflow_candidates[..n_overflow].iter().enumerate() {
+                    if ok_mask.get(s).copied().unwrap_or(false) && n_prim < prim_entries.len() {
+                        let slot_idx = self.resident_slot_cap + s;
+                        let g_off = ((slot_idx * stride) / 4) as u32;
+                        let u_off = g_off + self.cfg.gate_u32_len;
+                        let d_off = u_off + self.cfg.up_u32_len;
+                        prim_entries[n_prim] = [g_off, u_off, d_off, w.to_bits()];
+                        n_prim += 1;
+                        n_staged += 1;
+                    } else {
+                        fallback_misses.push((e, w));
+                    }
+                }
+            } else {
+                for &(e, w) in &overflow_candidates[..n_overflow] {
+                    fallback_misses.push((e, w));
+                }
+            }
         }
 
-        let _guard = self.exec_lock.lock();
+        if n_prim > 0 {
+            self.dispatch_cold_token_locked(false, norm_slice, &prim_entries[..n_prim], out)?;
+        }
+        if n_ext > 0 {
+            self.dispatch_cold_token_locked(true, norm_slice, &ext_entries[..n_ext], out)?;
+        }
+
+        Ok((n_uma, n_staged))
+    }
+
+    fn dispatch_cold_token_locked(
+        &self,
+        use_ext: bool,
+        norm_slice: &[f32],
+        igpu_entries: &[[u32; 4]],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let n_igpu = igpu_entries.len();
+        if n_igpu == 0 {
+            return Ok(());
+        }
+        let ds_gu = if use_ext {
+            self.ds_moe_gu_ext
+                .ok_or("igpu ds_moe_gu_ext not initialized")?
+        } else {
+            self.ds_moe_gu
+        };
+        let ds_down = if use_ext {
+            self.ds_moe_down_ext
+                .ok_or("igpu ds_moe_down_ext not initialized")?
+        } else {
+            self.ds_moe_down
+        };
+
         let d = self.cfg.d_model;
         let n_ff = self.cfg.n_ff_exp;
         let d_padded = d.div_ceil(128) * 128;
@@ -852,7 +1248,7 @@ impl IgpuUmaColdMoePipeline {
                 vk::PipelineBindPoint::COMPUTE,
                 self.moe_gu_pipe_layout,
                 0,
-                &[self.ds_moe_gu],
+                &[ds_gu],
                 &[],
             );
             let pc_gu = MoeBatchedPushConstants {
@@ -975,7 +1371,7 @@ impl IgpuUmaColdMoePipeline {
                 vk::PipelineBindPoint::COMPUTE,
                 self.moe_down_pipe_layout,
                 0,
-                &[self.ds_moe_down],
+                &[ds_down],
                 &[],
             );
             let pc_dn = MoeBatchedPushConstants {
@@ -1027,7 +1423,7 @@ impl IgpuUmaColdMoePipeline {
             }
         }
 
-        Ok(n_igpu)
+        Ok(())
     }
 
     /// Evaluates batched prefill cold misses resident in iGPU UMA in ONE single Vulkan submit.
@@ -1042,16 +1438,50 @@ impl IgpuUmaColdMoePipeline {
         out: &mut [f32],
         fallback_ae: &mut Vec<[u32; 4]>,
     ) -> Result<(u64, u64), String> {
+        let (uma_p, _, fb_p) = self.eval_cold_batch_with_staging(
+            layer,
+            batch_size,
+            norm_slice,
+            dgpu_active_experts,
+            out,
+            fallback_ae,
+            |_| Vec::new(),
+        )?;
+        Ok((uma_p, fb_p))
+    }
+
+    /// Evaluates batched prefill cold misses across BOTH Tier-1 UMA-resident experts AND
+    /// wave-staged Tier-2 DDR5 / Tier-3 NVMe experts on iGPU HW DP4A (`TILE_M=8` grouped GEMM).
+    /// Returns `(tier1_uma_pairs, staged_pairs, cpu_fallback_pairs)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_cold_batch_with_staging<F>(
+        &self,
+        layer: usize,
+        batch_size: usize,
+        norm_slice: &[f32],
+        dgpu_active_experts: &[[u32; 4]],
+        out: &mut [f32],
+        fallback_ae: &mut Vec<[u32; 4]>,
+        mut fill_staging: F,
+    ) -> Result<(u64, u64, u64), String>
+    where
+        F: FnMut(&[(usize, *mut u8, usize)]) -> Vec<bool>,
+    {
         let top_k = self.cfg.top_k;
         let total_pairs = batch_size * top_k;
         fallback_ae.clear();
         fallback_ae.resize(total_pairs, [0u32; 4]);
 
-        let mut igpu_pairs = 0u64;
+        let mut prim_pairs = 0u64;
+        let mut ext_pairs = 0u64;
         let mut fallback_pairs = 0u64;
-        let mut igpu_ae = vec![[SLOT_OFFLOAD_SENTINEL; 4]; total_pairs];
-        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); self.cfg.n_experts];
-        let mut bucket_g_off: Vec<u32> = vec![SLOT_OFFLOAD_SENTINEL; self.cfg.n_experts];
+        let mut prim_ae = vec![[SLOT_OFFLOAD_SENTINEL; 4]; total_pairs];
+        let mut prim_buckets: Vec<Vec<u32>> = vec![Vec::new(); self.cfg.n_experts];
+        let mut prim_g_off: Vec<u32> = vec![SLOT_OFFLOAD_SENTINEL; self.cfg.n_experts];
+        let mut ext_ae = vec![[SLOT_OFFLOAD_SENTINEL; 4]; total_pairs];
+        let mut ext_buckets: Vec<Vec<u32>> = vec![Vec::new(); self.cfg.n_experts];
+        let mut ext_g_off: Vec<u32> = vec![SLOT_OFFLOAD_SENTINEL; self.cfg.n_experts];
+        let mut overflow_buckets: Vec<Vec<u32>> = vec![Vec::new(); self.cfg.n_experts];
         {
             let st = self.slot_table.read();
             let layer_base = layer * self.cfg.n_experts;
@@ -1059,30 +1489,170 @@ impl IgpuUmaColdMoePipeline {
                 let entry = dgpu_active_experts[idx];
                 if entry[0] == SLOT_OFFLOAD_SENTINEL {
                     let e = entry[1] as usize;
+                    let key = layer_base + e;
                     let g_off = st
                         .offsets_u32
-                        .get(layer_base + e)
+                        .get(key)
                         .copied()
                         .unwrap_or(SLOT_OFFLOAD_SENTINEL);
-                    if g_off != SLOT_OFFLOAD_SENTINEL && e < self.cfg.n_experts {
+                    let arena_id = st
+                        .expert_to_slot
+                        .get(key)
+                        .copied()
+                        .flatten()
+                        .map(|(aid, _)| aid);
+                    if g_off != SLOT_OFFLOAD_SENTINEL
+                        && arena_id == Some(0)
+                        && e < self.cfg.n_experts
+                    {
                         let u_off = g_off + self.cfg.gate_u32_len;
                         let d_off = u_off + self.cfg.up_u32_len;
-                        igpu_ae[idx] = [g_off, u_off, d_off, entry[3]];
-                        buckets[e].push(idx as u32);
-                        bucket_g_off[e] = g_off;
-                        igpu_pairs += 1;
+                        prim_ae[idx] = [g_off, u_off, d_off, entry[3]];
+                        prim_buckets[e].push(idx as u32);
+                        prim_g_off[e] = g_off;
+                        prim_pairs += 1;
+                    } else if g_off != SLOT_OFFLOAD_SENTINEL
+                        && arena_id == Some(1)
+                        && self.ds_moe_grp_gu_ext.is_some()
+                        && e < self.cfg.n_experts
+                    {
+                        let u_off = g_off + self.cfg.gate_u32_len;
+                        let d_off = u_off + self.cfg.up_u32_len;
+                        ext_ae[idx] = [g_off, u_off, d_off, entry[3]];
+                        ext_buckets[e].push(idx as u32);
+                        ext_g_off[e] = g_off;
+                        ext_pairs += 1;
                     } else {
                         fallback_ae[idx] = entry;
                         fallback_pairs += 1;
+                        if e < self.cfg.n_experts {
+                            overflow_buckets[e].push(idx as u32);
+                        }
                     }
                 }
             }
         }
 
-        if igpu_pairs == 0 {
-            return Ok((0, fallback_pairs));
+        let _guard = self.exec_lock.lock();
+        if prim_pairs > 0 {
+            self.dispatch_cold_batch_locked(
+                false,
+                batch_size,
+                norm_slice,
+                &prim_ae,
+                &prim_buckets,
+                &prim_g_off,
+                prim_pairs,
+                out,
+            )?;
+        }
+        if ext_pairs > 0 {
+            self.dispatch_cold_batch_locked(
+                true,
+                batch_size,
+                norm_slice,
+                &ext_ae,
+                &ext_buckets,
+                &ext_g_off,
+                ext_pairs,
+                out,
+            )?;
+        }
+        let uma_pairs = prim_pairs + ext_pairs;
+
+        let mut staged_pairs = 0u64;
+        if fallback_pairs > 0 && self.staging_slots > 0 {
+            if let Some(base_ptr) = self.arena.mapped_ptr {
+                let unique_overflow: Vec<usize> = overflow_buckets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(e, list)| if !list.is_empty() { Some(e) } else { None })
+                    .collect();
+                let stride = self.arena.slot_size_bytes;
+                for wave in unique_overflow.chunks(self.staging_slots) {
+                    let mut reqs: Vec<(usize, *mut u8, usize)> = Vec::with_capacity(wave.len());
+                    for (s, &e) in wave.iter().enumerate() {
+                        let slot_idx = self.resident_slot_cap + s;
+                        let dst = unsafe { base_ptr.add(slot_idx * stride) };
+                        reqs.push((e, dst, stride));
+                    }
+                    let ok_mask = fill_staging(&reqs);
+                    let mut wave_ae = vec![[SLOT_OFFLOAD_SENTINEL; 4]; total_pairs];
+                    let mut wave_buckets: Vec<Vec<u32>> = vec![Vec::new(); self.cfg.n_experts];
+                    let mut wave_g_off: Vec<u32> = vec![SLOT_OFFLOAD_SENTINEL; self.cfg.n_experts];
+                    let mut wave_pairs = 0u64;
+                    for (s, &e) in wave.iter().enumerate() {
+                        if !ok_mask.get(s).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let slot_idx = self.resident_slot_cap + s;
+                        let g_off = ((slot_idx * stride) / 4) as u32;
+                        let u_off = g_off + self.cfg.gate_u32_len;
+                        let d_off = u_off + self.cfg.up_u32_len;
+                        wave_g_off[e] = g_off;
+                        for &pair_idx in &overflow_buckets[e] {
+                            let idx = pair_idx as usize;
+                            let entry = fallback_ae[idx];
+                            wave_ae[idx] = [g_off, u_off, d_off, entry[3]];
+                            wave_buckets[e].push(pair_idx);
+                            fallback_ae[idx] = [0u32; 4];
+                            wave_pairs += 1;
+                        }
+                    }
+                    if wave_pairs > 0 {
+                        self.dispatch_cold_batch_locked(
+                            false,
+                            batch_size,
+                            norm_slice,
+                            &wave_ae,
+                            &wave_buckets,
+                            &wave_g_off,
+                            wave_pairs,
+                            out,
+                        )?;
+                        staged_pairs += wave_pairs;
+                        fallback_pairs = fallback_pairs.saturating_sub(wave_pairs);
+                    }
+                }
+            }
         }
 
+        Ok((uma_pairs, staged_pairs, fallback_pairs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_cold_batch_locked(
+        &self,
+        use_ext: bool,
+        batch_size: usize,
+        norm_slice: &[f32],
+        igpu_ae: &[[u32; 4]],
+        buckets: &[Vec<u32>],
+        bucket_g_off: &[u32],
+        igpu_pairs: u64,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let (ds_gu, ds_down, ds_grp_gu, ds_grp_down) = if use_ext {
+            (
+                self.ds_moe_gu_ext
+                    .ok_or("igpu ds_moe_gu_ext not initialized")?,
+                self.ds_moe_down_ext
+                    .ok_or("igpu ds_moe_down_ext not initialized")?,
+                self.ds_moe_grp_gu_ext
+                    .ok_or("igpu ds_moe_grp_gu_ext not initialized")?,
+                self.ds_moe_grp_down_ext
+                    .ok_or("igpu ds_moe_grp_down_ext not initialized")?,
+            )
+        } else {
+            (
+                self.ds_moe_gu,
+                self.ds_moe_down,
+                self.ds_moe_grp_gu,
+                self.ds_moe_grp_down,
+            )
+        };
+        let top_k = self.cfg.top_k;
+        let total_pairs = batch_size * top_k;
         // Use Grouped TILE_M=8 GEMM whenever batch_size >= 4 so each cold expert's weights
         // are read ONCE from DDR5 across up to 8 tokens (3-4x faster prefill for coding harnesses).
         let use_grouped = batch_size >= 4
@@ -1112,7 +1682,6 @@ impl IgpuUmaColdMoePipeline {
             }
         }
 
-        let _guard = self.exec_lock.lock();
         let d = self.cfg.d_model;
         let n_ff = self.cfg.n_ff_exp;
         let d_padded = d.div_ceil(128) * 128;
@@ -1242,7 +1811,7 @@ impl IgpuUmaColdMoePipeline {
                     vk::PipelineBindPoint::COMPUTE,
                     self.moe_grp_gu_pipe_layout,
                     0,
-                    &[self.ds_moe_grp_gu],
+                    &[ds_grp_gu],
                     &[],
                 );
                 dev.cmd_push_constants(
@@ -1260,7 +1829,7 @@ impl IgpuUmaColdMoePipeline {
                     vk::PipelineBindPoint::COMPUTE,
                     self.moe_gu_pipe_layout,
                     0,
-                    &[self.ds_moe_gu],
+                    &[ds_gu],
                     &[],
                 );
                 dev.cmd_push_constants(
@@ -1389,7 +1958,7 @@ impl IgpuUmaColdMoePipeline {
                     vk::PipelineBindPoint::COMPUTE,
                     self.moe_grp_down_pipe_layout,
                     0,
-                    &[self.ds_moe_grp_down],
+                    &[ds_grp_down],
                     &[],
                 );
                 dev.cmd_push_constants(
@@ -1445,7 +2014,7 @@ impl IgpuUmaColdMoePipeline {
                     vk::PipelineBindPoint::COMPUTE,
                     self.moe_down_pipe_layout,
                     0,
-                    &[self.ds_moe_down],
+                    &[ds_down],
                     &[],
                 );
                 dev.cmd_push_constants(
@@ -1479,7 +2048,7 @@ impl IgpuUmaColdMoePipeline {
             }
         }
 
-        Ok((igpu_pairs, fallback_pairs))
+        Ok(())
     }
 }
 

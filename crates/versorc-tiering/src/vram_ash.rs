@@ -803,6 +803,23 @@ impl GpuDeviceContext {
         Ok((buffer, memory))
     }
 
+    /// Returns total host-visible non-device-local (GTT / system RAM) heap bytes reported by Vulkan,
+    /// useful for extending iGPU UMA cold-expert pools beyond the primary DEVICE_LOCAL heap.
+    pub fn host_visible_gtt_heap_bytes(&self) -> u64 {
+        let props = &self.memory_properties;
+        let mut best = 0u64;
+        for heap in props
+            .memory_heaps
+            .iter()
+            .take(props.memory_heap_count as usize)
+        {
+            if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                best = best.max(heap.size);
+            }
+        }
+        best
+    }
+
     /// Creates a high-precision Vulkan Timeline Semaphore for lock-free multi-atractor synchronization.
     pub fn create_timeline_semaphore(&self, initial_value: u64) -> Result<vk::Semaphore, String> {
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
@@ -1308,6 +1325,10 @@ pub struct VramHotExpertArena {
     pub capacity_bytes: usize,
     pub slot_size_bytes: usize,
     pub total_slots: usize,
+    /// Number of leading slots using `slot_size_bytes` (equals `total_slots` for uniform arenas).
+    pub tier_a_slots: usize,
+    /// Byte stride of trailing slots `tier_a_slots..total_slots` (for compact mixed-codec arenas).
+    pub tier_b_slot_size_bytes: usize,
 }
 
 unsafe impl Send for VramHotExpertArena {}
@@ -1320,7 +1341,21 @@ impl VramHotExpertArena {
         slot_size_bytes: usize,
     ) -> Result<Self, String> {
         let total_slots = capacity_bytes / slot_size_bytes;
-        let actual_cap = total_slots * slot_size_bytes;
+        Self::new_two_tier(device, total_slots, slot_size_bytes, 0, slot_size_bytes)
+    }
+
+    /// Allocates a contiguous VRAM arena holding `tier_a_slots` slots of `tier_a_slot_size` bytes
+    /// followed by `tier_b_slots` compact slots of `tier_b_slot_size` bytes (e.g. `Clifford4` + `E8`).
+    pub fn new_two_tier(
+        device: Arc<GpuDeviceContext>,
+        tier_a_slots: usize,
+        tier_a_slot_size: usize,
+        tier_b_slots: usize,
+        tier_b_slot_size: usize,
+    ) -> Result<Self, String> {
+        let total_slots = tier_a_slots + tier_b_slots;
+        let actual_cap = tier_a_slots * tier_a_slot_size + tier_b_slots * tier_b_slot_size;
+        let max_slot_bytes = tier_a_slot_size.max(tier_b_slot_size).max(256);
 
         // For large arenas (> 512 MB), allocate directly in pure DEVICE_LOCAL GDDR6 VRAM
         // using staging DMA transfers so that we preserve the 214 MB PCIe BAR1 host-visible
@@ -1360,9 +1395,9 @@ impl VramHotExpertArena {
                         )
                     })?;
 
-                // Staging buffer of 1 slot size for DMA transfers
+                // Staging buffer of max slot size for DMA transfers
                 let (s_buf, s_mem, s_ptr_opt) =
-                    device.allocate_host_visible_staging_buffer(slot_size_bytes as u64)?;
+                    device.allocate_host_visible_staging_buffer(max_slot_bytes as u64)?;
                 let s_ptr = s_ptr_opt.ok_or_else(|| "Failed to map staging buffer".to_string())?;
 
                 let pool_info = vk::CommandPoolCreateInfo::default()
@@ -1419,9 +1454,32 @@ impl VramHotExpertArena {
             transfer_lock: parking_lot::Mutex::new(()),
             device,
             capacity_bytes: actual_cap,
-            slot_size_bytes,
+            slot_size_bytes: tier_a_slot_size,
             total_slots,
+            tier_a_slots,
+            tier_b_slot_size_bytes: tier_b_slot_size,
         })
+    }
+
+    /// Exact byte offset of `slot_idx` inside `self.buffer`.
+    #[inline]
+    pub fn slot_byte_offset(&self, slot_idx: usize) -> usize {
+        if slot_idx < self.tier_a_slots {
+            slot_idx * self.slot_size_bytes
+        } else {
+            self.tier_a_slots * self.slot_size_bytes
+                + (slot_idx - self.tier_a_slots) * self.tier_b_slot_size_bytes
+        }
+    }
+
+    /// Byte capacity of `slot_idx`.
+    #[inline]
+    pub fn slot_capacity(&self, slot_idx: usize) -> usize {
+        if slot_idx < self.tier_a_slots {
+            self.slot_size_bytes
+        } else {
+            self.tier_b_slot_size_bytes
+        }
     }
 
     pub fn write_slot(&self, slot_idx: usize, data: &[u8]) -> Result<(), String> {
@@ -1431,16 +1489,19 @@ impl VramHotExpertArena {
                 slot_idx, self.total_slots
             ));
         }
-        if data.len() > self.slot_size_bytes {
+        let slot_cap = self.slot_capacity(slot_idx);
+        if data.len() > slot_cap {
             return Err(format!(
-                "data len {} exceeds slot size {}",
+                "data len {} exceeds slot {} capacity {}",
                 data.len(),
-                self.slot_size_bytes
+                slot_idx,
+                slot_cap
             ));
         }
+        let dst_off = self.slot_byte_offset(slot_idx);
         if let Some(ptr) = self.mapped_ptr {
             unsafe {
-                let dst = ptr.add(slot_idx * self.slot_size_bytes);
+                let dst = ptr.add(dst_off);
                 std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             }
             Ok(())
@@ -1469,7 +1530,7 @@ impl VramHotExpertArena {
 
                 let copy_region = vk::BufferCopy::default()
                     .src_offset(0)
-                    .dst_offset((slot_idx * self.slot_size_bytes) as u64)
+                    .dst_offset(dst_off as u64)
                     .size(data.len() as u64);
 
                 self.device
@@ -1498,16 +1559,19 @@ impl VramHotExpertArena {
                 slot_idx, self.total_slots
             ));
         }
-        if out.len() > self.slot_size_bytes {
+        let slot_cap = self.slot_capacity(slot_idx);
+        if out.len() > slot_cap {
             return Err(format!(
-                "out len {} exceeds slot size {}",
+                "out len {} exceeds slot {} capacity {}",
                 out.len(),
-                self.slot_size_bytes
+                slot_idx,
+                slot_cap
             ));
         }
+        let src_off = self.slot_byte_offset(slot_idx);
         if let Some(ptr) = self.mapped_ptr {
             unsafe {
-                let src = ptr.add(slot_idx * self.slot_size_bytes);
+                let src = ptr.add(src_off);
                 std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len());
             }
             Ok(())
@@ -1533,7 +1597,7 @@ impl VramHotExpertArena {
                     .map_err(|e| format!("begin staging cmd buffer failed: {}", e))?;
 
                 let copy_region = vk::BufferCopy::default()
-                    .src_offset((slot_idx * self.slot_size_bytes) as u64)
+                    .src_offset(src_off as u64)
                     .dst_offset(0)
                     .size(out.len() as u64);
 
