@@ -1,16 +1,27 @@
 [build-system]
-requires = ["maturin>=1.5,<2.0"]
+requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
 name = "versorc-py"
 version = "0.0.1"
-description = "Python bindings for the VersorC INT4 inference runtime"
+description = "Native PyO3 bindings for the VersorC multi-tier Vulkan 1.3 MoE inference engine."
+readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
-classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: 3"]
+keywords = ["moe", "llm", "inference", "vulkan", "clifford", "e8", "rust"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 
 [tool.maturin]
+manifest-path = "Cargo.toml"
 module-name = "versorc_py"
-# The crate is a workspace member; build it from the repo root with:
-#   maturin develop --manifest-path crates/versorc-py/Cargo.toml
-features = []
+features = ["moe"]
+bindings = "pyo3"

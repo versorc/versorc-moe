@@ -22,7 +22,7 @@ use versorc_cli::serve::{
     format_chat_prompt, load_configured_backend_with_dram_and_ctx, ChatMessage, InferenceBackend,
 };
 use versorc_runtime::sampler::SamplingParams;
-use versorc_runtime::tokenizer::VersorCTokenizer;
+use versorc_runtime::tokenizer::{Utf8StreamDecoder, VersorCTokenizer};
 use versorc_runtime::DeviceTarget;
 
 /// Fixed RNG input used by the deterministic sampler path. The engine's sampler
@@ -48,10 +48,17 @@ pub struct VrcEngine {
 #[pymethods]
 impl VrcEngine {
     /// Load a `.vrc` container (Dense INT4 or MoE v6 autonomous) or `.gguf`.
-    /// `gguf_path` optionally supplies a companion GGUF carrying tokenizer/norms.
+    /// Defaults to automatic multi-tier GPU execution (`device="auto"`), `kv_cache="q8"`,
+    /// and `ctx_size=4096`. `gguf_path` optionally supplies a companion GGUF.
     #[new]
-    #[pyo3(signature = (model_path, device = "cpu", gguf_path = None))]
-    fn new(model_path: &str, device: &str, gguf_path: Option<&str>) -> PyResult<Self> {
+    #[pyo3(signature = (model_path, device = "auto", gguf_path = None, ctx_size = 4096, kv_cache = "q8"))]
+    fn new(
+        model_path: &str,
+        device: &str,
+        gguf_path: Option<&str>,
+        ctx_size: usize,
+        kv_cache: &str,
+    ) -> PyResult<Self> {
         if !std::path::Path::new(model_path).exists() {
             return Err(PyFileNotFoundError::new_err(format!(
                 "model not found: {}",
@@ -59,13 +66,28 @@ impl VrcEngine {
             )));
         }
         let target = DeviceTarget::from_str(device).map_err(PyValueError::new_err)?;
+        let kv_norm = kv_cache.trim().to_ascii_lowercase();
+        match kv_norm.as_str() {
+            "q8" | "q8_0" | "f16" | "fp16" | "turboquant" | "tq" | "tq4" => {
+                std::env::set_var("VERSORC_KV_CACHE", &kv_norm);
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported kv_cache '{}' (expected 'q8', 'f16', or 'turboquant')",
+                    other
+                )));
+            }
+        }
+        if ctx_size < 128 {
+            return Err(PyValueError::new_err("ctx_size must be >= 128"));
+        }
 
         let (backend, tokenizer, model_name) = load_configured_backend_with_dram_and_ctx(
             Some(model_path),
             gguf_path,
             None,
             None,
-            8192,
+            ctx_size,
         )
         .map_err(PyRuntimeError::new_err)?;
 
@@ -110,12 +132,13 @@ impl VrcEngine {
 
     /// Chat completion. Accepts OpenAI-style messages:
     /// `[{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]`.
-    #[pyo3(signature = (messages, max_tokens = 256, temperature = 0.7))]
+    #[pyo3(signature = (messages, max_tokens = 256, temperature = 0.7, no_think = false))]
     fn chat(
         &mut self,
         messages: Vec<HashMap<String, String>>,
         max_tokens: usize,
         temperature: f32,
+        no_think: bool,
     ) -> PyResult<String> {
         if messages.is_empty() {
             return Err(PyValueError::new_err("messages is empty"));
@@ -146,7 +169,13 @@ impl VrcEngine {
         if !saw_user {
             return Err(PyValueError::new_err("messages contain no user turn"));
         }
-        let prompt = format_chat_prompt(&self.tokenizer, &self.model_name, &chat_msgs, None);
+        let mut prompt = format_chat_prompt(&self.tokenizer, &self.model_name, &chat_msgs, None);
+        if no_think
+            && self.model_name.to_ascii_lowercase().contains("qwen3")
+            && !prompt.ends_with("</think>\n\n")
+        {
+            prompt.push_str("<think>\n\n</think>\n\n");
+        }
         self.run(&prompt, max_tokens, temperature, 0.9)
             .map_err(PyRuntimeError::new_err)
     }
@@ -205,6 +234,9 @@ impl VrcEngine {
             d.set_item("hits_dram_warm", tel.hits_dram_warm)?;
             d.set_item("hits_zram_cool", tel.hits_zram_cool)?;
             d.set_item("hits_nvme_cold", tel.hits_nvme_cold)?;
+            if let Some(hw) = self.backend.silicon_strata_summary() {
+                d.set_item("strata_summary", hw)?;
+            }
         }
 
         d.set_item("n_experts", self.config.n_experts)?;
@@ -254,6 +286,7 @@ impl VrcEngine {
 
         let mut curr = *prompt_tokens.last().expect("checked non-empty");
         let mut out = String::with_capacity(max_tokens * 4);
+        let mut utf8_dec = Utf8StreamDecoder::new();
         let mut emitted = 0usize;
         let t0 = Instant::now();
 
@@ -261,20 +294,22 @@ impl VrcEngine {
             let next =
                 self.backend
                     .step_generate(curr, start_pos + step, &params, DETERMINISTIC_RNG)?;
-            let piece = self.tokenizer.decode(&[next]);
+            let raw_piece = self.tokenizer.decode(&[next]);
             let eos = self.tokenizer.eos_id.map(|e| e == next).unwrap_or(false)
-                || piece.contains("<|im_end|>")
-                || piece.contains("<|endoftext|>")
-                || piece.contains("<|end_of_text|>")
-                || piece.contains("<|start_of_role|>")
-                || piece.contains("<|eot_id|>");
+                || raw_piece.contains("<|im_end|>")
+                || raw_piece.contains("<|endoftext|>")
+                || raw_piece.contains("<|end_of_text|>")
+                || raw_piece.contains("<|start_of_role|>")
+                || raw_piece.contains("<|eot_id|>");
             if eos {
                 break;
             }
+            let piece = utf8_dec.push_token(&self.tokenizer, next);
             out.push_str(&piece);
             emitted += 1;
             curr = next;
         }
+        out.push_str(&utf8_dec.flush_lossy());
 
         self.last_seconds = t0.elapsed().as_secs_f64();
         self.last_tokens = emitted;
