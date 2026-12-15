@@ -1,6 +1,6 @@
 # Silicon Roofline & Coding-Harness KPI Specification (Audit 25)
 
-This document defines the exact physical equations, hardware measurement sources, and zero-mock instrumentation protocol behind `versorc-audit silicon-roofline` (`crates/versorc-audit/src/audit_25_silicon_roofline.rs`).
+This document defines the exact physical equations, hardware measurement sources, and hardware-telemetry instrumentation protocol behind `versorc-audit silicon-roofline` (`crates/versorc-audit/src/audit_25_silicon_roofline.rs`).
 
 ---
 

@@ -2,7 +2,7 @@
 // VERSORC-AUDIT: AUDIT 24 - INDUSTRIAL INFERENCE, LATENCY & COHERENCE BENCHMARK
 // License: Apache-2.0
 //
-// Zero-Mock 7-Gate End-to-End Evaluation Over Real OpenAI HTTP/SSE Wire Protocol:
+// End-to-End 7-Gate Evaluation Over Real OpenAI HTTP/SSE Wire Protocol:
 //   Gate 1: MLPerf/vLLM Context & 21-Tool Scaling (TTFT, Prefill/Decode tok/s, ITL p50/p95/p99)
 //   Gate 2: Multi-Turn KV-Cache Survival Across Interleaved Auxiliary Requests (APC/Radix)
 //   Gate 3: BFCL-Style 21-Tool Precision, Recall, Multilingual Compliance & UTF-8 Integrity

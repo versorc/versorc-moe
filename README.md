@@ -43,10 +43,10 @@ cargo build --release --bin versorc-moe --bin versorc-audit
 # 30.5B MoE Dual-GPU Strata chat (18.7-31.1 tok/s on 6 GB GPU + 16 GB RAM, 10.24 GiB .vrc)
 ./target/release/versorc-moe run qwen3-30b --no-think
 
-# Launch full-screen 64B-aligned DOP Terminal UI or 1-command 64K agent server (Hermes / Claude Code / OpenCode)
+# Launch full-screen 64B-aligned DOP Terminal UI or 1-command 64K Hermes Agent session (auto-releases VRAM on exit)
 ./target/release/versorc-moe run olmoe-7b --tui
-./target/release/versorc-moe run granite-3b --hermes   # 100% VRAM + real 65,536-token TurboQuant64 KV (~2.9 GiB VRAM)
-./target/release/versorc-moe run qwen3-30b --hermes    # 30.5B MoE + real 65,536-token TurboQuant64 KV (~5.1 GiB VRAM)
+./target/release/versorc-moe run granite-3b --hermes --launch   # 100% VRAM + 65,536-token KV (~2.9 GiB VRAM)
+./target/release/versorc-moe run qwen3-30b --hermes --launch    # 30.5B MoE + 65,536-token KV (~5.1 GiB VRAM)
 
 # Or pull & auto-compile any third-party Hugging Face GGUF
 ./target/release/versorc-moe pull hf:<owner>/<repo>/<model.gguf> --prune-gguf
@@ -66,19 +66,17 @@ export VERSORC_MODELS_PATH=/mnt/nvme/versorc-models
 ## Using with Coding Harnesses & Python
 
 ### Coding Harnesses (`Hermes Agent`, `Claude Code`, `OpenCode`, `Cline`, `Aider`, `Continue`)
-Use `--hermes` (alias `--agent`) to launch with a real **65,536-token `TurboQuant64` (`4.50 bpw`) KV cache** and automatic context-window advertisement on `/v1/models`, `/props`, and `/api/show`:
+Use `--hermes --launch` for a **single-command managed Hermes Agent session**: VersorC downloads the `.vrc v6` model if needed, boots a real **65,536-token `TurboQuant64` (`4.50 bpw`)** server in the background, configures Hermes automatically, launches Hermes in your terminal, and **stops the server and releases 100% of GPU VRAM on exit**:
 
 ```bash
-# Terminal 1: Start 64K local agent server (auto-downloads .vrc v6 from Hugging Face if missing)
-./target/release/versorc-moe run granite-3b --hermes    # 163-199 tok/s, 2.9 GiB VRAM
+# Single-command managed Hermes session (download + 64K server + auto-config + clean VRAM exit)
+./target/release/versorc-moe run granite-3b --hermes --launch    # 163-199 tok/s, 2.9 GiB VRAM
 # or for the 30.5B MoE:
-./target/release/versorc-moe run qwen3-30b --hermes     # 27-28 tok/s, 5.1 GiB VRAM + iGPU UMA/GTT
+./target/release/versorc-moe run qwen3-30b --hermes --launch     # 27-28 tok/s, 5.1 GiB VRAM + iGPU UMA/GTT
 
-# Terminal 2: Connect Hermes Agent
-hermes config set model.provider custom
-hermes config set model.base_url http://localhost:11434/v1
-hermes config set model.default granite-3.1-3b-clifford4-dp4a   # or qwen3-30b-a3b-mixed-c4-e8
-hermes
+# Or run the 64K server standalone and auto-connect Hermes from another terminal:
+./target/release/versorc-moe run qwen3-30b --hermes
+./target/release/versorc-moe harness connect hermes --port 11434
 
 # Verify all 5 wire protocols live (OpenAI, Anthropic, Ollama, KV prefix cache, tool calls)
 ./target/release/versorc-moe harness verify --port 11434
@@ -107,8 +105,8 @@ import versorc_py
 engine = versorc_py.VrcEngine(
     "models/qwen3-30b-a3b-mixed-c4-e8.vrc",
     device="auto",   # Multi-tier Vulkan 1.3 (dGPU VRAM + iGPU UMA/GTT + DDR5 + NVMe)
-    ctx_size=4096,
-    kv_cache="q8",
+    ctx_size=4096,   # or 65536 (auto-selects TurboQuant64 KV cache)
+    kv_cache="auto",
 )
 print(engine.chat([{"role": "user", "content": "Hello!"}], max_tokens=128, no_think=True))
 print(engine.get_metrics())
@@ -118,7 +116,7 @@ print(engine.get_metrics())
 
 ## Empirical Silicon Benchmarks
 
-All measurements below were collected on physical consumer laptop silicon with **zero mock data** using `versorc-audit silicon-roofline` (`VkQueryPool` hardware GPU timestamps, NVML/DRM power & clock sensors, `/proc/self/stat` fault counters, and `/proc/diskstats`):
+All measurements below were collected directly on physical consumer laptop silicon using `versorc-audit silicon-roofline` (`VkQueryPool` hardware GPU timestamps, NVML/DRM power & clock sensors, `/proc/self/stat` fault counters, and `/proc/diskstats`):
 
 - **Test Platform:** AMD Ryzen 7 6800H (8C/16T AVX2) · NVIDIA GeForce RTX 4050 Laptop (6 GB GDDR6, `192 GB/s` peak) · AMD Radeon 680M iGPU (RADV REMBRANDT, `48 GB/s` DDR5 UMA + GTT) · 16 GB DDR5 · NVMe Gen4 SSD · Ubuntu Linux · Vulkan 1.3
 
@@ -130,6 +128,8 @@ All measurements below were collected on physical consumer laptop silicon with *
 | **OLMoE-1B-7B** *(Mixed `C4+E8` Full VRAM)* | `6.9B / 1.3B` | `3.2 GB` | `Q8` (`4096`) | **`648.3`** | **`164.9–174.0`** | **`54.2%`** (`2.78 GB` VRAM) | — | **`4.9%`** | **`0`** | **`239.5 ms`** |
 | **OLMoE-1B-7B** *(Long Context in 6 GB)* | `6.9B / 1.3B` | `3.6 GB` | `Q8` (`16384`) | `371–392` | **`153.3`** | `1024/1024` VRAM | — | `< 8%` | **`0`** | — |
 | **Qwen3-30B-A3B** *(Dual-GPU Strata `C4+E8`)* | **`30.5B / 3.3B`** | **`10.4 GiB`** | `Q8` (`4096`) | **`163.2`** | **`29.3–31.6`** | **`89.2 GB/s`** (`46.5%`) | **`27.3 GB/s`** (`56.8%`) | **`33.0%`** | **`0`** (`1.36 GB` RSS) | **`1,160 ms`** |
+| **Granite-3.1-3B-A800M** *(`--hermes` 64K Agent)* | `3.3B / 800M` | `1.8 GB` | `TQ64` (`65536`) | `171` *(17.4K)* | **`163.0–198.9`** | `2.91 GiB` VRAM | — | — | **`0`** | **`0.73 s`** *(Turn 2 KV hit)* |
+| **Qwen3-30B-A3B** *(`--hermes` 64K Agent)* | **`30.5B / 3.3B`** | **`10.4 GiB`** | `TQ64` (`65536`) | `55–72` *(4.8K–11.9K)* | **`27.0–28.3`** *(10.7–11.9 @ 13.7K)* | `5.12 GiB` VRAM | `4,864` UMA+GTT | — | **`0`** *(183 DDR5)* | **`2.77 s`** (`99.3%` KV hit) |
 
 ### Highlights from `Qwen3-30B-A3B` (`30.5B` on 6 GB VRAM + 16 GB RAM)
 - **Two-Tier Mixed VRAM Packing (`Tier 0`):** RTX 4050 holds **`2,006 / 6,144`** experts (`1,280` `Clifford4-DP4A` + `726` `E8-DP4A` in `3,978.8 MB`, `32.6%`) plus dense attention, LM head, and `Q8` KV-cache (`4096` ctx) at full `2,640 MHz` boost (`89.2 GB/s`).

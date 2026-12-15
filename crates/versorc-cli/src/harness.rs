@@ -64,7 +64,7 @@ fn http_request(
     Ok((status, resp_body.to_string()))
 }
 
-fn detect_live_model(port: u16) -> Option<String> {
+pub fn detect_live_model(port: u16) -> Option<String> {
     let (status, body) = http_request(port, "GET", "/v1/models", None).ok()?;
     if status != 200 {
         return None;
@@ -81,10 +81,55 @@ fn detect_live_model(port: u16) -> Option<String> {
 fn print_harness_usage() {
     println!("Usage: versorc-moe harness <subcommand> [options]\n");
     println!("Subcommands:");
-    println!("  list                                   List supported external coding harnesses & protocols");
-    println!("  config <target> [--port N] [--model M] Print ready-to-use drop-in configuration");
-    println!("                                         Targets: claude-code, opencode, hermes, cline, aider, continue");
-    println!("  verify [--port N] [--model M]          Run live 5-protocol harness verification against server\n");
+    println!("  list                                           List supported external coding harnesses & protocols");
+    println!("  connect hermes [--port N] [--model M] [--launch]");
+    println!("                                                 Configure Hermes Agent automatically for the active server");
+    println!("  config <target> [--port N] [--model M]         Print ready-to-use drop-in configuration");
+    println!("                                                 Targets: claude-code, opencode, hermes, cline, aider, continue");
+    println!("  verify [--port N] [--model M]                  Run live 5-protocol harness verification against server\n");
+}
+
+/// Checks whether the `hermes` CLI binary is available on `PATH`.
+pub fn hermes_cli_available() -> bool {
+    std::process::Command::new("hermes")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Configures Hermes Agent via its official `hermes config set` CLI to target a local VersorC server.
+pub fn configure_hermes(port: u16, model: &str) -> Result<(), String> {
+    if !hermes_cli_available() {
+        return Err(
+            "Hermes CLI ('hermes') was not found on PATH. Install Hermes Agent first, or run `versorc-moe harness config hermes` for manual config."
+                .to_string(),
+        );
+    }
+    let base_v1 = format!("http://127.0.0.1:{}/v1", port);
+    let pairs = [
+        ("model.provider", "custom"),
+        ("model.base_url", base_v1.as_str()),
+        ("model.default", model),
+    ];
+    for (k, v) in pairs {
+        let out = std::process::Command::new("hermes")
+            .args(["config", "set", k, v])
+            .output()
+            .map_err(|e| format!("Failed to invoke `hermes config set {}`: {}", k, e))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "`hermes config set {} {}` failed ({}): {}",
+                k,
+                v,
+                out.status,
+                stderr.trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn print_harness_list() {
@@ -172,17 +217,15 @@ fn print_harness_config(target: &str, port: u16, model: &str) -> Result<(), Stri
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         }
         "hermes" => {
-            println!("# Hermes Agent (`~/.hermes/config.yaml` or env override)");
-            println!("model:");
-            println!("  default: \"{}\"", model);
-            println!("  provider: \"custom\"");
-            println!("  base_url: \"{}\"", base_v1);
-            println!("  api_key: \"versorc-local\"");
-            println!("\n# Or one-line CLI launch:");
-            println!(
-                "OPENAI_BASE_URL=\"{}\" OPENAI_API_KEY=\"versorc-local\" hermes --model \"{}\"",
-                base_v1, model
-            );
+            println!("# Hermes Agent — Automatic 1-Command Setup (Recommended)");
+            println!("versorc-moe run granite-3b --hermes --launch");
+            println!("# Or connect Hermes to an already running VersorC server:");
+            println!("versorc-moe harness connect hermes --port {}", port);
+            println!("\n# Manual Hermes CLI commands:");
+            println!("hermes config set model.provider custom");
+            println!("hermes config set model.base_url {}", base_v1);
+            println!("hermes config set model.default {}", model);
+            println!("hermes");
         }
         "cline" | "roo" | "roo-code" => {
             println!("# Cline / Roo Code Provider Settings");
@@ -485,6 +528,7 @@ pub fn handle_harness(args: &[String]) -> Result<(), String> {
 
     let mut port: u16 = 11434;
     let mut model_override: Option<String> = None;
+    let mut launch_after = false;
     let mut i = 1usize;
     let mut positional: Vec<&str> = Vec::new();
     while i < args.len() {
@@ -503,6 +547,9 @@ pub fn handle_harness(args: &[String]) -> Result<(), String> {
                     continue;
                 }
             }
+            "--launch" => {
+                launch_after = true;
+            }
             other => positional.push(other),
         }
         i += 1;
@@ -511,6 +558,37 @@ pub fn handle_harness(args: &[String]) -> Result<(), String> {
     match args[0].as_str() {
         "list" => {
             print_harness_list();
+            Ok(())
+        }
+        "connect" | "setup" => {
+            let target = positional.first().copied().unwrap_or("hermes");
+            if !target.eq_ignore_ascii_case("hermes") {
+                return Err(format!(
+                    "Automatic connect currently supports 'hermes'. For '{}', run: versorc-moe harness config {} --port {}",
+                    target, target, port
+                ));
+            }
+            let model = model_override
+                .or_else(|| detect_live_model(port))
+                .unwrap_or_else(|| "granite-3.1-3b-clifford4-dp4a".to_string());
+            configure_hermes(port, &model)?;
+            println!(
+                "\x1b[32m[HARNESS] Hermes Agent configured -> http://127.0.0.1:{}/v1 (model: {})\x1b[0m",
+                port, model
+            );
+            if launch_after {
+                let status = std::process::Command::new("hermes")
+                    .stdin(std::process::Stdio::inherit())
+                    .stdout(std::process::Stdio::inherit())
+                    .stderr(std::process::Stdio::inherit())
+                    .status()
+                    .map_err(|e| format!("Failed to launch `hermes`: {}", e))?;
+                if !status.success() {
+                    return Err(format!("`hermes` exited with status {}", status));
+                }
+            } else {
+                println!("Run `hermes` to start your local agent session.");
+            }
             Ok(())
         }
         "config" => {

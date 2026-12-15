@@ -48,10 +48,10 @@ pub struct VrcEngine {
 #[pymethods]
 impl VrcEngine {
     /// Load a `.vrc` container (Dense INT4 or MoE v6 autonomous) or `.gguf`.
-    /// Defaults to automatic multi-tier GPU execution (`device="auto"`), `kv_cache="q8"`,
-    /// and `ctx_size=4096`. `gguf_path` optionally supplies a companion GGUF.
+    /// Defaults to automatic multi-tier GPU execution (`device="auto"`), `ctx_size=4096`,
+    /// and `kv_cache="auto"` (`"q8"` below 16K, `"turboquant"` at `>= 16384` tokens).
     #[new]
-    #[pyo3(signature = (model_path, device = "auto", gguf_path = None, ctx_size = 4096, kv_cache = "q8"))]
+    #[pyo3(signature = (model_path, device = "auto", gguf_path = None, ctx_size = 4096, kv_cache = "auto"))]
     fn new(
         model_path: &str,
         device: &str,
@@ -65,22 +65,30 @@ impl VrcEngine {
                 model_path
             )));
         }
-        let target = DeviceTarget::from_str(device).map_err(PyValueError::new_err)?;
-        let kv_norm = kv_cache.trim().to_ascii_lowercase();
-        match kv_norm.as_str() {
-            "q8" | "q8_0" | "f16" | "fp16" | "turboquant" | "tq" | "tq4" => {
-                std::env::set_var("VERSORC_KV_CACHE", &kv_norm);
-            }
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "unsupported kv_cache '{}' (expected 'q8', 'f16', or 'turboquant')",
-                    other
-                )));
-            }
-        }
         if ctx_size < 128 {
             return Err(PyValueError::new_err("ctx_size must be >= 128"));
         }
+        let target = DeviceTarget::from_str(device).map_err(PyValueError::new_err)?;
+        let kv_norm = kv_cache.trim().to_ascii_lowercase();
+        let resolved_kv = match kv_norm.as_str() {
+            "auto" | "" => {
+                if ctx_size >= 16_384 {
+                    "turboquant"
+                } else {
+                    "q8"
+                }
+            }
+            "q8" | "q8_0" => "q8",
+            "f16" | "fp16" => "f16",
+            "turboquant" | "tq" | "tq4" => "turboquant",
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unsupported kv_cache '{}' (expected 'auto', 'q8', 'f16', or 'turboquant')",
+                    other
+                )));
+            }
+        };
+        std::env::set_var("VERSORC_KV_CACHE", resolved_kv);
 
         let (backend, tokenizer, model_name) = load_configured_backend_with_dram_and_ctx(
             Some(model_path),

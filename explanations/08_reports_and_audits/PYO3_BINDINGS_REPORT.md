@@ -44,7 +44,7 @@ Module-level: `__version__`, `SUPPORTED_DEVICES = ["cpu","igpu","dgpu","auto"]`.
 | `TransformerConfig` struct | `gguf_path` argument instead | `versorc-runtime` has no `TransformerConfig`; the transformer is assembled from GGUF metadata by the loader. Exposing a config struct would have meant inventing a second configuration path. |
 | tokio/async | synchronous | generation is already a blocking loop; async would add a runtime dependency without changing throughput. |
 
-## 3. Verified behaviour (real model, no mocks)
+## 3. Verified Live Execution Behaviour
 
 `models/Qwen2.5-Coder-1.5B-Instruct-fp16.vrc` (v4, 100 % INT4, 581 MB) + its GGUF companion:
 

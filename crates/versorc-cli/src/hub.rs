@@ -80,8 +80,8 @@ pub fn print_curated_registry() {
     println!("  versorc-moe pull hf:<owner>/<repo>/<file.gguf>");
     println!("  versorc-moe run  granite-1b");
     println!("  versorc-moe run  granite-3b");
-    println!("  versorc-moe run  granite-3b --hermes   # 1-command 64K agent server (Hermes/Claude/OpenCode)");
-    println!("  versorc-moe run  qwen3-30b --hermes    # 1-command 30B MoE 64K agent server");
+    println!("  versorc-moe run  granite-3b --hermes --launch  # 1-command download + 64K server + Hermes + auto-cleanup");
+    println!("  versorc-moe run  qwen3-30b --hermes --launch   # 30.5B MoE 64K server + Hermes + auto-cleanup");
     println!("  versorc-moe run  qwen3-30b --no-think");
     println!("  versorc-moe run  qwen3-30b --tui");
 }
@@ -466,6 +466,7 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
 
     let mut target_spec: Option<String> = None;
     let mut mode = "chat";
+    let mut launch_hermes = false;
     let mut prune_gguf = false;
     let mut forwarded: Vec<String> = Vec::new();
 
@@ -483,6 +484,10 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
             "--hermes" | "--agent" => {
                 mode = "serve";
                 forwarded.push("--hermes".to_string());
+                i += 1;
+            }
+            "--launch" => {
+                launch_hermes = true;
                 i += 1;
             }
             "--chat" => {
@@ -572,9 +577,160 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
             crate::dop_tui::handle_tui(&launch_args);
             Ok(())
         }
+        "serve" if launch_hermes => launch_managed_hermes_session(&launch_args),
         "serve" => crate::serve::handle_serve(&launch_args),
         _ => crate::chat::handle_chat(&launch_args),
     }
+}
+
+/// RAII process guard ensuring the managed background inference server is always terminated
+/// and GPU VRAM is released when the interactive Hermes session exits.
+struct ManagedServerGuard {
+    child: Option<std::process::Child>,
+}
+
+impl Drop for ManagedServerGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn server_health_ready(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let addr = format!("127.0.0.1:{}", port);
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(
+        &addr.parse().expect("valid loopback addr"),
+        std::time::Duration::from_millis(500),
+    ) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        port
+    );
+    if s.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    matches!(s.read(&mut buf), Ok(n) if n > 0 && String::from_utf8_lossy(&buf[..n]).contains("200 OK"))
+}
+
+fn launch_managed_hermes_session(serve_args: &[String]) -> Result<(), String> {
+    if !crate::harness::hermes_cli_available() {
+        return Err(
+            "Hermes CLI ('hermes') was not found on PATH. Install Hermes Agent first, or omit `--launch` to run the standalone 64K server."
+                .to_string(),
+        );
+    }
+
+    let port: u16 = serve_args
+        .iter()
+        .position(|a| a == "--port" || a == "-p")
+        .and_then(|idx| serve_args.get(idx + 1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(11434);
+
+    let log_dir = ModelResolver::user_models_dir()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join(format!("versorc-serve-{}.log", port));
+    let log_file = fs::File::create(&log_path)
+        .map_err(|e| format!("Failed to create server log {}: {}", log_path.display(), e))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| format!("Failed to clone server log handle: {}", e))?;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current versorc-moe binary: {}", e))?;
+
+    println!(
+        "\x1b[36m[VERSORC] Starting managed 64K TurboQuant64 server on http://127.0.0.1:{}...\x1b[0m",
+        port
+    );
+    println!("  Server log: {}", log_path.display());
+
+    let mut cmd = Command::new(exe);
+    cmd.arg("serve")
+        .args(serve_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err));
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn managed VersorC server: {}", e))?;
+    let mut guard = ManagedServerGuard { child: Some(child) };
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    let mut ready = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(ref mut ch) = guard.child {
+            if let Ok(Some(status)) = ch.try_wait() {
+                return Err(format!(
+                    "Managed VersorC server exited prematurely ({}). Check {}",
+                    status,
+                    log_path.display()
+                ));
+            }
+        }
+        if server_health_ready(port) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+    if !ready {
+        return Err(format!(
+            "Timed out waiting for VersorC server on port {}. Check {}",
+            port,
+            log_path.display()
+        ));
+    }
+
+    let model_id = crate::harness::detect_live_model(port)
+        .unwrap_or_else(|| "granite-3.1-3b-clifford4-dp4a".to_string());
+    crate::harness::configure_hermes(port, &model_id)?;
+
+    println!(
+        "\x1b[32m[VERSORC] Ready ({} @ 65,536 ctx). Launching Hermes Agent (GPU VRAM will release automatically on exit)...\x1b[0m\n",
+        model_id
+    );
+
+    let status = Command::new("hermes")
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to launch `hermes`: {}", e))?;
+
+    drop(guard);
+    println!("\n\x1b[36m[VERSORC] Server stopped cleanly; GPU VRAM released.\x1b[0m");
+    if !status.success() {
+        return Err(format!("Hermes exited with status {}", status));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

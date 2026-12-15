@@ -7,9 +7,9 @@ Native PyO3 Python bindings for the VersorC multi-tier Vulkan 1.3 Mixture-of-Exp
 `versorc-py` embeds the exact same Rust/Vulkan runtime used by `versorc-moe` directly inside Python processes (Jupyter, evaluation harnesses, custom agent loops, FastAPI backends) with zero HTTP serialization overhead:
 
 - Loads standalone `.vrc v6` containers or `.gguf` checkpoints.
-- Defaults to automatic multi-tier GPU execution (`device="auto"`), `kv_cache="q8"`, and `ctx_size=4096`.
+- Defaults to automatic multi-tier GPU execution (`device="auto"`), `ctx_size=4096`, and `kv_cache="auto"` (`"q8"` below 16K, `"turboquant"` at `>= 16384` tokens).
 - Formats ChatML, Qwen3 (including `no_think=True`), IBM Granite, and OLMoE chat templates identically to `versorc-moe serve` and `versorc-moe chat`.
-- Exposes real-time throughput and multi-tier expert residency (`vram_experts`, `uma_experts`, `ram_tier2_experts`, `nvme_tier3_reads`) through `get_metrics()`.
+- Exposes real-time throughput (`tokens_per_second`, `max_ctx`) and physical multi-tier telemetry (`strata_summary`, `hits_vram_hot`, `hits_dram_warm`, `hits_nvme_cold`) through `get_metrics()`.
 
 ---
 
@@ -60,8 +60,8 @@ import versorc_py
 engine = versorc_py.VrcEngine(
     "models/qwen3-30b-a3b-mixed-c4-e8.vrc",
     device="auto",      # dGPU VRAM + iGPU UMA/GTT + DDR5 + NVMe
-    ctx_size=4096,
-    kv_cache="q8",      # "q8" | "f16" | "turboquant"
+    ctx_size=4096,      # or 65536 (auto-selects TurboQuant64 KV cache)
+    kv_cache="auto",    # "auto" | "q8" | "f16" | "turboquant"
 )
 
 reply = engine.chat(

@@ -13,7 +13,7 @@ In `crates/versorc-runtime/src/deepseek.rs`, both `prefill_cached_with_progress`
 
 ---
 
-## 2. Architecture Implemented (100% Generalizable, Zero Placeholders)
+## 2. Architecture Implemented (Generalizable Batched Prefill)
 
 ### 2.1 New SPIR-V Shader: `crates/versorc-tiering/shaders/asym64_gemm_batched.comp`
 - Computes `Y[B, N] = X[B, K] * W[N, K]^T` tiled across `M` (`TILE_M = 8` tokens) and `K` (`TILE_K = 8` 64-element blocks = `512` elements per iteration).

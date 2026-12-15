@@ -105,8 +105,8 @@ pub fn print_usage() {
     println!("  version    Print CLI and C-ABI bridge version\n");
     println!("Examples:");
     println!("  versorc-moe discover");
-    println!("  versorc-moe run granite-3b --hermes");
-    println!("  versorc-moe run qwen3-30b --hermes");
+    println!("  versorc-moe run granite-3b --hermes --launch");
+    println!("  versorc-moe run qwen3-30b --hermes --launch");
     println!("  versorc-moe run qwen3-30b --no-think");
     println!("  versorc-moe pull hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --prune-gguf");
     println!("  versorc-moe compile model.gguf");
@@ -124,8 +124,8 @@ fn print_subcommand_help(subcmd: &str) -> bool {
             println!("Curated aliases: granite-1b | granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
             println!("Examples:");
             println!("  versorc-moe run granite-3b");
-            println!("  versorc-moe run granite-3b --hermes    # 64K TurboQuant agent server");
-            println!("  versorc-moe run qwen3-30b --hermes     # 30B MoE 64K agent server");
+            println!("  versorc-moe run granite-3b --hermes --launch   # 1-command 64K Hermes session + auto VRAM cleanup");
+            println!("  versorc-moe run qwen3-30b --hermes --launch    # 30.5B MoE 64K Hermes session + auto VRAM cleanup");
             println!("  versorc-moe run qwen3-30b --no-think");
             println!("  versorc-moe run olmoe-7b --tui");
             println!("  versorc-moe run qwen3-30b --serve --port 11434");

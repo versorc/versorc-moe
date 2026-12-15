@@ -1,7 +1,7 @@
 // ============================================================================
 // VERSORC AUDIT 26: MODULE-ASSOCIATED TEST MATRIX & MODEL-AGNOSTIC EVALUATOR
 // License: Apache-2.0
-// Hardware Integrity: Empirical Verification Only — Zero Mock Data
+// Hardware Integrity: Direct Silicon & Kernel Verification Matrix
 //
 // Maps every crate/module in the VersorC stack (`versorc-math`, `versorc-core`,
 // `versorc-tiering`, `versorc-compiler`, `versorc-runtime`, `versorc-cli`,
