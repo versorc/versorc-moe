@@ -7,6 +7,7 @@
 [![Math: versorc-math](https://img.shields.io/badge/Math-versorc--math%20v0.2.0-purple.svg)](https://github.com/versorc/versorc-math)
 [![API: OpenAI | Anthropic | Ollama](https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic%20%7C%20Ollama-green.svg)](crates/versorc-cli)
 [![Bindings: C-ABI | PyO3](https://img.shields.io/badge/Bindings-C--ABI%20%7C%20PyO3-yellow.svg)](crates/versorc-bridge-ffi)
+[![Hugging Face: VersorC](https://img.shields.io/badge/Hugging%20Face-VersorC%20.vrc%20Models-ffd21e.svg)](https://huggingface.co/VersorC)
 
 **VersorC MoE** is a pure-Rust, vendor-neutral **Vulkan 1.3** inference engine built for **Mixture-of-Experts (MoE)** models on consumer and workstation hardware. It combines **geometric-algebra weight and KV-cache compression** ([`versorc-math`](https://github.com/versorc/versorc-math)) with **four-tier heterogeneous memory stratification** (Discrete GPU VRAM + Integrated GPU UMA & Zero-Copy GTT + Host DDR5 Staging + Linux `io_uring` NVMe SSD), an ahead-of-time streaming `.gguf` → `.vrc v6` compiler, a 64-byte cache-aligned terminal UI, and a multi-protocol HTTP server for coding harnesses and Python workflows.
 
@@ -29,25 +30,25 @@ cd versorc-moe
 cargo build --release --bin versorc-moe --bin versorc-audit
 ```
 
-### 2. Pull & Run a Model Immediately
-`versorc-moe run` automatically checks local/XDG/HF/Ollama model stores, downloads missing models from Hugging Face Hub into `~/.local/share/versorc/models` (with HTTP resume), auto-crystallizes `.gguf → .vrc v6` with hardware-aware Mixed Strata defaults (`Clifford4-DP4A` hot + `E8-DP4A` cold when MoE exceeds VRAM), and starts inference:
+### 2. Pull & Run a Pre-Compiled `.vrc v6` Model Immediately
+`versorc-moe run` resolves local models or downloads pre-crystallized `.vrc v6` containers directly from [**huggingface.co/VersorC**](https://huggingface.co/VersorC) into `~/.local/share/versorc/models` (with HTTP resume and zero compile wait), or pulls & auto-compiles any public `.gguf` from Hugging Face Hub:
 
 ```bash
-# List curated MoE aliases (granite-3b, olmoe-7b, qwen3-30b)
+# List curated pre-compiled .vrc v6 aliases (granite-1b, granite-3b, olmoe-7b, qwen3-30b)
 ./target/release/versorc-moe pull --list
 
-# Fast 100%-VRAM MoE chat (~164 tok/s on 6 GB GPU)
+# Fast 100%-VRAM MoE chat (~164 tok/s on 6 GB GPU, 1.8 GB download)
 ./target/release/versorc-moe run granite-3b
 
-# 30.5B MoE Dual-GPU Strata chat (~29-31 tok/s on 6 GB GPU + 16 GB RAM)
+# 30.5B MoE Dual-GPU Strata chat (18.7-31.1 tok/s on 6 GB GPU + 16 GB RAM, 10.24 GiB .vrc)
 ./target/release/versorc-moe run qwen3-30b --no-think
 
 # Launch full-screen 64B-aligned DOP Terminal UI or OpenAI/Anthropic/Ollama HTTP server
 ./target/release/versorc-moe run olmoe-7b --tui
 ./target/release/versorc-moe run qwen3-30b --serve --port 11434
 
-# Pull any public Hugging Face GGUF directly (pruning source GGUF after .vrc compilation)
-./target/release/versorc-moe pull hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --prune-gguf
+# Or pull & auto-compile any third-party Hugging Face GGUF
+./target/release/versorc-moe pull hf:<owner>/<repo>/<model.gguf> --prune-gguf
 ```
 
 ### 3. Compile Any Local `.gguf` with Smart Defaults

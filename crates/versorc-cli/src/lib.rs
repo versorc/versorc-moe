@@ -35,8 +35,8 @@ pub fn print_usage() {
     println!("Usage: versorc-moe <subcommand> [options]");
     println!("       versorc-moe <subcommand> --help | versorc-moe help <subcommand>\n");
     println!("Core Workflow:");
-    println!("  run        One-command launch: resolves, pulls from Hugging Face if needed, compiles, and runs");
-    println!("             <model|alias|hf:owner/repo/file.gguf>  Local path, alias (granite-3b, olmoe-7b, qwen3-30b), or HF spec");
+    println!("  run        One-command launch: resolves, pulls pre-compiled .vrc (or GGUF) from Hugging Face, and runs");
+    println!("             <model|alias|hf:owner/repo/file>  Local path, alias (granite-1b, granite-3b, olmoe-7b, qwen3-30b), or HF spec");
     println!("             --chat (default) | --tui | --serve     Launch mode (forwards extra flags like --no-think, -p 11434)\n");
     println!("  pull       Download a GGUF from Hugging Face Hub (with resume) and crystallize to .vrc v6");
     println!("             <alias|hf:owner/repo/file.gguf|https://...>  Target model (--list to show curated aliases)");
@@ -120,7 +120,7 @@ fn print_subcommand_help(subcmd: &str) -> bool {
             println!("One-command launcher: resolves local .vrc/.gguf models, pulls missing models from");
             println!("Hugging Face Hub, auto-crystallizes GGUF -> .vrc v6 with hardware-aware Mixed Strata");
             println!("defaults, and immediately launches interactive chat, TUI, or HTTP server.\n");
-            println!("Curated aliases: granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
+            println!("Curated aliases: granite-1b | granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
             println!("Examples:");
             println!("  versorc-moe run granite-3b");
             println!("  versorc-moe run qwen3-30b --no-think");

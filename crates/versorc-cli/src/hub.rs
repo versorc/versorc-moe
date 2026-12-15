@@ -26,25 +26,32 @@ pub struct CuratedModelSpec {
 
 pub const CURATED_MODELS: &[CuratedModelSpec] = &[
     CuratedModelSpec {
+        alias: "granite-1b",
+        repo_id: "VersorC/granite-3.1-1b-a400m-instruct-VRC",
+        filename: "granite-3.1-1b-a400m-clifford4-dp4a.vrc",
+        vrc_stem: "granite-3.1-1b-a400m-clifford4-dp4a",
+        description: "IBM Granite-3.1-1B-A400M MoE (1.3B, 777 MB .vrc, 100% VRAM @ 235-325 tok/s)",
+    },
+    CuratedModelSpec {
         alias: "granite-3b",
-        repo_id: "bartowski/granite-3.1-3b-a800m-instruct-GGUF",
-        filename: "granite-3.1-3b-a800m-instruct-Q4_K_M.gguf",
+        repo_id: "VersorC/granite-3.1-3b-a800m-instruct-VRC",
+        filename: "granite-3.1-3b-clifford4-dp4a.vrc",
         vrc_stem: "granite-3.1-3b-clifford4-dp4a",
-        description: "IBM Granite-3.1-3B-A800M MoE (3.3B, 100% VRAM @ ~164 tok/s on 6GB GPU)",
+        description: "IBM Granite-3.1-3B-A800M MoE (3.3B, 1.8 GB .vrc, 100% VRAM @ 164-171 tok/s)",
     },
     CuratedModelSpec {
         alias: "olmoe-7b",
-        repo_id: "bartowski/OLMoE-1B-7B-0924-Instruct-GGUF",
-        filename: "OLMoE-1B-7B-0924-Instruct-Q4_K_M.gguf",
-        vrc_stem: "olmoe-1b-7b-mixed-c4-e8",
-        description: "AllenAI OLMoE-1B-7B MoE (6.9B, Mixed C4+E8 100% VRAM @ ~165 tok/s on 6GB GPU)",
+        repo_id: "VersorC/OLMoE-1B-7B-0924-Instruct-VRC",
+        filename: "olmoe-1b-7b-clifford4-dp4a.vrc",
+        vrc_stem: "olmoe-1b-7b-clifford4-dp4a",
+        description: "AllenAI OLMoE-1B-7B MoE (6.9B, 3.6 GB .vrc, 100% VRAM Clifford4 @ 165-171 tok/s)",
     },
     CuratedModelSpec {
         alias: "qwen3-30b",
-        repo_id: "unsloth/Qwen3-30B-A3B-GGUF",
-        filename: "Qwen3-30B-A3B-Q4_K_M.gguf",
+        repo_id: "VersorC/Qwen3-30B-A3B-VRC",
+        filename: "qwen3-30b-a3b-mixed-c4-e8.vrc",
         vrc_stem: "qwen3-30b-a3b-mixed-c4-e8",
-        description: "Qwen3-30B-A3B MoE (30.5B, Dual-GPU Strata C4+E8 @ ~29-31 tok/s on 6GB GPU + 16GB RAM)",
+        description: "Qwen3-30B-A3B MoE (30.5B, 10.24 GiB .vrc, Dual-GPU Strata C4+E8 @ 18.7-31.1 tok/s)",
     },
 ];
 
@@ -68,11 +75,13 @@ pub fn print_curated_registry() {
             m.description
         );
     }
-    println!("\nYou can also pull any public GGUF directly from Hugging Face Hub:");
+    println!("\nPre-compiled .vrc v6 containers download directly from https://huggingface.co/VersorC (zero compile wait).");
+    println!("You can also pull & auto-compile any public GGUF from Hugging Face Hub:");
     println!("  versorc-moe pull hf:<owner>/<repo>/<file.gguf>");
+    println!("  versorc-moe run  granite-1b");
     println!("  versorc-moe run  granite-3b");
     println!("  versorc-moe run  qwen3-30b --no-think");
-    println!("  versorc-moe run  hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --tui");
+    println!("  versorc-moe run  qwen3-30b --tui");
 }
 
 fn sanitize_stem(filename: &str) -> String {
@@ -567,12 +576,21 @@ mod tests {
 
     #[test]
     fn resolves_curated_aliases() {
+        let g1 = parse_remote_spec("granite-1b").expect("granite-1b alias");
+        assert!(g1.url.starts_with(
+            "https://huggingface.co/VersorC/granite-3.1-1b-a400m-instruct-VRC/resolve/main/"
+        ));
+        assert!(g1.filename.ends_with(".vrc"));
+
         let g = parse_remote_spec("granite-3b").expect("granite-3b alias");
-        assert!(g.url.starts_with("https://huggingface.co/bartowski/granite-3.1-3b-a800m-instruct-GGUF/resolve/main/"));
+        assert!(g.url.starts_with(
+            "https://huggingface.co/VersorC/granite-3.1-3b-a800m-instruct-VRC/resolve/main/"
+        ));
         assert_eq!(g.vrc_stem, "granite-3.1-3b-clifford4-dp4a");
 
         let q = parse_remote_spec("QWEN3-30B").expect("case-insensitive alias");
-        assert!(q.url.contains("unsloth/Qwen3-30B-A3B-GGUF"));
+        assert!(q.url.contains("VersorC/Qwen3-30B-A3B-VRC"));
+        assert!(q.filename.ends_with(".vrc"));
         assert_eq!(q.vrc_stem, "qwen3-30b-a3b-mixed-c4-e8");
     }
 
