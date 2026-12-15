@@ -2570,7 +2570,9 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .and_then(|idx| args.get(idx + 1))
         .map(|s| s.as_str());
 
-    let ctx_size: usize = args
+    let agent_preset = args.iter().any(|a| a == "--hermes" || a == "--agent");
+
+    let explicit_ctx: Option<usize> = args
         .iter()
         .position(|a| {
             a == "--ctx"
@@ -2580,15 +2582,27 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
                 || a == "--max-ctx"
         })
         .and_then(|idx| args.get(idx + 1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4096);
+        .and_then(|s| s.parse().ok());
 
-    if let Some(kv_mode) = args
+    let ctx_size: usize = explicit_ctx.unwrap_or(if agent_preset { 65_536 } else { 4096 });
+
+    let explicit_kv = args
         .iter()
         .position(|a| a == "--kv-cache")
-        .and_then(|idx| args.get(idx + 1))
-    {
+        .and_then(|idx| args.get(idx + 1));
+
+    if let Some(kv_mode) = explicit_kv {
         std::env::set_var("VERSORC_KV_CACHE", kv_mode);
+    } else if (agent_preset || ctx_size >= 16_384)
+        && std::env::var("VERSORC_KV_CACHE").map_or(true, |v| v.trim().is_empty())
+    {
+        // Auto-select TurboQuant64 (4.50 bpw) for >=16K / 64K agentic context windows so
+        // real 64K KV caches fit comfortably inside 6-8 GB consumer VRAM without truncation.
+        std::env::set_var("VERSORC_KV_CACHE", "turboquant");
+        println!(
+            "\x1b[36m[SERVER] Auto-selected TurboQuant64 KV cache (4.50 bpw) for {}-token context window\x1b[0m",
+            ctx_size
+        );
     }
 
     let allow_implicit_tool_mutations = args.iter().any(|a| a == "--allow-implicit-tool-mutations")
@@ -2620,16 +2634,22 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     let listener = TcpListener::bind(&addr)
         .map_err(|e| format!("failed to bind TCP listener on {}: {}", addr, e))?;
 
+    let actual_ctx = state.backend.max_ctx();
+    let kv_label = std::env::var("VERSORC_KV_CACHE").unwrap_or_else(|_| "q8".to_string());
     println!("\n\x1b[32m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[32m║  VERSORC-MOE AGENT SERVER READY — Listening on http://{:<21} ║\x1b[0m", addr);
-    println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m\n");
+    println!("\x1b[32m╚══════════════════════════════════════════════════════════════════════════════╝\x1b[0m");
+    println!(
+        "  Model: \x1b[1m{}\x1b[0m | Context: \x1b[36m{} tokens\x1b[0m | KV Cache: \x1b[36m{}\x1b[0m\n",
+        model_filename, actual_ctx, kv_label
+    );
     println!("Supported Wire Protocols & Endpoints:");
     println!(
-        "  * Health & Ping:           GET  http://localhost:{}/health | GET http://localhost:{}/",
+        "  * Health & Ping:           GET  http://localhost:{}/health | GET http://localhost:{}/props",
         port, port
     );
     println!(
-        "  * Ollama Version Probe:    GET  http://localhost:{}/api/version",
+        "  * Ollama Version & Show:   GET  http://localhost:{}/api/version | POST /api/show",
         port
     );
     println!(
@@ -2640,12 +2660,18 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
     println!("  * OpenAI Chat:             POST http://localhost:{}/v1/chat/completions (SSE Stream & JSON)", port);
     println!("  * OpenAI FIM Completions:  POST http://localhost:{}/v1/completions (Continue Tab-Autocomplete)", port);
     println!("  * Ollama Chat & Generate:  POST http://localhost:{}/api/chat | /api/generate (NDJSON & JSON)", port);
-    println!("\nSeamless 1-Command Integration with the 6 Leading Open-Source Agentic Harnesses:");
-    println!("  1. Hermes Agent:       hermes config set model.provider custom && hermes config set model.base_url http://localhost:{}/v1", port);
-    println!("  2. Cline / Roo Code:   Provider: OpenAI Compatible | URL: http://localhost:{}/v1 | Key: none", port);
-    println!("  3. Continue.dev:       Provider: openai | apiBase: http://localhost:{}/v1 | Tab-Autocomplete Ready", port);
-    println!("  4. Aider:              aider --openai-api-base http://localhost:{}/v1 --openai-api-key none --model {}", port, model_filename);
-    println!("  5. Goose:              GOOSE_PROVIDER=openai OPENAI_HOST=http://localhost:{}/v1 goose session", port);
+    println!("\nSeamless 1-Command Integration with Open-Source Agentic Harnesses:");
+    println!(
+        "  1. Hermes Agent:       hermes config set model.provider custom && hermes config set model.base_url http://localhost:{}/v1 && hermes config set model.default {} && hermes",
+        port, model_filename
+    );
+    println!(
+        "  2. Claude Code:        ANTHROPIC_BASE_URL=http://localhost:{} ANTHROPIC_API_KEY=versorc claude --model {}",
+        port, model_filename
+    );
+    println!("  3. Cline / Roo Code:   Provider: OpenAI Compatible | URL: http://localhost:{}/v1 | Key: none", port);
+    println!("  4. Continue.dev:       Provider: openai | apiBase: http://localhost:{}/v1 | Tab-Autocomplete Ready", port);
+    println!("  5. Aider:              aider --openai-api-base http://localhost:{}/v1 --openai-api-key none --model {}", port, model_filename);
     println!(
         "  6. Ollama CLI / SDK:   OLLAMA_HOST=http://localhost:{} ollama run {}\n",
         port, model_filename
@@ -2804,15 +2830,25 @@ fn push_model_entry(
     model_id: &str,
     format: &str,
     meta: &crate::model_meta::ArtifactMeta,
+    active_ctx: Option<usize>,
     data: &mut Vec<serde_json::Value>,
     models: &mut Vec<serde_json::Value>,
 ) {
-    data.push(json!({
+    let mut entry = json!({
         "id": model_id,
         "object": "model",
         "created": meta.created,
         "owned_by": "versorc"
-    }));
+    });
+    if let Some(ctx) = active_ctx {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("n_ctx".to_string(), json!(ctx));
+            obj.insert("context_length".to_string(), json!(ctx));
+            obj.insert("max_model_len".to_string(), json!(ctx));
+            obj.insert("meta".to_string(), json!({ "n_ctx": ctx }));
+        }
+    }
+    data.push(entry);
     models.push(json!({
         "name": model_id,
         "model": model_id,
@@ -2834,28 +2870,56 @@ fn build_models_payload(state: &ServerState) -> serde_json::Value {
     let discovered = crate::resolver::ModelResolver::scan_all_models();
     let mut data = Vec::new();
     let mut models = Vec::new();
+    let active_ctx = state.backend.max_ctx();
 
     let active = discovered
         .iter()
         .find(|m| crate::model_meta::matches_model_name(&m.name, &state.model_name));
     let active_meta = active.map(|m| crate::model_meta::artifact_meta(&m.path, m.size_bytes));
 
-    // 1. The active model and its standard aliases, with metadata read from disk.
-    if let Some(meta) = active_meta.as_ref() {
-        let format = active
-            .map(|m| match m.format {
-                crate::resolver::ModelFormat::Vrc => "vrc",
-                crate::resolver::ModelFormat::Gguf => "gguf",
-                crate::resolver::ModelFormat::Unknown(ref u) => u.as_str(),
-            })
-            .unwrap_or("unknown");
-        push_model_entry(&state.model_name, format, meta, &mut data, &mut models);
-        if !state.model_name.eq_ignore_ascii_case("default") {
-            push_model_entry("default", format, meta, &mut data, &mut models);
-        }
-        if !state.model_name.eq_ignore_ascii_case("versorc-ai") {
-            push_model_entry("versorc-ai", format, meta, &mut data, &mut models);
-        }
+    // 1. The active model and its standard aliases, with real allocated context length.
+    let active_entry_meta = active_meta.unwrap_or_else(|| crate::model_meta::ArtifactMeta {
+        created: 0,
+        modified: String::new(),
+        size: 0,
+        digest: String::new(),
+        parameter_size: String::new(),
+        quantization: String::new(),
+    });
+    let format = active
+        .map(|m| match m.format {
+            crate::resolver::ModelFormat::Vrc => "vrc",
+            crate::resolver::ModelFormat::Gguf => "gguf",
+            crate::resolver::ModelFormat::Unknown(ref u) => u.as_str(),
+        })
+        .unwrap_or("vrc");
+    push_model_entry(
+        &state.model_name,
+        format,
+        &active_entry_meta,
+        Some(active_ctx),
+        &mut data,
+        &mut models,
+    );
+    if !state.model_name.eq_ignore_ascii_case("default") {
+        push_model_entry(
+            "default",
+            format,
+            &active_entry_meta,
+            Some(active_ctx),
+            &mut data,
+            &mut models,
+        );
+    }
+    if !state.model_name.eq_ignore_ascii_case("versorc-ai") {
+        push_model_entry(
+            "versorc-ai",
+            format,
+            &active_entry_meta,
+            Some(active_ctx),
+            &mut data,
+            &mut models,
+        );
     }
 
     // 2. Every other discovered artifact, with its own on-disk metadata.
@@ -2872,7 +2936,7 @@ fn build_models_payload(state: &ServerState) -> serde_json::Value {
             crate::resolver::ModelFormat::Gguf => "gguf",
             crate::resolver::ModelFormat::Unknown(ref u) => u.as_str(),
         };
-        push_model_entry(&disc.name, fmt_str, &meta, &mut data, &mut models);
+        push_model_entry(&disc.name, fmt_str, &meta, None, &mut data, &mut models);
     }
 
     json!({
@@ -3415,10 +3479,54 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    // llama.cpp-compatible runtime properties endpoint (advertises real allocated n_ctx)
+    if (method == "GET" || is_head) && (clean_path == "/props" || clean_path == "/v1/props") {
+        let max_ctx = state.backend.max_ctx();
+        let resp_json = json!({
+            "model_alias": state.model_name,
+            "default_generation_settings": {
+                "n_ctx": max_ctx
+            },
+            "n_ctx": max_ctx
+        });
+        send_json_response(&mut stream, 200, &resp_json, is_head);
+        return;
+    }
+
     // Dynamic model discovery for both OpenAI and Ollama formats
     if (method == "GET" || is_head) && (clean_path == "/v1/models" || clean_path == "/api/tags") {
         let resp_json = build_models_payload(&state);
         send_json_response(&mut stream, 200, &resp_json, is_head);
+        return;
+    }
+
+    // OpenAI single-model metadata endpoint: GET /v1/models/{model_id}
+    if (method == "GET" || is_head) && clean_path.starts_with("/v1/models/") {
+        let requested_id = &clean_path["/v1/models/".len()..];
+        let payload = build_models_payload(&state);
+        if let Some(entries) = payload.get("data").and_then(|v| v.as_array()) {
+            let matched = entries
+                .iter()
+                .find(|m| {
+                    m.get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|id| {
+                            id == requested_id
+                                || crate::model_meta::matches_model_name(id, requested_id)
+                        })
+                })
+                .or_else(|| entries.first());
+            if let Some(entry) = matched {
+                send_json_response(&mut stream, 200, entry, is_head);
+                return;
+            }
+        }
+        send_json_response(
+            &mut stream,
+            404,
+            &json!({"error": {"message": format!("Model '{}' not found", requested_id), "type": "invalid_request_error"}}),
+            is_head,
+        );
         return;
     }
 
@@ -5586,17 +5694,25 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
 }
 
 fn handle_ollama_show(mut stream: TcpStream, state: Arc<ServerState>) {
+    let max_ctx = state.backend.max_ctx();
     let resp_json = json!({
-        "modelfile": format!("# VersorC Pure-Rust Model\nFROM {}\nPARAMETER temperature 0.7\nPARAMETER top_p 0.9", state.model_name),
-        "parameters": "temperature 0.7\ntop_p 0.9",
+        "modelfile": format!(
+            "# VersorC Pure-Rust Model\nFROM {}\nPARAMETER num_ctx {}\nPARAMETER temperature 0.7\nPARAMETER top_p 0.9",
+            state.model_name, max_ctx
+        ),
+        "parameters": format!("num_ctx {}\ntemperature 0.7\ntop_p 0.9", max_ctx),
         "template": "{{ .Prompt }}",
+        "model_info": {
+            "general.context_length": max_ctx,
+            "versorc.context_length": max_ctx
+        },
         "details": {
             "parent_model": "",
             "format": "vrc",
             "family": "",
             "families": [],
             "parameter_size": "",
-            "quantization_level": "VersorC-INT4/Clifford3"
+            "quantization_level": "VersorC-Clifford4/E8-DP4A"
         }
     });
     send_json_response(&mut stream, 200, &resp_json, false);
@@ -6041,5 +6157,28 @@ mod tools_tests {
         ];
         let compacted = prune_messages_to_budget(&dev_msgs, &tok, "granite", None, 1024);
         assert_eq!(compacted[0].role, "system");
+    }
+
+    #[test]
+    fn test_push_model_entry_advertises_real_context_length_only_when_active() {
+        let meta = crate::model_meta::ArtifactMeta {
+            created: 1_700_000_000,
+            modified: "2026-01-01T00:00:00Z".to_string(),
+            size: 1024,
+            digest: "sha256:test".to_string(),
+            parameter_size: "3B".to_string(),
+            quantization: "Clifford4".to_string(),
+        };
+        let mut data = Vec::new();
+        let mut models = Vec::new();
+        push_model_entry("active-model", "vrc", &meta, Some(65_536), &mut data, &mut models);
+        push_model_entry("idle-model", "vrc", &meta, None, &mut data, &mut models);
+
+        assert_eq!(data[0]["n_ctx"], 65_536);
+        assert_eq!(data[0]["context_length"], 65_536);
+        assert_eq!(data[0]["max_model_len"], 65_536);
+        assert_eq!(data[0]["meta"]["n_ctx"], 65_536);
+        assert!(data[1].get("n_ctx").is_none());
+        assert!(data[1].get("context_length").is_none());
     }
 }

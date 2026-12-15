@@ -20,7 +20,7 @@ repository = "https://github.com/versorc/versorc-moe"
 llguidance = "1.9.1"
 minijinja = { version = "3.1", features = ["builtins", "json", "loop_controls", "serde"] }
 toktrie = "1.9.1"
-versorc-math = { git = "https://github.com/versorc/versorc-math.git", rev = "1f6844c04f8f71bc5dc6a10837b04d6a434ea7c9", version = "0.2.0", default-features = false, features = ["bytemuck"] }
+versorc-math = { git = "https://github.com/versorc/versorc-math.git", tag = "v0.2.1", version = "0.2.1", default-features = false, features = ["bytemuck"] }
 
 [profile.release]
 opt-level = 3

@@ -105,7 +105,8 @@ pub fn print_usage() {
     println!("  version    Print CLI and C-ABI bridge version\n");
     println!("Examples:");
     println!("  versorc-moe discover");
-    println!("  versorc-moe run granite-3b");
+    println!("  versorc-moe run granite-3b --hermes");
+    println!("  versorc-moe run qwen3-30b --hermes");
     println!("  versorc-moe run qwen3-30b --no-think");
     println!("  versorc-moe pull hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --prune-gguf");
     println!("  versorc-moe compile model.gguf");
@@ -116,13 +117,15 @@ pub fn print_usage() {
 fn print_subcommand_help(subcmd: &str) -> bool {
     match subcmd {
         "run" => {
-            println!("Usage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--chat | --tui | --serve] [options]\n");
+            println!("Usage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--chat | --tui | --serve | --hermes] [options]\n");
             println!("One-command launcher: resolves local .vrc/.gguf models, pulls missing models from");
             println!("Hugging Face Hub, auto-crystallizes GGUF -> .vrc v6 with hardware-aware Mixed Strata");
             println!("defaults, and immediately launches interactive chat, TUI, or HTTP server.\n");
             println!("Curated aliases: granite-1b | granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
             println!("Examples:");
             println!("  versorc-moe run granite-3b");
+            println!("  versorc-moe run granite-3b --hermes    # 64K TurboQuant agent server");
+            println!("  versorc-moe run qwen3-30b --hermes     # 30B MoE 64K agent server");
             println!("  versorc-moe run qwen3-30b --no-think");
             println!("  versorc-moe run olmoe-7b --tui");
             println!("  versorc-moe run qwen3-30b --serve --port 11434");
@@ -170,8 +173,9 @@ fn print_subcommand_help(subcmd: &str) -> bool {
             println!("  -g, --gguf <path.gguf>        Companion GGUF for legacy non-autonomous .vrc");
             println!("  -H, --host <addr>             Bind IP address (default: 127.0.0.1)");
             println!("  -p, --port <port>             Listening TCP port (default: 11434)");
-            println!("  -c, --ctx-size <N>            Maximum KV context length (default: 4096)");
-            println!("  --kv-cache <mode>             VRAM KV-cache codec: q8 (default) | f16 | turboquant");
+            println!("  -c, --ctx-size <N>            Maximum KV context length (default: 4096; 65536 with --hermes)");
+            println!("  --hermes, --agent             Agentic preset: real 65536-token TurboQuant64 KV window");
+            println!("  --kv-cache <mode>             VRAM KV-cache codec: q8 | turboquant (auto >=16K) | f16");
             println!("  --allow-implicit-tool-mutations");
             println!("                                Enable opt-in markdown-to-write_file recovery and path dedup");
             true

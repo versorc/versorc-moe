@@ -4,7 +4,7 @@
 [![CI](https://github.com/versorc/versorc-moe/actions/workflows/ci.yml/badge.svg)](https://github.com/versorc/versorc-moe/actions/workflows/ci.yml)
 [![Rust: 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Compute: Vulkan 1.3 | AVX2](https://img.shields.io/badge/Compute-Vulkan%201.3%20%7C%20AVX2-red.svg)](crates/versorc-tiering)
-[![Math: versorc-math](https://img.shields.io/badge/Math-versorc--math%20v0.2.0-purple.svg)](https://github.com/versorc/versorc-math)
+[![Math: versorc-math](https://img.shields.io/badge/Math-versorc--math%20v0.2.1-purple.svg)](https://github.com/versorc/versorc-math)
 [![API: OpenAI | Anthropic | Ollama](https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic%20%7C%20Ollama-green.svg)](crates/versorc-cli)
 [![Bindings: C-ABI | PyO3](https://img.shields.io/badge/Bindings-C--ABI%20%7C%20PyO3-yellow.svg)](crates/versorc-bridge-ffi)
 [![Hugging Face: VersorC](https://img.shields.io/badge/Hugging%20Face-VersorC%20.vrc%20Models-ffd21e.svg)](https://huggingface.co/VersorC)
@@ -19,9 +19,9 @@ Zero CUDA dependencies. Zero Python runtime dependencies.
 
 ## Quickstart (One Command)
 
-### Prerequisites
-- **Linux `x86_64` / `aarch64`** with **Rust 1.87+** (`rustup`) and `curl` (or `wget`)
-- A **Vulkan 1.3** capable GPU driver (NVIDIA, AMD RADV, or Intel ANV)
+### Prerequisites & Platform Support
+- **Supported today (`v0.1`):** **Linux `x86_64` / `aarch64`** with a **Vulkan 1.3** GPU driver (NVIDIA, AMD RADV, or Intel ANV), **Rust 1.87+** (`rustup`), and `curl` (or `wget`).
+- **Planned (`v0.2`):** Windows (`x86_64`) and macOS (MoltenVK / Metal) support.
 
 ### 1. Build from Source
 ```bash
@@ -43,9 +43,10 @@ cargo build --release --bin versorc-moe --bin versorc-audit
 # 30.5B MoE Dual-GPU Strata chat (18.7-31.1 tok/s on 6 GB GPU + 16 GB RAM, 10.24 GiB .vrc)
 ./target/release/versorc-moe run qwen3-30b --no-think
 
-# Launch full-screen 64B-aligned DOP Terminal UI or OpenAI/Anthropic/Ollama HTTP server
+# Launch full-screen 64B-aligned DOP Terminal UI or 1-command 64K agent server (Hermes / Claude Code / OpenCode)
 ./target/release/versorc-moe run olmoe-7b --tui
-./target/release/versorc-moe run qwen3-30b --serve --port 11434
+./target/release/versorc-moe run granite-3b --hermes   # 100% VRAM + real 65,536-token TurboQuant64 KV (~2.9 GiB VRAM)
+./target/release/versorc-moe run qwen3-30b --hermes    # 30.5B MoE + real 65,536-token TurboQuant64 KV (~5.1 GiB VRAM)
 
 # Or pull & auto-compile any third-party Hugging Face GGUF
 ./target/release/versorc-moe pull hf:<owner>/<repo>/<model.gguf> --prune-gguf
@@ -64,12 +65,24 @@ export VERSORC_MODELS_PATH=/mnt/nvme/versorc-models
 
 ## Using with Coding Harnesses & Python
 
-### Coding Harnesses (`Claude Code`, `OpenCode`, `Hermes`, `Cline`, `Aider`, `Continue`)
+### Coding Harnesses (`Hermes Agent`, `Claude Code`, `OpenCode`, `Cline`, `Aider`, `Continue`)
+Use `--hermes` (alias `--agent`) to launch with a real **65,536-token `TurboQuant64` (`4.50 bpw`) KV cache** and automatic context-window advertisement on `/v1/models`, `/props`, and `/api/show`:
+
 ```bash
-./target/release/versorc-moe serve models/qwen3-30b-a3b-mixed-c4-e8.vrc --port 11434
-./target/release/versorc-moe harness list
-./target/release/versorc-moe harness config claude-code --port 11434
+# Terminal 1: Start 64K local agent server (auto-downloads .vrc v6 from Hugging Face if missing)
+./target/release/versorc-moe run granite-3b --hermes    # 163-199 tok/s, 2.9 GiB VRAM
+# or for the 30.5B MoE:
+./target/release/versorc-moe run qwen3-30b --hermes     # 27-28 tok/s, 5.1 GiB VRAM + iGPU UMA/GTT
+
+# Terminal 2: Connect Hermes Agent
+hermes config set model.provider custom
+hermes config set model.base_url http://localhost:11434/v1
+hermes config set model.default granite-3.1-3b-clifford4-dp4a   # or qwen3-30b-a3b-mixed-c4-e8
+hermes
+
+# Verify all 5 wire protocols live (OpenAI, Anthropic, Ollama, KV prefix cache, tool calls)
 ./target/release/versorc-moe harness verify --port 11434
+./target/release/versorc-moe harness config claude-code --port 11434
 ```
 
 ### Python — OpenAI SDK (Recommended for Agents, LangChain, DSPy, Pydantic-AI)
@@ -183,7 +196,7 @@ Additional mathematical primitives verified in-process by `versorc-audit module-
 | [`crates/versorc-bridge-ffi`](crates/versorc-bridge-ffi) | C-ABI (`extern "C"`) shared library and zero-copy IPC ring-buffer header ([`tools/versorc_client.h`](tools/versorc_client.h)). |
 | [`crates/versorc-py`](crates/versorc-py) | Native Python bindings via PyO3 and Maturin ([`crates/versorc-py/README.md`](crates/versorc-py/README.md)). |
 
-External mathematical core: [`versorc-math`](https://github.com/versorc/versorc-math) (`v0.2.0`, Apache-2.0).
+External mathematical core: [`versorc-math`](https://github.com/versorc/versorc-math) (`v0.2.1`, Apache-2.0).
 
 ---
 

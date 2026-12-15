@@ -80,6 +80,8 @@ pub fn print_curated_registry() {
     println!("  versorc-moe pull hf:<owner>/<repo>/<file.gguf>");
     println!("  versorc-moe run  granite-1b");
     println!("  versorc-moe run  granite-3b");
+    println!("  versorc-moe run  granite-3b --hermes   # 1-command 64K agent server (Hermes/Claude/OpenCode)");
+    println!("  versorc-moe run  qwen3-30b --hermes    # 1-command 30B MoE 64K agent server");
     println!("  versorc-moe run  qwen3-30b --no-think");
     println!("  versorc-moe run  qwen3-30b --tui");
 }
@@ -476,6 +478,11 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
             }
             "--serve" => {
                 mode = "serve";
+                i += 1;
+            }
+            "--hermes" | "--agent" => {
+                mode = "serve";
+                forwarded.push("--hermes".to_string());
                 i += 1;
             }
             "--chat" => {

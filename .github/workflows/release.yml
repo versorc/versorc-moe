@@ -1,0 +1,62 @@
+name: Release Binaries & Wheels
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Linux x86_64 (CLI + Audit + Python Wheel)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release CLI and audit binaries
+        run: |
+          cargo build --locked --release --bin versorc-moe --bin versorc-audit
+
+      - name: Package Linux x86_64 tarball
+        run: |
+          mkdir -p dist/pkg
+          cp target/release/versorc-moe target/release/versorc-audit LICENSE README.md dist/pkg/
+          TAG_NAME="${GITHUB_REF_NAME:-dev}"
+          tar -czf "dist/versorc-moe-${TAG_NAME}-linux-x86_64.tar.gz" -C dist/pkg .
+          rm -rf dist/pkg
+
+      - name: Set up Python and build versorc-py wheel
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Python wheel with Maturin
+        run: |
+          python3 -m pip install --upgrade pip maturin
+          maturin build --release --locked -m crates/versorc-py/Cargo.toml --out dist
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

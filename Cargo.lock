@@ -1294,7 +1294,8 @@ dependencies = [
 
 [[package]]
 name = "versorc-math"
-version = "0.2.0"
+version = "0.2.1"
+source = "git+https://github.com/versorc/versorc-math.git?tag=v0.2.1#f3e9bf4ee018dac2416568c4c158862427b54f01"
 dependencies = [
  "bytemuck",
 ]

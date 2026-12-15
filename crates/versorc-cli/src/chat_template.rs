@@ -140,6 +140,182 @@ fn fn_raise_exception(msg: String) -> Result<String, JinjaError> {
     Err(JinjaError::new(ErrorKind::InvalidOperation, msg))
 }
 
+/// Python-compatible string and mapping methods used by official HuggingFace / GGUF
+/// Jinja2 chat templates (Qwen3 `.split('</think>')`, `.lstrip('\n')`, `.startswith()`, etc.).
+fn python_unknown_method(
+    _state: &mut minijinja::State,
+    value: &Value,
+    method: &str,
+    args: &[Value],
+) -> Result<Value, JinjaError> {
+    if let Some(s) = value.as_str() {
+        match method {
+            "split" => {
+                let sep = args.first().and_then(|v| v.as_str());
+                let maxsplit = args
+                    .get(1)
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
+                let parts: Vec<Value> = match (sep, maxsplit) {
+                    (Some(sep), Some(n)) => s.splitn(n + 1, sep).map(Value::from).collect(),
+                    (Some(sep), None) => s.split(sep).map(Value::from).collect(),
+                    (None, Some(n)) => {
+                        let mut out = Vec::new();
+                        let mut rem = s.trim_start();
+                        for _ in 0..n {
+                            if rem.is_empty() {
+                                break;
+                            }
+                            if let Some(idx) = rem.find(char::is_whitespace) {
+                                out.push(Value::from(&rem[..idx]));
+                                rem = rem[idx..].trim_start();
+                            } else {
+                                break;
+                            }
+                        }
+                        if !rem.is_empty() {
+                            out.push(Value::from(rem));
+                        }
+                        out
+                    }
+                    (None, None) => s.split_whitespace().map(Value::from).collect(),
+                };
+                return Ok(Value::from(parts));
+            }
+            "rsplit" => {
+                let sep = args.first().and_then(|v| v.as_str());
+                let maxsplit = args
+                    .get(1)
+                    .and_then(|v| v.as_i64())
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as usize);
+                let parts: Vec<Value> = match (sep, maxsplit) {
+                    (Some(sep), Some(n)) => {
+                        let mut v: Vec<Value> = s.rsplitn(n + 1, sep).map(Value::from).collect();
+                        v.reverse();
+                        v
+                    }
+                    (Some(sep), None) => s.split(sep).map(Value::from).collect(),
+                    (None, _) => s.split_whitespace().map(Value::from).collect(),
+                };
+                return Ok(Value::from(parts));
+            }
+            "strip" => {
+                let res = match args.first().and_then(|v| v.as_str()) {
+                    Some(chars) => s.trim_matches(|c| chars.contains(c)),
+                    None => s.trim(),
+                };
+                return Ok(Value::from(res));
+            }
+            "lstrip" => {
+                let res = match args.first().and_then(|v| v.as_str()) {
+                    Some(chars) => s.trim_start_matches(|c| chars.contains(c)),
+                    None => s.trim_start(),
+                };
+                return Ok(Value::from(res));
+            }
+            "rstrip" => {
+                let res = match args.first().and_then(|v| v.as_str()) {
+                    Some(chars) => s.trim_end_matches(|c| chars.contains(c)),
+                    None => s.trim_end(),
+                };
+                return Ok(Value::from(res));
+            }
+            "startswith" => {
+                let prefix = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(Value::from(s.starts_with(prefix)));
+            }
+            "endswith" => {
+                let suffix = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(Value::from(s.ends_with(suffix)));
+            }
+            "replace" => {
+                let old = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                let new = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(Value::from(s.replace(old, new)));
+            }
+            "lower" => return Ok(Value::from(s.to_lowercase())),
+            "upper" => return Ok(Value::from(s.to_uppercase())),
+            "find" => {
+                let pat = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                let idx = s.find(pat).map(|i| i as i64).unwrap_or(-1);
+                return Ok(Value::from(idx));
+            }
+            "count" => {
+                let pat = args.first().and_then(|v| v.as_str()).unwrap_or("");
+                return Ok(Value::from(s.matches(pat).count()));
+            }
+            "splitlines" => {
+                let lines: Vec<Value> = s.lines().map(Value::from).collect();
+                return Ok(Value::from(lines));
+            }
+            "join" => {
+                let mut out = String::new();
+                if let Some(iter_val) = args.first() {
+                    if let Ok(iter) = iter_val.try_iter() {
+                        for (idx, item) in iter.enumerate() {
+                            if idx > 0 {
+                                out.push_str(s);
+                            }
+                            out.push_str(&item.to_string());
+                        }
+                    }
+                }
+                return Ok(Value::from(out));
+            }
+            _ => {}
+        }
+    }
+
+    if value.kind() == minijinja::value::ValueKind::Map {
+        match method {
+            "get" => {
+                if let Some(key) = args.first() {
+                    if let Ok(v) = value.get_item(key) {
+                        if !v.is_undefined() {
+                            return Ok(v);
+                        }
+                    }
+                }
+                return Ok(args.get(1).cloned().unwrap_or(Value::from(())));
+            }
+            "keys" => {
+                let mut out = Vec::new();
+                if let Ok(iter) = value.try_iter() {
+                    out.extend(iter);
+                }
+                return Ok(Value::from(out));
+            }
+            "values" => {
+                let mut out = Vec::new();
+                if let Ok(iter) = value.try_iter() {
+                    for k in iter {
+                        if let Ok(v) = value.get_item(&k) {
+                            out.push(v);
+                        }
+                    }
+                }
+                return Ok(Value::from(out));
+            }
+            "items" => {
+                let mut out = Vec::new();
+                if let Ok(iter) = value.try_iter() {
+                    for k in iter {
+                        if let Ok(v) = value.get_item(&k) {
+                            out.push(Value::from(vec![k, v]));
+                        }
+                    }
+                }
+                return Ok(Value::from(out));
+            }
+            _ => {}
+        }
+    }
+
+    Err(JinjaError::from(ErrorKind::UnknownMethod))
+}
+
 struct CachedTemplatePool {
     env: Environment<'static>,
     keys: HashMap<u64, String>,
@@ -157,6 +333,7 @@ impl CachedTemplatePool {
         }
         env.add_filter("tojson", filter_tojson);
         env.add_function("raise_exception", fn_raise_exception);
+        env.set_unknown_method_callback(python_unknown_method);
         Self {
             env,
             keys: HashMap::new(),
@@ -386,11 +563,14 @@ pub fn render_chat_prompt_minijinja(
         "eos_token": eos_str,
     })));
 
-    match template_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .render(template_src, ctx)
-    {
+    // Evaluate inside a tight block so the pool MutexGuard is dropped BEFORE any fallback render.
+    let render_res = {
+        template_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .render(template_src, ctx)
+    };
+    match render_res {
         Ok(rendered) => rendered,
         Err(err) => {
             eprintln!(
@@ -869,5 +1049,36 @@ mod tests {
             "Expected sub-millisecond cached minijinja render, got {:.2} us",
             avg_us
         );
+    }
+
+    #[test]
+    fn test_qwen3_python_string_methods_and_non_deadlocking_fallback() {
+        // 1. Qwen3-style multi-turn template calling `.split('</think>')` and `.lstrip('\n')`
+        let mut tok = VersorCTokenizer::new_byte_fallback();
+        tok.chat_template = Some(
+            r#"{%- for message in messages -%}
+{%- if message.role == 'assistant' and '</think>' in message.content -%}
+{%- set visible = message.content.split('</think>')[-1].lstrip('\n') -%}
+{{- '<|im_start|>assistant\n' + visible + '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"#
+                .to_string(),
+        );
+        let msgs = vec![
+            ChatMessage::text("user", "Hi"),
+            ChatMessage::text("assistant", "<think>\nplan\n</think>\n\nHello!"),
+            ChatMessage::text("user", "Next"),
+        ];
+        let rendered = render_chat_prompt_minijinja(&tok, "qwen3-30b", &msgs, None);
+        assert!(rendered.contains("<|im_start|>assistant\nHello!<|im_end|>"));
+        assert!(!rendered.contains("<think>"));
+
+        // 2. Deliberately invalid template must fall back cleanly without Mutex deadlock
+        let mut broken_tok = VersorCTokenizer::new_byte_fallback();
+        broken_tok.chat_template = Some("{{ undefined_obj.nonexistent_method() }}".to_string());
+        let fallback_out = render_chat_prompt_minijinja(&broken_tok, "qwen3-30b", &msgs, None);
+        assert!(fallback_out.contains("<|im_start|>user\nHi<|im_end|>"));
     }
 }
