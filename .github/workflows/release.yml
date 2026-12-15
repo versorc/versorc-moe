@@ -39,7 +39,7 @@ jobs:
           rm -rf dist/pkg
 
       - name: Set up Python and build versorc-py wheel
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
