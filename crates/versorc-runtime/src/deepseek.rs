@@ -2716,14 +2716,13 @@ impl DeepSeekModel {
         }
     }
 
-    /// Attaches a remote distributed MoE dispatcher (powered by `versorc-libdis`).
+    /// Attaches a shard dispatcher for partitioned MoE routing.
     pub fn with_remote_dispatcher(mut self, dispatcher: ParallelDistributedMoEDispatcher) -> Self {
         self.dispatcher = Some(dispatcher);
         self
     }
 
-    /// Attaches an `ExpertShardMap` to an autonomous `.vrc` v6 model, enabling P2P distributed
-    /// expert evaluation over `versorc-libdis` (`VMOE` wire protocol).
+    /// Attaches an `ExpertShardMap` to an autonomous `.vrc` v6 model.
     pub fn with_autonomous_shard_map(
         mut self,
         shard_map: crate::moe_distributed::ExpertShardMap,
@@ -5083,11 +5082,9 @@ impl DeepSeekModel {
                     let failed_remote_w = remote_res?;
 
                     if let Some(ref disp) = self.dispatcher {
-                        versorc_libdis::saxpy_accumulate_dispatched(
-                            1.0,
-                            &disp.remote_lane[..d],
-                            &mut y_moe,
-                        );
+                        for (dst, &src) in y_moe.iter_mut().zip(disp.remote_lane[..d].iter()) {
+                            *dst += src;
+                        }
                     }
 
                     if failed_remote_w > 0.0 && failed_remote_w < 1.0 {

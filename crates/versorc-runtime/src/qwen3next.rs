@@ -1043,7 +1043,7 @@ impl Qwen3NextModel {
         })
     }
 
-    /// Attaches a remote distributed MoE dispatcher (powered by `versorc-libdis`).
+    /// Attaches a shard dispatcher for partitioned MoE routing.
     pub fn with_remote_dispatcher(
         mut self,
         dispatcher: crate::moe_distributed::ParallelDistributedMoEDispatcher,

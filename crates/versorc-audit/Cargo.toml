@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
 publish = false
-description = "VersorC Empirical Audit Battery: 20-stage silicon verification suite covering cross-vendor Vulkan 1.3, Qwen3-Next 46GB MoE, competitive viability benchmarks, and versorc-libdis P2P protocol."
+description = "VersorC Empirical Audit Battery: silicon verification and performance benchmark suite covering cross-vendor Vulkan 1.3, multi-tier MoE execution, KV-cache codecs, and coding-harness protocols."
 
 [features]
 default = ["moe"]
@@ -17,7 +17,6 @@ versorc-core = { path = "../versorc-core" }
 versorc-compiler = { path = "../versorc-compiler" }
 versorc-runtime = { path = "../versorc-runtime" }
 versorc-tiering = { path = "../versorc-tiering" }
-versorc-libdis = { workspace = true }
 versorc-arx-hash = { path = "../versorc-arx-hash" }
 versorc-bridge-ffi = { path = "../versorc-bridge-ffi" }
 versorc-sys = { path = "../versorc-sys" }

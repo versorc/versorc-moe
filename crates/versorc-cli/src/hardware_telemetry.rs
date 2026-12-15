@@ -92,7 +92,7 @@ impl Default for ComputeEngines {
         Self {
             dgpu_name: "None (Not Present)".to_string(),
             igpu_name: "None (Not Present)".to_string(),
-            mesh_cluster: "versorc-libdis P2P Cluster Mesh Ready (QuickACK)".to_string(),
+            mesh_cluster: "Single-Node Multi-Tier Local Engine".to_string(),
         }
     }
 }
@@ -131,7 +131,7 @@ impl ComputeEngines {
         Self {
             dgpu_name: dgpu,
             igpu_name: igpu,
-            mesh_cluster: "versorc-libdis P2P Cluster Mesh Ready (QuickACK)".to_string(),
+            mesh_cluster: "Single-Node Multi-Tier Local Engine".to_string(),
         }
     }
 }

@@ -3,9 +3,9 @@
 // License: Apache-2.0
 // ============================================================================
 
-//! `versorc-runtime` provides the Quad-Attractor heterogeneous execution engine
-//! (dGPU + iGPU + CPU + versorc-libdis Remote Mesh), sparse Top-K MoE routing,
-//! Qwen3-Next 46GB / DeepSeek-MoE forward loops, KV-cache, and token generation.
+//! `versorc-runtime` provides the heterogeneous multi-tier execution engine
+//! (Vulkan 1.3 dGPU + iGPU UMA + CPU SIMD + NVMe `io_uring`), sparse Top-K MoE
+//! routing, quantized KV-cache, and token generation.
 
 pub mod architecture;
 pub mod attention;
