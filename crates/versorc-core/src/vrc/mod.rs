@@ -193,17 +193,45 @@ pub const fn align_to_4096(val: usize) -> usize {
     (val + 4095) & !4095
 }
 
-/// Hardware-accelerated / table CRC32 calculation for integrity verification.
-pub fn compute_crc32(bytes: &[u8]) -> u32 {
+const fn make_crc32_ieee_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ 0xEDB8_8320;
+            } else {
+                c >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_IEEE_TABLE: [u32; 256] = make_crc32_ieee_table();
+
+/// Standard IEEE 802.3 CRC32 (table-accelerated) over multiple contiguous slices.
+#[inline]
+pub fn compute_crc32_slices(slices: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (!((crc & 1) != 0) as u32).wrapping_add(1) & 0xEDB8_8320;
-            crc = (crc >> 1) ^ mask;
+    for slice in slices {
+        for &b in *slice {
+            let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC32_IEEE_TABLE[idx];
         }
     }
     !crc
+}
+
+/// Standard IEEE 802.3 CRC32 calculation for integrity verification.
+#[inline]
+pub fn compute_crc32(bytes: &[u8]) -> u32 {
+    compute_crc32_slices(&[bytes])
 }
 
 #[derive(Debug)]
@@ -639,20 +667,11 @@ impl VrcFileWriter {
                 let down_bytes = exp.down_asym64.len() as u32;
                 let total_expert_bytes = gate_bytes + up_bytes + down_bytes;
 
-                let mut crc = !0u32;
-                for &b in exp
-                    .gate_asym64
-                    .iter()
-                    .chain(exp.up_asym64.iter())
-                    .chain(exp.down_asym64.iter())
-                {
-                    crc ^= b as u32;
-                    for _ in 0..8 {
-                        let mask = (!((crc & 1) != 0) as u32).wrapping_add(1) & 0xEDB8_8320;
-                        crc = (crc >> 1) ^ mask;
-                    }
-                }
-                let expert_crc = !crc;
+                let expert_crc = compute_crc32_slices(&[
+                    &exp.gate_asym64,
+                    &exp.up_asym64,
+                    &exp.down_asym64,
+                ]);
 
                 expert_entries.push(VrcExpertEntry {
                     expert_idx: exp.expert_idx,

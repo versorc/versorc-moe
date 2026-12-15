@@ -58,6 +58,29 @@ pub struct BlockQ4_0 {
 
 const _: () = assert!(std::mem::size_of::<BlockQ4_0>() == 18);
 
+/// GGML block_q4_1: 32 weights per 20-byte block (FP16 scale `d` + FP16 min `m` + 16 packed nibbles).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub struct BlockQ4_1 {
+    pub d: u16,       // FP16 scale delta
+    pub m: u16,       // FP16 minimum offset
+    pub qs: [u8; 16], // 32 4-bit unsigned nibbles (low = j, high = j + 16)
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ4_1>() == 20);
+
+/// GGML block_q5_1: 32 weights per 24-byte block (FP16 `d` + FP16 `m` + 4B high bits + 16B nibbles).
+#[repr(C, packed)]
+#[derive(Debug, Clone, Copy)]
+pub struct BlockQ5_1 {
+    pub d: u16,
+    pub m: u16,
+    pub qh: [u8; 4],
+    pub qs: [u8; 16],
+}
+
+const _: () = assert!(std::mem::size_of::<BlockQ5_1>() == 24);
+
 /// GGML block_q5_0: 32 weights per 22-byte block
 /// (1 FP16 scale + 4 bytes of 5th-bit masks + 16 packed 4-bit nibbles).
 #[repr(C, packed)]
@@ -89,6 +112,35 @@ pub fn dequantize_block_q4_0(block: &BlockQ4_0, out: &mut [f32; 32]) {
         let x1 = ((qs[j] >> 4) as i32) - 8;
         out[j] = (x0 as f32) * d;
         out[j + 16] = (x1 as f32) * d;
+    }
+}
+
+/// Native bit-exact unpacker for BlockQ4_1 (20 bytes -> 32 floats): `x_i = q_i * d + m`.
+pub fn dequantize_block_q4_1(block: &BlockQ4_1, out: &mut [f32; 32]) {
+    let d = fp16_to_fp32(block.d);
+    let m = fp16_to_fp32(block.m);
+    let qs = block.qs;
+    for j in 0..16 {
+        let x0 = (qs[j] & 0x0F) as f32;
+        let x1 = (qs[j] >> 4) as f32;
+        out[j] = x0 * d + m;
+        out[j + 16] = x1 * d + m;
+    }
+}
+
+/// Native bit-exact unpacker for BlockQ5_1 (24 bytes -> 32 floats): `x_i = (q_i | xh_i) * d + m`.
+pub fn dequantize_block_q5_1(block: &BlockQ5_1, out: &mut [f32; 32]) {
+    let d = fp16_to_fp32(block.d);
+    let m = fp16_to_fp32(block.m);
+    let qh = u32::from_le_bytes(block.qh);
+    let qs = block.qs;
+    for j in 0..16 {
+        let xh0 = (((qh >> j) << 4) & 0x10) as u8;
+        let xh1 = ((qh >> (j + 12)) & 0x10) as u8;
+        let x0 = ((qs[j] & 0x0F) | xh0) as f32;
+        let x1 = ((qs[j] >> 4) | xh1) as f32;
+        out[j] = x0 * d + m;
+        out[j + 16] = x1 * d + m;
     }
 }
 
@@ -411,12 +463,14 @@ pub fn dequantize_tensor_chunk_into(
         return Ok(());
     }
 
-    // 3. Native 32-element block formats: Q4_0 (2), Q5_0 (6), Q8_0 (8).
+    // 3. Native 32-element block formats: Q4_0 (2), Q4_1 (3), Q5_0 (6), Q5_1 (7), Q8_0 (8).
     //    These are decoded locally with ggml-exact arithmetic; no external library required.
-    if ggml_type == 2 || ggml_type == 6 || ggml_type == 8 {
+    if matches!(ggml_type, 2 | 3 | 6 | 7 | 8) {
         let block_size = match ggml_type {
             2 => std::mem::size_of::<BlockQ4_0>(),
+            3 => std::mem::size_of::<BlockQ4_1>(),
             6 => std::mem::size_of::<BlockQ5_0>(),
+            7 => std::mem::size_of::<BlockQ5_1>(),
             _ => std::mem::size_of::<BlockQ8_0>(),
         };
         if !num_elements.is_multiple_of(32) {
@@ -446,11 +500,23 @@ pub fn dequantize_tensor_chunk_into(
                         );
                         dequantize_block_q4_0(&blk, &mut tmp);
                     }
+                    3 => {
+                        let blk = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(off) as *const BlockQ4_1
+                        );
+                        dequantize_block_q4_1(&blk, &mut tmp);
+                    }
                     6 => {
                         let blk = std::ptr::read_unaligned(
                             raw_bytes.as_ptr().add(off) as *const BlockQ5_0
                         );
                         dequantize_block_q5_0(&blk, &mut tmp);
+                    }
+                    7 => {
+                        let blk = std::ptr::read_unaligned(
+                            raw_bytes.as_ptr().add(off) as *const BlockQ5_1
+                        );
+                        dequantize_block_q5_1(&blk, &mut tmp);
                     }
                     _ => {
                         let blk = std::ptr::read_unaligned(

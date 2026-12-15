@@ -826,241 +826,7 @@ impl VrcAutonomousCompiler {
 
         let dense_layers = dense_layers?;
 
-        // 5. Extract and Quantize MoE Strata (if present)
-        let moe_layers: Option<Vec<VrcMoeLayerPayload>> = if n_experts > 0 {
-            println!(
-                "  * Crystallizing {} MoE Strata Layers into 4096B Page-Aligned {}...",
-                total_layers, codec_label
-            );
-            let layers: Result<Vec<VrcMoeLayerPayload>, String> = (0..total_layers)
-                .into_par_iter()
-                .map(|l| {
-                    let router_name = if gguf
-                        .tensors
-                        .contains_key(&format!("blk.{}.ffn_gate_inp.weight", l))
-                    {
-                        format!("blk.{}.ffn_gate_inp.weight", l)
-                    } else if gguf
-                        .tensors
-                        .contains_key(&format!("blk.{}.ffn_gate_exps.weight", l))
-                        && gguf
-                            .tensors
-                            .contains_key(&format!("blk.{}.ffn_gate.weight", l))
-                    {
-                        format!("blk.{}.ffn_gate.weight", l)
-                    } else {
-                        String::new()
-                    };
-
-                    let router_weights = if !router_name.is_empty() {
-                        if let (Some(r_info), Some(r_raw)) = (
-                            gguf.tensors.get(&router_name),
-                            gguf.get_tensor_data(&router_name),
-                        ) {
-                            let total_el = (r_info.dims[0] * r_info.dims[1]) as usize;
-                            let mut r_f32 = vec![0.0f32; total_el];
-                            dequantize_tensor_chunk_into(
-                                r_info.tensor_type,
-                                r_raw,
-                                total_el,
-                                &mut r_f32,
-                            )?;
-                            let r_u8 = unsafe {
-                                std::slice::from_raw_parts(
-                                    r_f32.as_ptr() as *const u8,
-                                    total_el * 4,
-                                )
-                            };
-                            r_u8.to_vec()
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    };
-
-                    // Shared expert (if present) or dense FFN (for leading dense layer)
-                    let (sg_name, su_name, sd_name) = if gguf
-                        .tensors
-                        .contains_key(&format!("blk.{}.ffn_gate_shexp.weight", l))
-                    {
-                        (
-                            format!("blk.{}.ffn_gate_shexp.weight", l),
-                            format!("blk.{}.ffn_up_shexp.weight", l),
-                            format!("blk.{}.ffn_down_shexp.weight", l),
-                        )
-                    } else {
-                        (
-                            format!("blk.{}.ffn_gate.weight", l),
-                            format!("blk.{}.ffn_up.weight", l),
-                            format!("blk.{}.ffn_down.weight", l),
-                        )
-                    };
-                    let shexp_payload = if let (
-                        Some(g_info),
-                        Some(g_raw),
-                        Some(u_info),
-                        Some(u_raw),
-                        Some(d_info),
-                        Some(d_raw),
-                    ) = (
-                        gguf.tensors.get(&sg_name),
-                        gguf.get_tensor_data(&sg_name),
-                        gguf.tensors.get(&su_name),
-                        gguf.get_tensor_data(&su_name),
-                        gguf.tensors.get(&sd_name),
-                        gguf.get_tensor_data(&sd_name),
-                    ) {
-                        let g_len = (g_info.dims[0] * g_info.dims[1]) as usize;
-                        let mut g_f32 = vec![0.0f32; g_len];
-                        dequantize_tensor_chunk_into(g_info.tensor_type, g_raw, g_len, &mut g_f32)?;
-
-                        let u_len = (u_info.dims[0] * u_info.dims[1]) as usize;
-                        let mut u_f32 = vec![0.0f32; u_len];
-                        dequantize_tensor_chunk_into(u_info.tensor_type, u_raw, u_len, &mut u_f32)?;
-
-                        let d_len = (d_info.dims[0] * d_info.dims[1]) as usize;
-                        let mut d_f32 = vec![0.0f32; d_len];
-                        dequantize_tensor_chunk_into(d_info.tensor_type, d_raw, d_len, &mut d_f32)?;
-
-                        let (g_asym, u_asym, d_asym) = (
-                            quantize_matrix_for_codec(
-                                codec_mode,
-                                &g_f32,
-                                g_info.dims[1] as usize,
-                                g_info.dims[0] as usize,
-                                versor_seed,
-                            )?,
-                            quantize_matrix_for_codec(
-                                codec_mode,
-                                &u_f32,
-                                u_info.dims[1] as usize,
-                                u_info.dims[0] as usize,
-                                versor_seed,
-                            )?,
-                            quantize_matrix_for_codec(
-                                codec_mode,
-                                &d_f32,
-                                d_info.dims[1] as usize,
-                                d_info.dims[0] as usize,
-                                versor_seed,
-                            )?,
-                        );
-
-                        let mut p = Vec::with_capacity(g_asym.len() + u_asym.len() + d_asym.len());
-                        p.extend_from_slice(&g_asym);
-                        p.extend_from_slice(&u_asym);
-                        p.extend_from_slice(&d_asym);
-                        p
-                    } else {
-                        Vec::new()
-                    };
-
-                    // Routed experts
-                    let gate_name = format!("blk.{}.ffn_gate_exps.weight", l);
-                    let up_name = format!("blk.{}.ffn_up_exps.weight", l);
-                    let down_name = format!("blk.{}.ffn_down_exps.weight", l);
-
-                    let mut experts = Vec::with_capacity(n_experts as usize);
-                    if let (Some(g_info), Some(u_info), Some(d_info)) = (
-                        gguf.tensors.get(&gate_name),
-                        gguf.tensors.get(&up_name),
-                        gguf.tensors.get(&down_name),
-                    ) {
-                        let gate_elements = (d_model * moe_expert_dim) as usize;
-                        let mut g_buf = vec![0.0f32; gate_elements];
-                        let mut u_buf = vec![0.0f32; gate_elements];
-                        let mut d_buf = vec![0.0f32; gate_elements];
-
-                        for e in 0..n_experts as usize {
-                            let (g_raw, g_off, g_len) = gguf
-                                .expert_slice(&gate_name, e)
-                                .ok_or_else(|| format!("Missing expert {} in {}", e, gate_name))?;
-                            dequantize_tensor_chunk_into(
-                                g_info.tensor_type,
-                                &g_raw[g_off..g_off + g_len],
-                                gate_elements,
-                                &mut g_buf,
-                            )?;
-
-                            let (u_raw, u_off, u_len) = gguf
-                                .expert_slice(&up_name, e)
-                                .ok_or_else(|| format!("Missing expert {} in {}", e, up_name))?;
-                            dequantize_tensor_chunk_into(
-                                u_info.tensor_type,
-                                &u_raw[u_off..u_off + u_len],
-                                gate_elements,
-                                &mut u_buf,
-                            )?;
-
-                            let (d_raw, d_off, d_len) = gguf
-                                .expert_slice(&down_name, e)
-                                .ok_or_else(|| format!("Missing expert {} in {}", e, down_name))?;
-                            dequantize_tensor_chunk_into(
-                                d_info.tensor_type,
-                                &d_raw[d_off..d_off + d_len],
-                                gate_elements,
-                                &mut d_buf,
-                            )?;
-
-                            let layer_exp_codec = match cold_override {
-                                Some((start_l, cold_c)) if l >= start_l => cold_c,
-                                _ => codec_mode,
-                            };
-                            let (gate_asym64, up_asym64, down_asym64, format_type) = (
-                                quantize_matrix_for_codec(
-                                    layer_exp_codec,
-                                    &g_buf,
-                                    moe_expert_dim as usize,
-                                    d_model as usize,
-                                    versor_seed,
-                                )?,
-                                quantize_matrix_for_codec(
-                                    layer_exp_codec,
-                                    &u_buf,
-                                    moe_expert_dim as usize,
-                                    d_model as usize,
-                                    versor_seed,
-                                )?,
-                                quantize_matrix_for_codec(
-                                    layer_exp_codec,
-                                    &d_buf,
-                                    d_model as usize,
-                                    moe_expert_dim as usize,
-                                    versor_seed,
-                                )?,
-                                layer_exp_codec.expert_format(),
-                            );
-
-                            experts.push(VrcMoeExpertPayload {
-                                expert_idx: e as u32,
-                                gate_asym64,
-                                up_asym64,
-                                down_asym64,
-                                format_type,
-                            });
-                        }
-                    }
-
-                    Ok(VrcMoeLayerPayload {
-                        layer_idx: l as u32,
-                        n_experts,
-                        top_k: n_experts_active,
-                        d_ff_exp: moe_expert_dim,
-                        router_weights,
-                        shexp_payload,
-                        routing_scale,
-                        norm_topk_prob,
-                        experts,
-                    })
-                })
-                .collect();
-            Some(layers?)
-        } else {
-            None
-        };
-
-        // 6. Write Unified .vrc v6 Container
+        // 5. Build Unified .vrc v6 Header & Stream MoE Strata Layer-by-Layer
         let mut flags = 0u32;
         if n_experts > 0 {
             flags |= VRC_FLAG_AUTONOMOUS_MOE;
@@ -1156,7 +922,8 @@ impl VrcAutonomousCompiler {
             .metadata
             .get("tokenizer.ggml.add_bos_token")
             .map(|v| !format!("{:?}", v).contains("false"));
-        let tokenizer_type = VrcTokenizerHeader::encode_tokenizer_type(0, pre_tokenizer_kind, add_bos_opt);
+        let tokenizer_type =
+            VrcTokenizerHeader::encode_tokenizer_type(0, pre_tokenizer_kind, add_bos_opt);
 
         let tok_header = VrcTokenizerHeader {
             string_pool_bytes: string_pool.len() as u64,
@@ -1173,11 +940,19 @@ impl VrcAutonomousCompiler {
         };
 
         let chat_template = gguf.get_string("tokenizer.chat_template").map(str::to_owned);
+        let n_moe_layers = if n_experts > 0 { total_layers } else { 0 };
+        if n_moe_layers > 0 {
+            println!(
+                "  * Streaming {} MoE Strata Layers into 4096B Page-Aligned {} (low-RAM layer-by-layer)...",
+                n_moe_layers, codec_label
+            );
+        } else {
+            println!(
+                "  * Serializing 64B & 4096B page-aligned standalone .vrc v6 container to disk..."
+            );
+        }
 
-        println!(
-            "  * Serializing 64B & 4096B page-aligned standalone .vrc v6 container to disk..."
-        );
-        VrcAutonomousWriter::write_to_file_with_chat_template(
+        VrcAutonomousWriter::write_to_file_streaming(
             output_vrc.as_ref(),
             header,
             tok_header,
@@ -1191,7 +966,240 @@ impl VrcAutonomousCompiler {
             &output_norm,
             &output_weight_payload,
             &dense_layers,
-            moe_layers.as_deref(),
+            n_moe_layers,
+            |l| {
+                let router_name = if gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.ffn_gate_inp.weight", l))
+                {
+                    format!("blk.{}.ffn_gate_inp.weight", l)
+                } else if gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.ffn_gate_exps.weight", l))
+                    && gguf
+                        .tensors
+                        .contains_key(&format!("blk.{}.ffn_gate.weight", l))
+                {
+                    format!("blk.{}.ffn_gate.weight", l)
+                } else {
+                    String::new()
+                };
+
+                let router_weights = if !router_name.is_empty() {
+                    if let (Some(r_info), Some(r_raw)) = (
+                        gguf.tensors.get(&router_name),
+                        gguf.get_tensor_data(&router_name),
+                    ) {
+                        let total_el = (r_info.dims[0] * r_info.dims[1]) as usize;
+                        let mut r_f32 = vec![0.0f32; total_el];
+                        dequantize_tensor_chunk_into(
+                            r_info.tensor_type,
+                            r_raw,
+                            total_el,
+                            &mut r_f32,
+                        )?;
+                        let r_u8 = unsafe {
+                            std::slice::from_raw_parts(
+                                r_f32.as_ptr() as *const u8,
+                                total_el * 4,
+                            )
+                        };
+                        r_u8.to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                // Shared expert (if present) or dense FFN (for leading dense layer)
+                let (sg_name, su_name, sd_name) = if gguf
+                    .tensors
+                    .contains_key(&format!("blk.{}.ffn_gate_shexp.weight", l))
+                {
+                    (
+                        format!("blk.{}.ffn_gate_shexp.weight", l),
+                        format!("blk.{}.ffn_up_shexp.weight", l),
+                        format!("blk.{}.ffn_down_shexp.weight", l),
+                    )
+                } else {
+                    (
+                        format!("blk.{}.ffn_gate.weight", l),
+                        format!("blk.{}.ffn_up.weight", l),
+                        format!("blk.{}.ffn_down.weight", l),
+                    )
+                };
+                let shexp_payload = if let (
+                    Some(g_info),
+                    Some(g_raw),
+                    Some(u_info),
+                    Some(u_raw),
+                    Some(d_info),
+                    Some(d_raw),
+                ) = (
+                    gguf.tensors.get(&sg_name),
+                    gguf.get_tensor_data(&sg_name),
+                    gguf.tensors.get(&su_name),
+                    gguf.get_tensor_data(&su_name),
+                    gguf.tensors.get(&sd_name),
+                    gguf.get_tensor_data(&sd_name),
+                ) {
+                    let g_len = (g_info.dims[0] * g_info.dims[1]) as usize;
+                    let mut g_f32 = vec![0.0f32; g_len];
+                    dequantize_tensor_chunk_into(g_info.tensor_type, g_raw, g_len, &mut g_f32)?;
+
+                    let u_len = (u_info.dims[0] * u_info.dims[1]) as usize;
+                    let mut u_f32 = vec![0.0f32; u_len];
+                    dequantize_tensor_chunk_into(u_info.tensor_type, u_raw, u_len, &mut u_f32)?;
+
+                    let d_len = (d_info.dims[0] * d_info.dims[1]) as usize;
+                    let mut d_f32 = vec![0.0f32; d_len];
+                    dequantize_tensor_chunk_into(d_info.tensor_type, d_raw, d_len, &mut d_f32)?;
+
+                    let (g_asym, u_asym, d_asym) = (
+                        quantize_matrix_for_codec(
+                            codec_mode,
+                            &g_f32,
+                            g_info.dims[1] as usize,
+                            g_info.dims[0] as usize,
+                            versor_seed,
+                        )?,
+                        quantize_matrix_for_codec(
+                            codec_mode,
+                            &u_f32,
+                            u_info.dims[1] as usize,
+                            u_info.dims[0] as usize,
+                            versor_seed,
+                        )?,
+                        quantize_matrix_for_codec(
+                            codec_mode,
+                            &d_f32,
+                            d_info.dims[1] as usize,
+                            d_info.dims[0] as usize,
+                            versor_seed,
+                        )?,
+                    );
+
+                    let mut p = Vec::with_capacity(g_asym.len() + u_asym.len() + d_asym.len());
+                    p.extend_from_slice(&g_asym);
+                    p.extend_from_slice(&u_asym);
+                    p.extend_from_slice(&d_asym);
+                    p
+                } else {
+                    Vec::new()
+                };
+
+                // Routed experts: parallelize across `0..n_experts` inside this layer
+                // so all CPU cores stay busy while only 1 layer resides in RAM.
+                let gate_name = format!("blk.{}.ffn_gate_exps.weight", l);
+                let up_name = format!("blk.{}.ffn_up_exps.weight", l);
+                let down_name = format!("blk.{}.ffn_down_exps.weight", l);
+
+                let experts = if let (Some(g_info), Some(u_info), Some(d_info)) = (
+                    gguf.tensors.get(&gate_name),
+                    gguf.tensors.get(&up_name),
+                    gguf.tensors.get(&down_name),
+                ) {
+                    let gate_elements = (d_model * moe_expert_dim) as usize;
+                    let layer_exp_codec = match cold_override {
+                        Some((start_l, cold_c)) if l >= start_l => cold_c,
+                        _ => codec_mode,
+                    };
+                    let res: Result<Vec<VrcMoeExpertPayload>, String> = (0..n_experts as usize)
+                        .into_par_iter()
+                        .map(|e| {
+                            let mut g_buf = vec![0.0f32; gate_elements];
+                            let (g_raw, g_off, g_len) = gguf
+                                .expert_slice(&gate_name, e)
+                                .ok_or_else(|| format!("Missing expert {} in {}", e, gate_name))?;
+                            dequantize_tensor_chunk_into(
+                                g_info.tensor_type,
+                                &g_raw[g_off..g_off + g_len],
+                                gate_elements,
+                                &mut g_buf,
+                            )?;
+                            let gate_asym64 = quantize_matrix_for_codec(
+                                layer_exp_codec,
+                                &g_buf,
+                                moe_expert_dim as usize,
+                                d_model as usize,
+                                versor_seed,
+                            )?;
+                            drop(g_buf);
+
+                            let mut u_buf = vec![0.0f32; gate_elements];
+                            let (u_raw, u_off, u_len) = gguf
+                                .expert_slice(&up_name, e)
+                                .ok_or_else(|| format!("Missing expert {} in {}", e, up_name))?;
+                            dequantize_tensor_chunk_into(
+                                u_info.tensor_type,
+                                &u_raw[u_off..u_off + u_len],
+                                gate_elements,
+                                &mut u_buf,
+                            )?;
+                            let up_asym64 = quantize_matrix_for_codec(
+                                layer_exp_codec,
+                                &u_buf,
+                                moe_expert_dim as usize,
+                                d_model as usize,
+                                versor_seed,
+                            )?;
+                            drop(u_buf);
+
+                            let mut d_buf = vec![0.0f32; gate_elements];
+                            let (d_raw, d_off, d_len) = gguf
+                                .expert_slice(&down_name, e)
+                                .ok_or_else(|| format!("Missing expert {} in {}", e, down_name))?;
+                            dequantize_tensor_chunk_into(
+                                d_info.tensor_type,
+                                &d_raw[d_off..d_off + d_len],
+                                gate_elements,
+                                &mut d_buf,
+                            )?;
+                            let down_asym64 = quantize_matrix_for_codec(
+                                layer_exp_codec,
+                                &d_buf,
+                                d_model as usize,
+                                moe_expert_dim as usize,
+                                versor_seed,
+                            )?;
+                            drop(d_buf);
+
+                            Ok(VrcMoeExpertPayload {
+                                expert_idx: e as u32,
+                                gate_asym64,
+                                up_asym64,
+                                down_asym64,
+                                format_type: layer_exp_codec.expert_format(),
+                            })
+                        })
+                        .collect();
+                    res?
+                } else {
+                    Vec::new()
+                };
+
+                if (l + 1) % 6 == 0 || l + 1 == n_moe_layers {
+                    println!(
+                        "    [MoE {}/{}] crystallized & streaming to disk ({:.1}s elapsed)",
+                        l + 1,
+                        n_moe_layers,
+                        t_start.elapsed().as_secs_f64()
+                    );
+                }
+
+                Ok(VrcMoeLayerPayload {
+                    layer_idx: l as u32,
+                    n_experts,
+                    top_k: n_experts_active,
+                    d_ff_exp: moe_expert_dim,
+                    router_weights,
+                    shexp_payload,
+                    routing_scale,
+                    norm_topk_prob,
+                    experts,
+                })
+            },
         )
         .map_err(|e| format!("Failed to write autonomous .vrc file: {:?}", e))?;
 

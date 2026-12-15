@@ -7,11 +7,14 @@
 // ============================================================================
 
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Seek, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use super::{
-    align_to_4096, align_to_64, VrcError, VrcExpertEntry, VrcMoeLayerHeader, VrcMoeLayerPayload,
+    align_to_4096, align_to_64, compute_crc32_slices, VrcError, VrcExpertEntry, VrcMoeLayerHeader,
+    VrcMoeLayerPayload,
 };
 
 pub const VRC_MAGIC_V6: [u8; 4] = *b"VRC6";
@@ -1263,20 +1266,11 @@ impl VrcAutonomousWriter {
                     let down_bytes = exp.down_asym64.len() as u32;
                     let total_expert_bytes = gate_bytes + up_bytes + down_bytes;
 
-                    let mut crc = !0u32;
-                    for &b in exp
-                        .gate_asym64
-                        .iter()
-                        .chain(exp.up_asym64.iter())
-                        .chain(exp.down_asym64.iter())
-                    {
-                        crc ^= b as u32;
-                        for _ in 0..8 {
-                            let mask = (!((crc & 1) != 0) as u32).wrapping_add(1) & 0xEDB8_8320;
-                            crc = (crc >> 1) ^ mask;
-                        }
-                    }
-                    let expert_crc = !crc;
+                    let expert_crc = compute_crc32_slices(&[
+                        &exp.gate_asym64,
+                        &exp.up_asym64,
+                        &exp.down_asym64,
+                    ]);
 
                     expert_entries.push(VrcExpertEntry {
                         expert_idx: exp.expert_idx,
@@ -1429,6 +1423,377 @@ impl VrcAutonomousWriter {
         writer.flush()?;
         Ok(())
     }
+
+    /// Streaming `.vrc v6` writer that crystallizes and flushes MoE strata one
+    /// layer at a time so compiling 30B–100B+ MoE models stays under `< 2 GiB`
+    /// peak heap RAM instead of materializing every quantized expert in memory.
+    /// Produces a container byte-for-byte identical to `write_to_file_with_chat_template`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_to_file_streaming<P, F>(
+        path: P,
+        mut header: VrcAutonomousHeader,
+        mut tok_header: VrcTokenizerHeader,
+        string_offsets: &[u32],
+        string_pool: &[u8],
+        merges: &[VrcBpeMergeEntry],
+        token_scores: &[f32],
+        chat_template: Option<&str>,
+        mut global_tensors: VrcGlobalTensorsHeader,
+        token_embd: &[u8],
+        output_norm: &[f32],
+        output_weight: &[u8],
+        dense_layers: &[VrcAutonomousDenseLayerPayload],
+        n_moe_layers: usize,
+        mut produce_moe_layer: F,
+    ) -> Result<(), VrcError>
+    where
+        P: AsRef<Path>,
+        F: FnMut(usize) -> Result<VrcMoeLayerPayload, String>,
+    {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, file);
+
+        // Section 0: Main Header (128 bytes)
+        let header_bytes = 128usize;
+        let mut current_offset = align_to_64(header_bytes);
+
+        // Section 1: Tokenizer Header + Slices
+        header.tokenizer_offset = current_offset as u64;
+        current_offset += 64usize;
+
+        current_offset = align_to_64(current_offset);
+        tok_header.string_offsets_offset = current_offset as u64;
+        current_offset += align_to_64(string_offsets.len() * 4);
+
+        current_offset = align_to_64(current_offset);
+        tok_header.string_pool_offset = current_offset as u64;
+        tok_header.string_pool_bytes = string_pool.len() as u64;
+        current_offset += align_to_64(string_pool.len());
+
+        current_offset = align_to_64(current_offset);
+        tok_header.merges_table_offset = current_offset as u64;
+        tok_header.n_merges = merges.len() as u32;
+        current_offset += align_to_64(std::mem::size_of_val(merges));
+
+        current_offset = align_to_64(current_offset);
+        tok_header.token_scores_offset = current_offset as u64;
+        current_offset += align_to_64(token_scores.len() * 4);
+
+        let chat_template_slot = if let Some(tpl) = chat_template.filter(|s| !s.is_empty()) {
+            header.flags |= VRC_FLAG_AUTONOMOUS_CHAT_TEMPLATE;
+            current_offset = align_to_64(current_offset);
+            let off = current_offset;
+            current_offset += align_to_64(4 + tpl.len());
+            Some((off, tpl.as_bytes()))
+        } else {
+            None
+        };
+
+        // Section 2: Global Tensors
+        current_offset = align_to_64(current_offset);
+        header.global_tensors_offset = current_offset as u64;
+        current_offset += 64;
+
+        current_offset = align_to_64(current_offset);
+        global_tensors.token_embd_offset = current_offset as u64;
+        global_tensors.token_embd_bytes = token_embd.len() as u64;
+        current_offset += align_to_64(token_embd.len());
+
+        current_offset = align_to_64(current_offset);
+        global_tensors.output_norm_offset = current_offset as u64;
+        global_tensors.output_norm_bytes = (output_norm.len() * 4) as u64;
+        current_offset += align_to_64(output_norm.len() * 4);
+
+        current_offset = align_to_64(current_offset);
+        global_tensors.output_weight_offset = current_offset as u64;
+        global_tensors.output_weight_bytes = output_weight.len() as u64;
+        current_offset += align_to_64(output_weight.len());
+
+        // Section 3: Dense Layers Table and Payloads
+        current_offset = align_to_64(current_offset);
+        header.layer_table_offset = current_offset as u64;
+        let n_layers = dense_layers.len();
+        let layer_table_bytes = n_layers * std::mem::size_of::<VrcLayerDenseDescriptor>();
+        current_offset += align_to_64(layer_table_bytes);
+
+        let mut layer_descriptors = Vec::with_capacity(n_layers);
+        for l in dense_layers {
+            current_offset = align_to_64(current_offset);
+            let attn_norm_off = current_offset as u64;
+            current_offset += align_to_64(l.attn_norm.len() * 4);
+
+            current_offset = align_to_64(current_offset);
+            let attn_q_off = current_offset as u64;
+            current_offset += align_to_64(l.attn_q.len());
+
+            current_offset = align_to_64(current_offset);
+            let attn_k_off = current_offset as u64;
+            current_offset += align_to_64(l.attn_k.len());
+
+            current_offset = align_to_64(current_offset);
+            let attn_v_off = current_offset as u64;
+            current_offset += align_to_64(l.attn_v.len());
+
+            current_offset = align_to_64(current_offset);
+            let attn_out_off = current_offset as u64;
+            current_offset += align_to_64(l.attn_out.len());
+
+            current_offset = align_to_64(current_offset);
+            let ffn_norm_off = current_offset as u64;
+            current_offset += align_to_64(l.ffn_norm.len() * 4);
+
+            let qk_norm_off = if !l.qk_norm.is_empty() {
+                current_offset = align_to_64(current_offset);
+                let off = current_offset as u64;
+                current_offset += align_to_64(l.qk_norm.len() * 4);
+                off
+            } else {
+                0
+            };
+
+            layer_descriptors.push(VrcLayerDenseDescriptor {
+                attn_norm_offset: attn_norm_off,
+                attn_q_offset: attn_q_off,
+                attn_k_offset: attn_k_off,
+                attn_v_offset: attn_v_off,
+                attn_out_offset: attn_out_off,
+                ffn_norm_offset: ffn_norm_off,
+                qk_norm_offset: qk_norm_off,
+                layer_idx: l.layer_idx,
+                format_flags: l.format_flags,
+            });
+        }
+
+        // Section 4 header reservation (if MoE)
+        let moe_layer_table_bytes = if n_moe_layers > 0 {
+            header.flags |= VRC_FLAG_AUTONOMOUS_MOE;
+            current_offset = align_to_4096(current_offset);
+            header.moe_strata_offset = current_offset as u64;
+            let table_bytes = n_moe_layers * std::mem::size_of::<VrcMoeLayerHeader>();
+            current_offset += align_to_64(table_bytes);
+            table_bytes
+        } else {
+            0
+        };
+
+        // --- Write Sections 0..3 sequentially using tracked cursor (zero extra flushes) ---
+        let mut pos = 0usize;
+        write_tracked(&mut writer, &mut pos, bytemuck::bytes_of(&header))?;
+
+        pad_to_tracked(&mut writer, &mut pos, header.tokenizer_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::bytes_of(&tok_header))?;
+
+        pad_to_tracked(&mut writer, &mut pos, tok_header.string_offsets_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(string_offsets))?;
+
+        pad_to_tracked(&mut writer, &mut pos, tok_header.string_pool_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, string_pool)?;
+
+        pad_to_tracked(&mut writer, &mut pos, tok_header.merges_table_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(merges))?;
+
+        pad_to_tracked(&mut writer, &mut pos, tok_header.token_scores_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(token_scores))?;
+
+        if let Some((tpl_off, tpl_bytes)) = chat_template_slot {
+            pad_to_tracked(&mut writer, &mut pos, tpl_off)?;
+            let tpl_len = tpl_bytes.len() as u32;
+            write_tracked(&mut writer, &mut pos, &tpl_len.to_le_bytes())?;
+            write_tracked(&mut writer, &mut pos, tpl_bytes)?;
+        }
+
+        pad_to_tracked(&mut writer, &mut pos, header.global_tensors_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::bytes_of(&global_tensors))?;
+
+        pad_to_tracked(&mut writer, &mut pos, global_tensors.token_embd_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, token_embd)?;
+
+        pad_to_tracked(&mut writer, &mut pos, global_tensors.output_norm_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(output_norm))?;
+
+        pad_to_tracked(&mut writer, &mut pos, global_tensors.output_weight_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, output_weight)?;
+
+        pad_to_tracked(&mut writer, &mut pos, header.layer_table_offset as usize)?;
+        write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(&layer_descriptors))?;
+
+        for (i, l) in dense_layers.iter().enumerate() {
+            let desc = &layer_descriptors[i];
+            pad_to_tracked(&mut writer, &mut pos, desc.attn_norm_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(&l.attn_norm))?;
+
+            pad_to_tracked(&mut writer, &mut pos, desc.attn_q_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, &l.attn_q)?;
+
+            pad_to_tracked(&mut writer, &mut pos, desc.attn_k_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, &l.attn_k)?;
+
+            pad_to_tracked(&mut writer, &mut pos, desc.attn_v_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, &l.attn_v)?;
+
+            pad_to_tracked(&mut writer, &mut pos, desc.attn_out_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, &l.attn_out)?;
+
+            pad_to_tracked(&mut writer, &mut pos, desc.ffn_norm_offset as usize)?;
+            write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(&l.ffn_norm))?;
+
+            if desc.qk_norm_offset > 0 {
+                pad_to_tracked(&mut writer, &mut pos, desc.qk_norm_offset as usize)?;
+                write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(&l.qk_norm))?;
+            }
+        }
+
+        // --- Section 4: Stream MoE Strata layer-by-layer ---
+        let mut moe_headers = Vec::with_capacity(n_moe_layers);
+        if n_moe_layers > 0 {
+            pad_to_tracked(&mut writer, &mut pos, header.moe_strata_offset as usize)?;
+            let placeholder_table = vec![0u8; moe_layer_table_bytes];
+            write_tracked(&mut writer, &mut pos, &placeholder_table)?;
+
+            for l_idx in 0..n_moe_layers {
+                let layer =
+                    produce_moe_layer(l_idx).map_err(|e| VrcError::Io(std::io::Error::other(e)))?;
+
+                current_offset = align_to_64(current_offset);
+                let n_exp = layer.experts.len();
+                let expert_table_off = current_offset;
+                let expert_table_bytes = n_exp * std::mem::size_of::<VrcExpertEntry>();
+                current_offset += align_to_64(expert_table_bytes);
+
+                let router_off = current_offset;
+                let router_bytes = layer.router_weights.len();
+                current_offset += align_to_64(router_bytes);
+
+                let shexp_off = current_offset;
+                let shexp_bytes = layer.shexp_payload.len();
+                current_offset += align_to_64(shexp_bytes);
+
+                let expert_crcs: Vec<u32> = layer
+                    .experts
+                    .par_iter()
+                    .map(|exp| {
+                        compute_crc32_slices(&[
+                            &exp.gate_asym64,
+                            &exp.up_asym64,
+                            &exp.down_asym64,
+                        ])
+                    })
+                    .collect();
+
+                let mut expert_entries = Vec::with_capacity(n_exp);
+                for (e_i, exp) in layer.experts.iter().enumerate() {
+                    current_offset = align_to_4096(current_offset);
+                    let cold_off = current_offset;
+                    let gate_bytes = exp.gate_asym64.len() as u32;
+                    let up_bytes = exp.up_asym64.len() as u32;
+                    let down_bytes = exp.down_asym64.len() as u32;
+                    let total_expert_bytes = gate_bytes + up_bytes + down_bytes;
+
+                    expert_entries.push(VrcExpertEntry {
+                        expert_idx: exp.expert_idx,
+                        hot_neurons_count: 0,
+                        cold_clusters_count: 0,
+                        hot_block_bytes: 0,
+                        hot_block_offset: 0,
+                        cold_payload_offset: cold_off as u64,
+                        cold_payload_bytes: total_expert_bytes,
+                        crc32: expert_crcs[e_i],
+                        gate_bytes,
+                        up_bytes,
+                        down_bytes,
+                        format_type: exp.format_type,
+                        _pad: [0; 8],
+                    });
+
+                    current_offset += total_expert_bytes as usize;
+                }
+
+                let mh = VrcMoeLayerHeader {
+                    n_experts: layer.n_experts,
+                    top_k: layer.top_k,
+                    d_ff_exp: layer.d_ff_exp,
+                    router_bytes: router_bytes as u32,
+                    router_offset: router_off as u64,
+                    expert_table_offset: expert_table_off as u64,
+                    shexp_offset: shexp_off as u64,
+                    shexp_bytes: shexp_bytes as u32,
+                    routing_scale: layer.routing_scale,
+                    norm_topk_prob: if layer.norm_topk_prob { 1 } else { 0 },
+                    _pad: [0; 12],
+                };
+
+                pad_to_tracked(&mut writer, &mut pos, mh.expert_table_offset as usize)?;
+                write_tracked(&mut writer, &mut pos, bytemuck::cast_slice(&expert_entries))?;
+
+                pad_to_tracked(&mut writer, &mut pos, mh.router_offset as usize)?;
+                write_tracked(&mut writer, &mut pos, &layer.router_weights)?;
+
+                pad_to_tracked(&mut writer, &mut pos, mh.shexp_offset as usize)?;
+                write_tracked(&mut writer, &mut pos, &layer.shexp_payload)?;
+
+                for (e_idx, exp) in layer.experts.iter().enumerate() {
+                    let ee = &expert_entries[e_idx];
+                    pad_to_tracked(&mut writer, &mut pos, ee.cold_payload_offset as usize)?;
+                    write_tracked(&mut writer, &mut pos, &exp.gate_asym64)?;
+                    write_tracked(&mut writer, &mut pos, &exp.up_asym64)?;
+                    write_tracked(&mut writer, &mut pos, &exp.down_asym64)?;
+                }
+
+                moe_headers.push(mh);
+                // `layer` drops right here so quantized expert buffers are freed immediately.
+            }
+        }
+
+        header.total_file_bytes = current_offset as u64;
+        header.header_blake3_prefix = 0x5652_4336_4155_544F; // "VRC6AUTO"
+
+        writer.flush()?;
+        let mut file = writer.into_inner().map_err(|e| VrcError::Io(e.into_error()))?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytemuck::bytes_of(&header))?;
+        if n_moe_layers > 0 {
+            file.seek(SeekFrom::Start(header.moe_strata_offset))?;
+            file.write_all(bytemuck::cast_slice(&moe_headers))?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+}
+
+#[inline]
+fn write_tracked<W: Write>(writer: &mut W, pos: &mut usize, data: &[u8]) -> Result<(), VrcError> {
+    writer.write_all(data)?;
+    *pos += data.len();
+    Ok(())
+}
+
+#[inline]
+fn pad_to_tracked<W: Write>(
+    writer: &mut W,
+    pos: &mut usize,
+    target_offset: usize,
+) -> Result<(), VrcError> {
+    if target_offset < *pos {
+        return Err(VrcError::BoundsViolation(
+            "Target offset is behind stream position",
+        ));
+    }
+    let pad_len = target_offset - *pos;
+    if pad_len > 0 {
+        let zeros = [0u8; 4096];
+        let mut rem = pad_len;
+        while rem > 0 {
+            let chunk = rem.min(zeros.len());
+            writer.write_all(&zeros[..chunk])?;
+            *pos += chunk;
+            rem -= chunk;
+        }
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1610,5 +1975,159 @@ mod tests {
         let _ = std::fs::remove_file(file_path);
         let _ = std::fs::remove_file(corrupt_path);
         let _ = std::fs::remove_file(misaligned_path);
+    }
+
+    #[test]
+    fn test_vrc_autonomous_streaming_matches_batch_byte_for_byte() {
+        assert_eq!(super::super::compute_crc32(b"123456789"), 0xCBF4_3926);
+
+        let temp_dir = std::env::temp_dir();
+        let batch_path = temp_dir.join("test_autonomous_batch_eq.vrc");
+        let stream_path = temp_dir.join("test_autonomous_stream_eq.vrc");
+
+        let header = VrcAutonomousHeader {
+            magic: VRC_MAGIC_V6,
+            version: VRC_VERSION_6,
+            flags: VRC_FLAG_AUTONOMOUS_MOE | VRC_FLAG_AUTONOMOUS_CLIFFORD4_DP4A,
+            vocab_size: 4,
+            tokenizer_offset: 0,
+            global_tensors_offset: 0,
+            layer_table_offset: 0,
+            moe_strata_offset: 0,
+            total_file_bytes: 0,
+            header_blake3_prefix: 0,
+            d_model: 128,
+            n_layers: 2,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 64,
+            ffn_hidden_dim: 128,
+            moe_expert_dim: 128,
+            n_experts: 2,
+            n_experts_active: 1,
+            n_shared_experts: 0,
+            rope_freq_base: 10000.0,
+            rms_norm_eps: 1e-5,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            attention_scale: 0.0,
+            logit_scale: 1.0,
+        };
+        let tok_header = VrcTokenizerHeader {
+            string_pool_bytes: 4,
+            string_offsets_offset: 0,
+            string_pool_offset: 0,
+            merges_table_offset: 0,
+            token_scores_offset: 0,
+            vocab_size: 4,
+            n_merges: 0,
+            bos_token_id: 0,
+            eos_token_id: 1,
+            pad_token_id: 0,
+            tokenizer_type: 0,
+        };
+        let global_tensors = VrcGlobalTensorsHeader {
+            token_embd_offset: 0,
+            token_embd_bytes: 0,
+            output_norm_offset: 0,
+            output_norm_bytes: 0,
+            output_weight_offset: 0,
+            output_weight_bytes: 0,
+            embd_format: VRC_TENSOR_FORMAT_FP16,
+            output_format: VRC_TENSOR_FORMAT_CLIFFORD4_DP4A,
+            versor_seed: VRC_CLIFFORD3_DEFAULT_SEED,
+        };
+        let q_bytes = clifford_matrix_bytes_for_format(VRC_TENSOR_FORMAT_CLIFFORD4_DP4A, 128, 128);
+        let dense: Vec<_> = (0..2)
+            .map(|l| VrcAutonomousDenseLayerPayload {
+                layer_idx: l,
+                attn_norm: vec![1.0; 128],
+                attn_q: vec![0x11 + l as u8; q_bytes],
+                attn_k: vec![0x22 + l as u8; q_bytes],
+                attn_v: vec![0x33 + l as u8; q_bytes],
+                attn_out: vec![0x44 + l as u8; q_bytes],
+                ffn_norm: vec![1.0; 128],
+                qk_norm: vec![1.0; 256],
+                format_flags: VRC_TENSOR_FORMAT_CLIFFORD4_DP4A,
+            })
+            .collect();
+        let make_moe_layer = |l: usize| crate::vrc::VrcMoeLayerPayload {
+            layer_idx: l as u32,
+            n_experts: 2,
+            top_k: 1,
+            d_ff_exp: 128,
+            router_weights: vec![0x01 + l as u8; 2 * 128 * 4],
+            shexp_payload: Vec::new(),
+            routing_scale: 1.0,
+            norm_topk_prob: true,
+            experts: vec![
+                crate::vrc::VrcMoeExpertPayload {
+                    expert_idx: 0,
+                    gate_asym64: vec![0xAA ^ l as u8; q_bytes],
+                    up_asym64: vec![0xBB ^ l as u8; q_bytes],
+                    down_asym64: vec![0xCC ^ l as u8; q_bytes],
+                    format_type: crate::vrc::VRC_EXPERT_FORMAT_CLIFFORD4_DP4A,
+                },
+                crate::vrc::VrcMoeExpertPayload {
+                    expert_idx: 1,
+                    gate_asym64: vec![0xDD ^ l as u8; q_bytes],
+                    up_asym64: vec![0xEE ^ l as u8; q_bytes],
+                    down_asym64: vec![0xFF ^ l as u8; q_bytes],
+                    format_type: crate::vrc::VRC_EXPERT_FORMAT_CLIFFORD4_DP4A,
+                },
+            ],
+        };
+        let moe = vec![make_moe_layer(0), make_moe_layer(1)];
+        let embd = vec![0u8; 4 * 128 * 2];
+        let out_norm = vec![1.0f32; 128];
+        let out_w = vec![0u8; clifford_matrix_bytes_for_format(VRC_TENSOR_FORMAT_CLIFFORD4_DP4A, 4, 128)];
+
+        VrcAutonomousWriter::write_to_file_with_chat_template(
+            &batch_path,
+            header,
+            tok_header,
+            &[0, 1, 2, 3, 4],
+            b"abcd",
+            &[],
+            &[0.0; 4],
+            Some("{% for m in messages %}{{ m.content }}{% endfor %}"),
+            global_tensors,
+            &embd,
+            &out_norm,
+            &out_w,
+            &dense,
+            Some(&moe),
+        )
+        .expect("batch write");
+
+        VrcAutonomousWriter::write_to_file_streaming(
+            &stream_path,
+            header,
+            tok_header,
+            &[0, 1, 2, 3, 4],
+            b"abcd",
+            &[],
+            &[0.0; 4],
+            Some("{% for m in messages %}{{ m.content }}{% endfor %}"),
+            global_tensors,
+            &embd,
+            &out_norm,
+            &out_w,
+            &dense,
+            2,
+            |l| Ok(make_moe_layer(l)),
+        )
+        .expect("streaming write");
+
+        let b1 = std::fs::read(&batch_path).expect("read batch");
+        let b2 = std::fs::read(&stream_path).expect("read stream");
+        assert_eq!(b1, b2, "streaming writer must match batch writer byte-for-byte");
+
+        let model = VrcAutonomousModel::open(&stream_path).expect("open streamed v6");
+        assert_eq!(model.header.total_file_bytes as usize, b2.len());
+        assert_eq!(model.moe_expert_bytes(1, 1).unwrap().len(), q_bytes * 3);
+
+        let _ = std::fs::remove_file(batch_path);
+        let _ = std::fs::remove_file(stream_path);
     }
 }
