@@ -292,7 +292,7 @@ static void ggml_versorc_ffn_callback(struct ggml_tensor* dst, const struct ggml
 
 The table below catalogs the exact correlation between legacy modules in `01_versorc-ai` / `02_versorc` and the current unified architecture:
 
-| Functional Component | Legacy Path in `01_versorc-ai` | Homologated Path in `02_versorc-moe` | Current Architectural Status |
+| Functional Component | Legacy Path (`versorc-ai`) | Unified Path (`versorc-moe`) | Current Architectural Status |
 | :--- | :--- | :--- | :--- |
 | **Elastic VMM ($W \oplus X$)** | `crates/cnet-sys-drivers/src/vmm_elastic.rs` | `crates/versorc-core/src/vmm/vmm_elastic.rs` | Fully supported with `MADV_HUGEPAGE` & `MADV_WILLNEED`. |
 | **Direct I/O DMA Ingestion** | *(Nonexistent in v1)* | `crates/versorc-core/src/vmm/direct_io.rs` | Standardized via `DirectAlignedBuffer` and `O_DIRECT`. |

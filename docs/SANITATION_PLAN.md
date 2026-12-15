@@ -1,17 +1,17 @@
 # Comprehensive Consolidation & Sanitation Plan — `versorc-moe` + `versorc-math`
 
-> **Guiding Principle:** Preserve in full both the systems-engineering runtime implemented in [`Cargo.toml`](../Cargo.toml) (`02_versorc-moe`: Vulkan single-submit Path A execution, `VrcAsym64` INT4, multi-stratum `PhysicalTierStore` Path B, P2P `versorc-libdis`, OpenAI/Ollama server + `llguidance`) and the geometric-algebra dimensionality-reduction architecture consolidated in `00_versorc-math` (`v0.1.2`, commit `652e0ac`, `tag: v0.1.2`: `Clifford3` / `DyadicWalshVersor`), quarantining only empirically refuted prototypes, cross-crate duplicates, and broken contracts.
+> **Guiding Principle:** Preserve in full both the systems-engineering runtime implemented in [`Cargo.toml`](../Cargo.toml) (`versorc-moe`: Vulkan single-submit Path A execution, `VrcAsym64` INT4, multi-stratum `PhysicalTierStore` Path B, OpenAI/Anthropic/Ollama server + `llguidance`) and the geometric-algebra dimensionality-reduction architecture consolidated in [`versorc-math`](https://github.com/versorc/versorc-math) (`v0.2.0`: `Clifford3`/`Clifford4`/`E8-DP4A` / `DyadicWalshVersor`), quarantining only empirically refuted prototypes, cross-crate duplicates, and broken contracts.
 
 ---
 
-## 0. Synchronized Baseline State (`00_versorc-math` v0.1.2 <-> `02_versorc-moe`)
+## 0. Synchronized Baseline State (`versorc-math` <-> `versorc-moe`)
 
-- **`../00_versorc-math` completed cleanup and baseline release (`v0.1.2`, `652e0ac`, synced with `origin/main`):**
-  - [`00_versorc-math/Cargo.toml`](../../00_versorc-math/Cargo.toml) targets `version = "0.1.2"`, `rust-version = "1.87"`, `default = []`, and removed the `std` feature (retaining `serde`, `vulkan`, `python`).
+- **[`versorc-math`](https://github.com/versorc/versorc-math) baseline alignment:**
+  - Targets `rust-version = "1.87"`, `default = []`, and removed the `std` feature (retaining `serde`, `vulkan`, `python`).
   - `src/kernels/clifford_3bit_avx2.rs` provides UB-free unaligned slice reads (`Clifford3BitCacheLine64::slice_from_bytes` + `matvec_rows_unaligned_bytes_avx2`) and reusable `matvec_clifford_3bit_with_scratch_avx2`.
-  - Deprecated `shaders/hot_stratum_e8.{comp,spv}` were retired in `00_versorc-math`, and CI validates `rustfmt`, `clippy -D warnings`, `spirv-val`, feature matrices, and PyO3/NumPy tests.
-- **Dependency alignment identified in `02_versorc-moe`:**
-  - [`Cargo.toml`](../Cargo.toml#L29) previously requested `versorc-math = { path = "../00_versorc-math", version = "0.1.1", default-features = false, features = ["std"] }`, which needed alignment to `0.1.2+` without the removed `std` feature.
+  - Deprecated `shaders/hot_stratum_e8.{comp,spv}` were retired in `versorc-math`, and CI validates `rustfmt`, `clippy -D warnings`, `spirv-val`, feature matrices, and PyO3/NumPy tests.
+- **Dependency alignment in `versorc-moe`:**
+  - [`Cargo.toml`](../Cargo.toml) references `versorc-math` directly via pinned Git revision from `https://github.com/versorc/versorc-math.git` without local relative paths.
 
 ---
 
@@ -33,9 +33,9 @@ These modules implement hardware capabilities beyond single-GPU OLMoE runs:
 - **Distributed P2P Layer (`versorc-libdis`):** [`crates/versorc-runtime/src/moe_distributed.rs`](../crates/versorc-runtime/src/moe_distributed.rs), [`crates/versorc-cli/src/bin/versorc-moe-worker.rs`](../crates/versorc-cli/src/bin/versorc-moe-worker.rs), [`crates/versorc-tiering/src/lib.rs`](../crates/versorc-tiering/src/lib.rs) (`arena`, `slot_pool`, `id`).
 - **Dense INT4 v4 Engine & C / Python Interop:** [`crates/versorc-runtime/src/transformer.rs`](../crates/versorc-runtime/src/transformer.rs), [`engine.rs`](../crates/versorc-runtime/src/engine.rs), [`crates/versorc-bridge-ffi/src/lib.rs`](../crates/versorc-bridge-ffi/src/lib.rs), [`crates/versorc-py/src/lib.rs`](../crates/versorc-py/src/lib.rs).
 
-### Bucket C — Geometric Algebra Strategic Core (`00_versorc-math` + `Clifford3`) (PRESERVE & WIRE)
-- **Core primitives:** `DyadicWalshVersor` ($O(N \log N)$ FWHT additions/subtractions, $R^T R = I$), `Clifford3BitCacheLine64` (Lloyd-Max 3-bit centroids, `4.00 bpw` vs `4.50 bpw` = `-11.11%` footprint), and AVX2/Vulkan `Clifford3` kernels.
-- **Integration checklist in `02_versorc-moe`:**
+### Bucket C — Geometric Algebra Strategic Core (`versorc-math` + `Clifford3`/`Clifford4`/`E8`) (PRESERVE & WIRE)
+- **Core primitives:** `DyadicWalshVersor` ($O(N \log N)$ FWHT additions/subtractions, $R^T R = I$), `Clifford3BitCacheLine64` (Lloyd-Max 3-bit centroids, `4.00 bpw` vs `4.50 bpw` = `-11.11%` footprint), `Clifford4Dp4aPair128` (`4.25 bpw`), `E8Dp4aPair128` (`2.25 bpw`), and AVX2/Vulkan kernels.
+- **Integration checklist in `versorc-moe`:**
   1. Remove stale `features = ["std"]` dependency on `versorc-math`.
   2. Support `Clifford3` in `dense_ffn()` and `shared_experts()` inside [`crates/versorc-runtime/src/deepseek.rs`](../crates/versorc-runtime/src/deepseek.rs#L1606-L1693).
   3. Reuse preconstructed `DyadicWalshVersor` instances at model load rather than allocating per layer/expert.

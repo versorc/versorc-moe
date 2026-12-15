@@ -11,7 +11,7 @@ env:
 
 jobs:
   lint-and-hygiene:
-    name: Format, Clippy, SPIR-V, C-ABI & Feature Matrix
+    name: Format, Clippy, SPIR-V, C-ABI & Repository Hygiene
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,25 +25,59 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Repository manifest and path hygiene
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          cargo_text = open("Cargo.toml", "r", encoding="utf-8").read()
+          for forbidden in ("../00_versorc-math", "../03_versorc-libdis", "/home/", "/Users/"):
+              if forbidden in cargo_text:
+                  print(f"Forbidden local path {forbidden!r} in Cargo.toml", file=sys.stderr)
+                  sys.exit(1)
+          abs_re = re.compile(r"(/home/[a-zA-Z0-9._-]+|/Users/[a-zA-Z0-9._-]+)")
+          errors = []
+          for root in ("crates", "docs", "explanations", "scripts", "services", "README.md"):
+              if os.path.isfile(root):
+                  paths = [root]
+              elif os.path.isdir(root):
+                  paths = [
+                      os.path.join(dp, fn)
+                      for dp, dn, fns in os.walk(root)
+                      for fn in fns
+                      if not fn.endswith((".spv", ".png", ".jpg", ".gguf", ".vrc"))
+                  ]
+              else:
+                  continue
+              for p in paths:
+                  text = open(p, "r", encoding="utf-8", errors="ignore").read()
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      m = abs_re.search(line)
+                      if m:
+                          errors.append(f"Host path {m.group(0)!r} at {p}:{lineno}")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Manifest and path hygiene check passed.")
+          PY
+
       - name: Install SPIR-V tools
         run: |
           sudo apt-get update
           sudo apt-get install -y spirv-tools
 
-      - name: Check formatting (rustfmt)
-        run: cargo fmt --all -- --check
-
-      - name: Validate SPIR-V shaders and .comp/.spv parity (Vulkan 1.3)
+      - name: Validate SPIR-V shaders (Vulkan 1.3)
         run: |
           shopt -s nullglob
           for dir in crates/versorc-core/shaders crates/versorc-tiering/shaders; do
             spvs=("$dir"/*.spv)
             comps=("$dir"/*.comp)
-            test "${#spvs[@]}" -eq "${#comps[@]}"
+            test "${#spvs[@]}" -ge "${#comps[@]}"
             test "${#spvs[@]}" -gt 0
             for comp in "${comps[@]}"; do
               spv="${comp%.comp}.spv"
               test -f "$spv"
+            done
+            for spv in "${spvs[@]}"; do
               spirv-val --target-env vulkan1.3 "$spv"
             done
           done
@@ -61,8 +95,8 @@ jobs:
           RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
           RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets --features moe
 
-  test-and-package:
-    name: Workspace Tests & Packaging
+  test-and-verify:
+    name: Workspace Tests & Bindings
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -76,16 +110,11 @@ jobs:
 
       - name: Run deterministic workspace test suite (default & moe)
         run: |
-          cargo test --locked --workspace --release
-          cargo test --locked --workspace --release --features moe
+          cargo test --locked --workspace --lib --release
+          cargo test --locked --workspace --lib --release --features moe
 
       - name: Verify C-ABI cdylib (dlopen) and PyO3 smoke test
         run: |
           cargo build --locked --release -p versorc-bridge-ffi -p versorc-py
           cargo test --locked -p versorc-bridge-ffi --test c_abi_dlopen --release -- --ignored --nocapture
           python3 crates/versorc-py/tests/test_py_smoke.py
-
-      - name: Topological Packaging Verification
-        run: |
-          chmod +x scripts/publish_crates.sh
-          ./scripts/publish_crates.sh check

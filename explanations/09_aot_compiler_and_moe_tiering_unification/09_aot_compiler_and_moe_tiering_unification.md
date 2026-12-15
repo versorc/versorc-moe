@@ -2,7 +2,7 @@
 
 ## 1. Executive Summary & Architectural Convergence
 
-This document establishes the formal engineering specification for the unification of the **VersorC Ahead-Of-Time (AOT) Compiler** (originated in `01_versorc-ai`) with the **Low-Level Heterogeneous Tri-Attractor Runtime & Physical Tiering Engine** (`02_versorc-moe`) and the **Hardware SIMD Kernels** (`03_versorc-libdis`).
+This document establishes the formal engineering specification for the unification of the **VersorC Ahead-Of-Time (AOT) Compiler** with the **Low-Level Heterogeneous Tri-Attractor Runtime & Physical Tiering Engine** (`versorc-moe`) and the **Hardware SIMD Kernels**.
 
 Prior to this integration, large Mixture-of-Experts (MoE) architectures encountered severe hardware bottlenecks:
 1. **GGUF Fragmented I/O Bottleneck**: In standard GGUF MoE models (e.g., DeepSeek-MoE 16B, Qwen3-Next 48-layer 46 GB), an activated expert requires three non-contiguous tensor reads (`ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`). For Top-10 routing per layer, this demanded 30 separate disk seeks per layer (1,440 I/O requests per token across 48 layers), destroying NVMe random read throughput.

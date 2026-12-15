@@ -1,6 +1,6 @@
 # Architectural Updates: `versorc-libdis` Decoupling, Dual INT4 Micro-Kernels & Quad-Attractor MoE
 
-**Repository:** `versorc-moe` (`02_versorc-moe`)  
+**Repository:** `versorc-moe`  
 **Date:** November 2026  
 **License:** Apache-2.0  
 **Status:** Certified & Hardened  

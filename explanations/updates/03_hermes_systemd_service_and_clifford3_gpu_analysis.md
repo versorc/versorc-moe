@@ -3,8 +3,8 @@
 **Date:** 2026-11-22  
 **Scope:**
 1. Zero-touch integration with external agent harnesses (such as Hermes Agent) via a `systemd --user` service (`services/versorc.service`) and autonomous `VRC6` priority resolution in `serve.rs`.
-2. Root-cause hardware analysis of why `Clifford3` is `4.46x` faster than `VrcAsym64` on CPU AVX2 (`00_versorc-math`) yet `-38.6%` slower in the initial Vulkan GPU baseline (`59.3` vs `96.6 tok/s`).
-3. Release readiness across all three ecosystem repositories (`00_versorc-math`, `03_versorc-libdis`, `02_versorc-moe`).
+2. Root-cause hardware analysis of why `Clifford3` is `4.46x` faster than `VrcAsym64` on CPU AVX2 (`versorc-math`) yet `-38.6%` slower in the initial Vulkan GPU baseline (`59.3` vs `96.6 tok/s`).
+3. Release readiness across the VersorC ecosystem repositories (`versorc-math`, `versorc-moe`).
 
 ---
 
