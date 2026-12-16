@@ -837,7 +837,7 @@ fn test_splitk_sdpa_rtx4050_parity_and_multislot_kv_prefix_pool() {
 }
 
 /// Empirical hardware parity audit for Strata Engine v2 (Partial-VRAM Full GPU Graph):
-/// Compares 100%-VRAM vs 50%-VRAM Sequential vs 50%-VRAM Balanced (Colibri Overlap)
+/// Compares 100%-VRAM vs 50%-VRAM Sequential vs 50%-VRAM Balanced (Async Dual-GPU/Host Overlap)
 /// across BOTH single-token decode AND batched prefill (B=16) for BOTH `VrcAsym64` and
 /// `Clifford4-Sym-DP4A`.
 #[test]

@@ -1520,7 +1520,7 @@ impl DeepSeekModel {
                                 let dram_cold = total_exp.saturating_sub(vram_hot);
                                 let partial_layers = fp.partial_layer_count();
                                 println!(
-                                    "\x1b[38;2;0;225;255m[STRATA v2 PARTIAL-VRAM GRAPH READY] {}/{} experts in VRAM ({:.1}%), {} in DRAM Colibri Overlap ({}/{} partial layers, placement={}, {:.1} MB dense + LM head pinned, codec={}, kv={:?}, DP4A={}) on {}\x1b[0m",
+                                    "\x1b[38;2;0;225;255m[STRATA v2 PARTIAL-VRAM GRAPH READY] {}/{} experts in VRAM ({:.1}%), {} in Async Dual-GPU/Host Overlap ({}/{} partial layers, placement={}, {:.1} MB dense + LM head pinned, codec={}, kv={:?}, DP4A={}) on {}\x1b[0m",
                                     vram_hot,
                                     total_exp,
                                     (vram_hot as f64 / total_exp.max(1) as f64) * 100.0,
@@ -4565,7 +4565,7 @@ impl DeepSeekModel {
             }
 
             if !vram_selected.is_empty() && !dram_selected.is_empty() {
-                // Colibri Concurrency: Overlap GPU VRAM dispatches and CPU DRAM parallel kernels
+                // Async Overlap Concurrency: Overlap GPU VRAM dispatches and host/iGPU parallel kernels
                 let ((), dram_out) = rayon::join(
                     || {
                         Self::eval_vram_experts(

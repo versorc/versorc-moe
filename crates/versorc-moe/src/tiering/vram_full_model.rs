@@ -511,7 +511,7 @@ pub struct VramFullModelPipeline {
     /// Per-layer offload flags (true when at least one expert in layer `l` uses `SLOT_OFFLOAD_SENTINEL`).
     /// Dynamically updated by `update_slot_table` during online Zipf rebalancing.
     pub layer_has_offload: parking_lot::RwLock<Vec<bool>>,
-    /// True when any layer has offloaded DRAM experts (activates Colibri GPU+Host overlap path).
+    /// True when any layer has offloaded experts (activates Async Dual-GPU/Host overlap path).
     pub has_offloaded_experts: bool,
 
     // Host-Visible / ReBAR boundary buffers (only ~210 KB + ~516 KB hybrid handoff!)
@@ -699,7 +699,7 @@ pub struct VramFullModelPipeline {
     pub ds_fwht_static_ctx: vk::DescriptorSet,
     pub ds_vec_add_host_to_x: vk::DescriptorSet,
 
-    // Execution Queue Synchronization (dual cmd/fence for async GPU+Host Colibri overlap,
+    // Execution Queue Synchronization (dual cmd/fence for async GPU+Host overlap,
     // plus 4 pre-recorded reusable Full-VRAM decode command buffers: [direct/splitk x unprof/prof])
     pub command_pool: vk::CommandPool,
     pub command_buffer: vk::CommandBuffer,
@@ -2050,7 +2050,7 @@ impl VramFullModelPipeline {
     /// When `!self.has_offloaded_experts`, the entire model runs in a single Vulkan submit with
     /// zero host synchronization. When any layer has experts offloaded to DRAM (`SLOT_OFFLOAD_SENTINEL`),
     /// Attention, KV-cache, Router, Hot VRAM Experts, and LM Head stay 100% on the dGPU while
-    /// cold DRAM misses are computed concurrently on the host (`submit_async` Colibri overlap)
+    /// cold misses are computed concurrently on the host/iGPU (`submit_async` overlap)
     /// passing only the ~8 KiB normalized activation vector instead of megabytes of weights.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_full_token_hybrid<F>(
@@ -3097,7 +3097,7 @@ impl VramFullModelPipeline {
                     );
                 }
 
-                // Strata Engine v2 (Partial-VRAM Colibri Overlap):
+                // Strata Engine v2 (Partial-VRAM Async Dual-GPU/Host Overlap):
                 // If layer `l` has offloaded DRAM experts, pause cmd_a right after Router+FWHT,
                 // copy only the ~8 KiB activation + 128 B routing table to host RAM, kick GPU
                 // hot experts asynchronously on cmd_b, evaluate cold DRAM misses concurrently on
