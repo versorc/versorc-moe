@@ -15,7 +15,7 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 bytemuck = { version = "1.18", features = ["derive"] }
 aligned-vec = "0.6"
 blake3 = { version = "1.5", features = ["rayon"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 rayon = "1.10"
 libc = "0.2"
 moka = { version = "0.12", features = ["sync"] }

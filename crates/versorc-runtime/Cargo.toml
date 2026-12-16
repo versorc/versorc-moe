@@ -22,7 +22,7 @@ experimental_collapse = []
 [dependencies]
 versorc-core = { path = "../versorc-core", version = "0.1.0" }
 versorc-tiering = { path = "../versorc-tiering", version = "0.1.0" }
-parking_lot = "0.12"
+parking_lot = "0.13"
 bytemuck = { version = "1.18", features = ["derive"] }
 versorc-math = { workspace = true }
 libc = "0.2"
