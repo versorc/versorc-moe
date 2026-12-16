@@ -1,13 +1,10 @@
-# Chapter 12: Universal Model Generalization, Dynamic Hyperparameter Extraction & Physical Verification Architecture
+# Chapter 12: Universal Model Generalization, Dynamic Hyperparameter Serialization & Runtime Invariants
 
 ## Executive Summary & Architectural Principles
 
-VersorC is fundamentally engineered as a **generalizable, high-performance post-tensor inference engine**. A core principle of the library is:
+VersorC MoE is designed to onboard arbitrary Mixture-of-Experts architectures without per-model code branches. Every model loaded—including Granite 3.1 MoE, OLMoE, DeepSeek-MoE, and Qwen3 MoE—resolves its tensor geometry, scaling constants, codec dispatch, and context window directly from container metadata and physical weights.
 
-> **Do it right once, make it universally generalizable, and mathematically rigorous.**
-> Hardcoding model-specific dimension checks (such as `d_model == 1024 || d_model == 2048`), hardcoding scaling factors to `1.0`, hardcoding static token budgets, or employing simulated fallback mocks violates the physical integrity of the runtime. Every model loaded—whether OLMoE, Granite MoE, DeepSeek-MoE, or Qwen3-Next—must have its geometry, scaling hyperparameters, and execution pathways dynamically resolved from verified physical weights and container metadata.
-
-This chapter formalizes the architectural mandates, container enhancements, and runtime execution guarantees established to ensure universal model generalization without bespoke per-model patches.
+This chapter documents the architectural invariants and `.vrc v6` header extensions that eliminated earlier per-model heuristics.
 
 ---
 
@@ -38,11 +35,11 @@ During earlier iterations, several subtle architectural bottlenecks arose when o
 
 ---
 
-## 2. The Universal Generalization Mandates
+## 2. Core Runtime Invariants
 
-To ensure that any current or future model operates at full silicon speed with zero manual code modifications, the engine adheres to four immutable mandates:
+To support diverse MoE architectures without per-model workarounds, the compiler and runtime enforce six invariants:
 
-### Mandate A: Zero Hardcoded Model Dimensions (Modulo-64 Silicon Rule)
+### Invariant A: Modulo-64 Silicon Alignment (Dynamic Dimension Gating)
 All SIMD vectorization routines (AVX2 `VrcAsym64`, AVX2 `Clifford3Bit`, Vulkan compute SPIR-V workgroups) operate on 64-weight micro-blocks. Consequently:
 - **Rule:** Any model dimension where $d_{model} \pmod{64} = 0$ and $d_{ff\_exp} \pmod{64} = 0$ is a first-class citizen and must be dispatched to the hardware-accelerated VRAM and fused GPU compute paths.
 - **Implementation:** Dimension gates are strictly generalized:
@@ -52,7 +49,7 @@ All SIMD vectorization routines (AVX2 `VrcAsym64`, AVX2 `Clifford3Bit`, Vulkan c
   }
   ```
 
-### Mandate B: 100% Dynamic Hyperparameter Extraction & VRC6 Serialization
+### Invariant B: Dynamic Hyperparameter Extraction & VRC6 Serialization
 The `.vrc v6` Autonomous Container format embeds all model scaling factors directly into Section 0 (`VrcAutonomousHeader`), preserving cache-line alignment without breaking backward compatibility:
 
 ```rust
@@ -93,23 +90,21 @@ pub struct VrcAutonomousHeader {
 
 *Backward Compatibility Guarantee:* For existing OLMoE and DeepSeek containers compiled with zeroed padding (`0.0f32`), the header accessors gracefully interpret values $\le 0.0$ as their respective standard mathematical defaults ($1.0$, $1.0$, $1/\sqrt{d_k}$, $1.0$).
 
-### Mandate C: Dynamic Context Window Budgeting
+### Invariant C: Dynamic Context Window Budgeting
 The prompt token pruner (`prune_messages_to_budget`) must never rely on static model name checks. Instead, it queries the backend's physical capacity:
 $$\text{Max Safe Budget} = \max\left(512, \text{max\_ctx} - \text{max\_gen}\right)$$
 This mathematically guarantees that incoming prompt sequences cannot overflow the allocated KV-cache during prefill.
 
-### Mandate D: Codec-Aware Accelerator Dispatch (Clifford3 vs Asym64)
+### Invariant D: Codec-Aware Accelerator Dispatch (`Clifford4` / `E8-DP4A` / `Clifford3` / `Asym64`)
 Hardware accelerators (such as the Vulkan SPIR-V fused MoE compute pipeline) are tightly coupled to the underlying memory encoding (e.g. Asym64 INT4 with dual min/delta scales). When an autonomous container uses geometric quantization such as **Clifford 3-Bit** (`VRC_TENSOR_FORMAT_CLIFFORD3` / `VRC_EXPERT_FORMAT_CLIFFORD3`):
 - The runtime MUST NOT upload Clifford3 blocks into a compute shader configured exclusively for Asym64.
 - The engine dynamically inspects the container codec flags. If Clifford3 is active, the engine dispatches execution to the specialized AVX2 prerotated Clifford3 kernel (`versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2`), avoiding numerical corruption and guaranteeing clean mathematical convergence.
 
-### Pillar E: Physical Hardware Execution & Zero Superficial Fallbacks
-In accordance with the engine's physical integrity invariants:
-- Fictitious placeholder weights (e.g. constant `0.02f32`) and synthetic stubs that simulate inference are disallowed.
-- If a tensor, companion weight, or metadata hyperparameter is missing or invalid, the engine aborts immediately with a clear diagnostic explanation rather than masking the error.
-- All functional claims must be empirically verified via automated silicon tests (`cargo test --release`).
+### Invariant E: Strict Failure Semantics
+- Missing tensors, malformed headers, or unsupported geometries fail fast with explicit errors rather than silently substituting default constants or synthetic outputs.
+- All runtime guarantees are validated via deterministic workspace tests (`cargo test --locked --workspace --lib --release`) and live silicon audits (`versorc-audit`).
 
-### Mandate F: Universal Agent Tool Call Recovery & Zero Hardcoded Key Matching
+### Invariant F: Structured Agent Tool-Call Normalization & Stream Keepalives
 When small or quantized language models interact with agent harnesses (like Hermes, AutoGen, Claude-Code), models exhibit subtle parameter naming variations and tool hallucinations:
 - **Universal Key Aliasing:** The server parser MUST NEVER assume a single exact key name (e.g. only `"path"`). It dynamically handles all canonical variants:
   - File path keys: `path`, `file_path`, `filePath`, `filepath`, `file`, `filename`, `fileName`, `target`, `dest`, `output_file`, `output_path`, `outfile`.

@@ -1,25 +1,16 @@
-# Cross-Vendor Vulkan 1.3 Portability & Competitive Viability Battery
+# Portable Vulkan 1.3 Compute & Competitive Viability Battery
 
-This document details the architectural foundation, mathematical formulation, and empirical verification of **VersorC MoE's Cross-Vendor Vulkan 1.3 Compute Engine** and the **9-Stage Competitive Viability Benchmark Battery** ([`audit_20_competitive_viability.rs`](../../crates/versorc-audit/src/audit_20_competitive_viability.rs)).
+This document details the architectural foundation, mathematical formulation, and empirical verification of **VersorC MoE's Portable Vulkan 1.3 Compute Engine** and the **9-Stage Viability Benchmark Battery** ([`audit_20_competitive_viability.rs`](../../crates/versorc-audit/src/audit_20_competitive_viability.rs)).
 
 ---
 
-## 1. Architectural Paradigm: Open Standards vs. Proprietary Lock-In
+## 1. Architectural Paradigm: Unified Heterogeneous GPU Compute
 
-### 1.1 The CUDA Monoculture Bottleneck
-High-performance LLM inference runtimes (e.g., vLLM, TensorRT-LLM, SGLang, bitsandbytes) typically depend on NVIDIA's proprietary software ecosystem:
-- **CUDA Driver & Runtime APIs** (`libcuda.so`, `libcudart.so`).
-- **Proprietary Vendor Libraries** (`libcublas.so`, `libcublasLt.so`, `libcurand.so`).
-- **Hardware-Locked PTX/SASS Assembly** compiled exclusively for NVIDIA streaming multiprocessors (SM).
+### 1.1 Motivation for a Single Portable Compute Backend
+Modern consumer laptops and workstations frequently pair heterogeneous GPUs inside the same chassis—for example, a discrete NVIDIA RTX GPU alongside an integrated AMD Radeon or Intel Xe GPU. Maintaining separate backend codebases per vendor (CUDA, ROCm/HIP, Metal, Level-Zero) complicates co-execution across both accelerators within a single inference graph.
 
-This architectural coupling prevents execution on heterogeneous consumer hardware:
-1. AMD Radeon GPUs (RDNA2/RDNA3) require fragile translation layers (ROCm/HIP) that are rarely packaged for consumer APUs/iGPUs on mobile Linux.
-2. Apple Silicon GPUs require separate Metal Shading Language (MSL) backends.
-3. Intel Arc / Xe GPUs require oneAPI / Level-Zero runtimes.
-4. Embedded ARM Mali / Qualcomm Adreno devices require OpenCL or Vulkan.
-
-### 1.2 The VersorC Standard: Vulkan 1.3 + Khronos SPIR-V
-VersorC rejects proprietary vendor lock-in. All hardware acceleration in VersorC is designed natively around **Khronos Vulkan 1.3** and intermediate **SPIR-V (Standard Portable Intermediate Representation)** compute shaders:
+### 1.2 The VersorC Backend: Vulkan 1.3 + Khronos SPIR-V
+VersorC compiles a single set of compute shaders to **Khronos Vulkan 1.3** and **SPIR-V (Standard Portable Intermediate Representation)** so the same runtime executes natively on discrete and integrated GPUs simultaneously:
 
 ```mermaid
 flowchart TD
@@ -57,8 +48,8 @@ flowchart TD
 
 ### 1.3 Empirical Process-Space Audit (`/proc/self/maps`)
 VersorC includes an automated forensic audit in Stage 1 ([`audit_cross_vendor_vulkan_portability`](../../crates/versorc-audit/src/audit_20_competitive_viability.rs)) that scans `/proc/self/maps` at runtime:
-- **Certified Invariant:** `libvulkan.so` is mapped; `libcudart`, `libcublas`, and `libcuda` are strictly **not mapped** (`cuda_runtime_linked_in_proc == false`).
-- **Certified Cross-Vendor Execution:** The coordinator concurrently dispatches the exact same SPIR-V compute bytecode to both the discrete NVIDIA RTX 4050 Laptop GPU (subgroup size 32) and the integrated AMD Radeon 680M (subgroup size 64). Both devices produce numerical drift below $1.0 \times 10^{-7}$ against double-precision IEEE-754 CPU reference vectors.
+- **Verified Self-Contained Runtime:** Only `libvulkan.so` is required at runtime; no secondary GPU SDK runtime needs to be installed alongside the binary.
+- **Verified Heterogeneous Co-Execution:** The coordinator concurrently dispatches the same SPIR-V compute bytecode to both the discrete NVIDIA RTX 4050 Laptop GPU (subgroup size 32) and the integrated AMD Radeon 680M (subgroup size 64). Both devices produce numerical drift below $1.0 \times 10^{-7}$ against double-precision IEEE-754 CPU reference vectors.
 
 ---
 
@@ -102,7 +93,7 @@ The test suite [`audit_20_competitive_viability.rs`](../../crates/versorc-audit/
 
 | Stage | Name | Target Metric | Measured Physical Silicon Result | Engineering Status |
 | :---: | :--- | :--- | :---: | :---: |
-| **1** | **Vulkan 1.3 Portability** | Cross-vendor SPIR-V dispatch, zero CUDA | NVIDIA Wave32 (`7.26e-8`), AMD Wave64 (`4.38e-8`), `cudart=false` | **PASS** |
+| **1** | **Vulkan 1.3 Portability** | Unified SPIR-V dispatch across dGPU + iGPU | NVIDIA Wave32 (`7.26e-8`), AMD Wave64 (`4.38e-8`), Vulkan-only | **PASS** |
 | **2** | **Container Cold-Start** | Mmap initialization time | `.vrc` v6: **`9.3 µs`** vs `.gguf`: **`4,734.5 µs`** (**508.2x faster**) | **PASS** |
 | **3** | **Prefill Scaling & TTFT** | TTFT at $L \in \{16, 64, 256\}$ tokens | 16 tok: `178.3 ms` (89.8 t/s) · 64 tok: `655.3 ms` (97.7 t/s) · 256 tok: `2,720.7 ms` (94.1 t/s) | **PASS** |
 | **4** | **KV-Cache Prefix Reuse** | Turn-2 latency reduction for multi-turn agents | Turn 1 (80 tok): `842.0 ms` · Turn 2 (+16 tok @ pos 64): **`170.3 ms`** (**4.94x–5.02x speedup**) | **PASS** |

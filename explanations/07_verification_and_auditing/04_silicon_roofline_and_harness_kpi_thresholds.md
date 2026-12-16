@@ -166,7 +166,7 @@ Measured live on the same physical silicon (**AMD Ryzen 7 6800H + NVIDIA GeForce
 
 ---
 
-### Certified Post-Sanitization v2 Baselines (Pre-recorded CBs + Q8/TurboQuant FA2 + E8-DP4A Grouped + Tier-3 NVMe `io_uring`)
+### Release v0.1.0 Empirical Baselines (Pre-recorded CBs + Q8/TurboQuant FA2 + E8-DP4A Grouped + Tier-3 NVMe `io_uring`)
 
 All software-remediable bottlenecks identified above were resolved and empirically verified on `RTX 4050 Laptop (6 GB GDDR6)` + `AMD Radeon 680M (UMA DDR5)` + `Ryzen 7 6800H`:
 
