@@ -5,7 +5,7 @@
 // ============================================================================
 
 use std::f32::consts::PI;
-use versorc_arx_hash::FrequencyModulatedPuf;
+use versorc_core::arx_hash::FrequencyModulatedPuf;
 
 use crate::provenance::DataSource;
 

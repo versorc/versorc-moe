@@ -3,13 +3,10 @@ resolver = "2"
 members = [
     "crates/versorc-core",
     "crates/versorc-py",
-    "crates/versorc-compiler",
     "crates/versorc-runtime",
     "crates/versorc-bridge-ffi",
     "crates/versorc-cli",
-    "crates/versorc-arx-hash",
     "crates/versorc-audit",
-    "crates/versorc-sys",
     "crates/versorc-tiering",
 ]
 

@@ -1013,7 +1013,7 @@ pub fn run_interactive_tui(args: &[String]) {
         }
     };
 
-    let mut governor = versorc_sys::ThermalHardwareGovernor::new();
+    let mut governor = crate::sys::ThermalHardwareGovernor::new();
     let mut hw_sampler = crate::hardware_telemetry::HardwareTelemetrySampler::with_config(
         !no_telemetry,
         telemetry_interval_secs,

@@ -153,6 +153,6 @@ impl PermissiveWhitelist {
             .output();
 
         // 4. Enforce physical proactive fan curve (100% at 80C)
-        crate::hardware_fan_curve::HardwareFanCurve::apply_proactive_curve();
+        super::hardware_fan_curve::HardwareFanCurve::apply_proactive_curve();
     }
 }

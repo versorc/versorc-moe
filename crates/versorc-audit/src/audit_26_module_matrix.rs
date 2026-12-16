@@ -205,10 +205,10 @@ pub fn canonical_module_registry() -> Vec<ModuleSpec> {
         },
         ModuleSpec {
             id: "versorc-compiler".into(),
-            crate_name: "versorc-compiler".into(),
-            repo_relative_dir: "crates/versorc-compiler".into(),
-            responsibility: "AOT GGUF->.vrc v6 compiler (Clifford4-DP4A, Mixed Strata E8-DP4A, Clifford3-G64, QK-Norm per-head)".into(),
-            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-compiler".into(), "--lib".into()],
+            crate_name: "versorc-moe".into(),
+            repo_relative_dir: "crates/versorc-cli/src/compiler".into(),
+            responsibility: "Embedded AOT GGUF->.vrc v6 compiler (Clifford4-DP4A, Mixed Strata E8-DP4A, Clifford3-G64, QK-Norm per-head)".into(),
+            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into(), "--".into(), "compiler::".into()],
             parity_test_targets: vec!["audit_vrc_clifford3_e2e".into(), "audit_moe_metadata".into()],
         },
         ModuleSpec {
@@ -226,10 +226,10 @@ pub fn canonical_module_registry() -> Vec<ModuleSpec> {
         },
         ModuleSpec {
             id: "versorc-cli".into(),
-            crate_name: "versorc-cli".into(),
+            crate_name: "versorc-moe".into(),
             repo_relative_dir: "crates/versorc-cli".into(),
-            responsibility: "OpenAI/Anthropic/Ollama HTTP server, real-time Silicon TUI (`dop_tui`), CLI subcommands (`serve`, `tui`, `compile`, `harness`)".into(),
-            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-cli".into(), "--lib".into()],
+            responsibility: "OpenAI/Anthropic/Ollama HTTP server, real-time Silicon TUI (`dop_tui`), CLI subcommands (`serve`, `tui`, `compile`, `harness`, embedded `sys` & `compiler`)".into(),
+            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into()],
             parity_test_targets: vec!["audit_endpoint_monitor".into(), "audit_pipeline_clean".into()],
         },
         ModuleSpec {

@@ -284,7 +284,7 @@ fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
 
 #[test]
 fn test_audit_07_thermal_governor_silicon_safeguards() {
-    use versorc_sys::thermal_governor::ThermalHardwareGovernor;
+    use versorc_cli::sys::thermal_governor::ThermalHardwareGovernor;
 
     // 1. Instantiate real hardware thermal governor
     let mut governor = ThermalHardwareGovernor::new();
@@ -339,7 +339,7 @@ fn test_audit_07_thermal_governor_silicon_safeguards() {
 
 #[test]
 fn test_audit_08_multitier_gap_topology_optimizer() {
-    use versorc_compiler::{
+    use versorc_cli::compiler::{
         compute_dynamic_activation_impact, solve_multitier_gap, HardwareMemoryTopology,
         NeuronTieringProfile,
     };

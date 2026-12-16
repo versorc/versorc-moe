@@ -449,7 +449,7 @@ impl FrequencyModulatedPuf {
     }
 }
 
-impl versorc_core::PufSignatureGenerator for FrequencyModulatedPuf {
+impl crate::PufSignatureGenerator for FrequencyModulatedPuf {
     #[inline(always)]
     fn synthesize_signature(&self, binary_state: &[u64]) -> [u64; 4] {
         self.synthesize_vocablo(binary_state)

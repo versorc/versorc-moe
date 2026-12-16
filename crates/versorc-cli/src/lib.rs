@@ -6,13 +6,14 @@
 use std::env;
 use std::time::Instant;
 
-use versorc_compiler::{VrcCompiler, VrcCompilerOptions};
+use crate::compiler::{VrcCompiler, VrcCompilerOptions};
 use versorc_core::vrc::VrcMmapModel;
 use versorc_runtime::VrcRuntimeEngine;
 
 pub mod agent;
 pub mod chat;
 pub mod chat_template;
+pub mod compiler;
 pub mod dop_tui;
 pub mod hardware_telemetry;
 pub mod harness;
@@ -20,6 +21,7 @@ pub mod hub;
 pub mod model_meta;
 pub mod resolver;
 pub mod serve;
+pub mod sys;
 
 pub fn print_banner() {
     println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
@@ -289,7 +291,7 @@ fn handle_discover() {
         dispatcher.isa_name(),
         dispatcher.architecture()
     );
-    let mut gov = versorc_sys::ThermalHardwareGovernor::new();
+    let mut gov = crate::sys::ThermalHardwareGovernor::new();
     let telem = gov.sample_telemetry();
     println!(
         "  * Silicon Temp:             {:.1} °C (Thermal Headroom: {:.1} °C)",
@@ -316,9 +318,9 @@ fn handle_discover() {
 
 fn auto_detect_mixed_cold_override(
     input_path: &str,
-    hot_codec: versorc_compiler::VrcCodecMode,
-) -> Option<(usize, versorc_compiler::VrcCodecMode)> {
-    if hot_codec != versorc_compiler::VrcCodecMode::Clifford4Dp4a {
+    hot_codec: crate::compiler::VrcCodecMode,
+) -> Option<(usize, crate::compiler::VrcCodecMode)> {
+    if hot_codec != crate::compiler::VrcCodecMode::Clifford4Dp4a {
         return None;
     }
     let gguf = versorc_core::gguf::GgufMmapTensorReader::open(input_path).ok()?;
@@ -363,7 +365,7 @@ fn auto_detect_mixed_cold_override(
         hot_layers,
         n_layers
     );
-    Some((hot_layers, versorc_compiler::VrcCodecMode::E8Dp4a))
+    Some((hot_layers, crate::compiler::VrcCodecMode::E8Dp4a))
 }
 
 fn handle_compile(args: &[String]) -> Result<(), String> {
@@ -443,33 +445,33 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
     let parsed_codec = if args.iter().any(|a| a == "--e8-dp4a" || a == "--e8")
         || matches!(codec_arg.as_deref(), Some("e8-dp4a" | "e8"))
     {
-        versorc_compiler::VrcCodecMode::E8Dp4a
+        crate::compiler::VrcCodecMode::E8Dp4a
     } else if args.iter().any(|a| a == "--clifford4-dp4a" || a == "--c4-dp4a")
         || matches!(
             codec_arg.as_deref(),
             Some("clifford4-dp4a" | "clifford4" | "c4-dp4a" | "dp4a")
         )
     {
-        versorc_compiler::VrcCodecMode::Clifford4Dp4a
+        crate::compiler::VrcCodecMode::Clifford4Dp4a
     } else if args.iter().any(|a| a == "--clifford3-g64" || a == "--c3-g64")
         || matches!(
             codec_arg.as_deref(),
             Some("clifford3-g64" | "c3-g64" | "g64")
         )
     {
-        versorc_compiler::VrcCodecMode::Clifford3G64
+        crate::compiler::VrcCodecMode::Clifford3G64
     } else if args
         .iter()
         .any(|a| a == "--clifford3" || a == "--3bit" || a == "clifford3")
         || matches!(codec_arg.as_deref(), Some("clifford3" | "3bit"))
     {
-        versorc_compiler::VrcCodecMode::Clifford3
+        crate::compiler::VrcCodecMode::Clifford3
     } else if matches!(codec_arg.as_deref(), Some("asym64")) {
-        versorc_compiler::VrcCodecMode::Asym64
+        crate::compiler::VrcCodecMode::Asym64
     } else if autonomous {
-        versorc_compiler::VrcCodecMode::Clifford4Dp4a
+        crate::compiler::VrcCodecMode::Clifford4Dp4a
     } else {
-        versorc_compiler::VrcCodecMode::Asym64
+        crate::compiler::VrcCodecMode::Asym64
     };
 
     let cold_codec_arg = args
@@ -485,12 +487,12 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         .unwrap_or(0);
     let no_auto_strata = args.iter().any(|a| a == "--no-auto-strata");
     let cold_override = match cold_codec_arg.as_deref() {
-        Some("e8-dp4a" | "e8") => Some((cold_from_layer, versorc_compiler::VrcCodecMode::E8Dp4a)),
+        Some("e8-dp4a" | "e8") => Some((cold_from_layer, crate::compiler::VrcCodecMode::E8Dp4a)),
         Some("clifford3-g64" | "c3-g64" | "g64") => {
-            Some((cold_from_layer, versorc_compiler::VrcCodecMode::Clifford3G64))
+            Some((cold_from_layer, crate::compiler::VrcCodecMode::Clifford3G64))
         }
         Some("clifford4-dp4a" | "clifford4") => {
-            Some((cold_from_layer, versorc_compiler::VrcCodecMode::Clifford4Dp4a))
+            Some((cold_from_layer, crate::compiler::VrcCodecMode::Clifford4Dp4a))
         }
         Some("none") => None,
         _ if autonomous && !no_auto_strata && codec_arg.is_none() => {
@@ -518,19 +520,19 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
 
     if autonomous {
         match parsed_codec {
-            versorc_compiler::VrcCodecMode::E8Dp4a => {
+            crate::compiler::VrcCodecMode::E8Dp4a => {
                 println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Gosset E8-DP4A (2.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
             }
-            versorc_compiler::VrcCodecMode::Clifford4Dp4a => {
+            crate::compiler::VrcCodecMode::Clifford4Dp4a => {
                 println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford4-Sym-DP4A (4.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
             }
-            versorc_compiler::VrcCodecMode::Clifford3G64 => {
+            crate::compiler::VrcCodecMode::Clifford3G64 => {
                 println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford3-G64 (3.25 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
             }
-            versorc_compiler::VrcCodecMode::Clifford3 => {
+            crate::compiler::VrcCodecMode::Clifford3 => {
                 println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with Clifford 3-Bit Codec (4.00 bpw, seed=0x{:016X}, DOP Zero-Copy)...\x1b[0m", versor_seed);
             }
-            versorc_compiler::VrcCodecMode::Asym64 => {
+            crate::compiler::VrcCodecMode::Asym64 => {
                 println!("\x1b[36m[VERSORC] Compiling Autonomous .vrc v6 Container with VrcAsym64 Codec (4.50 bpw, DOP Zero-Copy)...\x1b[0m");
             }
         }
@@ -554,7 +556,7 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
 
     if let Some(prof) = profile_name {
         if let Some(topo) =
-            versorc_compiler::HardwareMemoryTopology::from_profile_name(prof, vram_budget_bytes)
+            crate::compiler::HardwareMemoryTopology::from_profile_name(prof, vram_budget_bytes)
         {
             opts.hardware_topology = Some(topo);
         } else {
@@ -565,7 +567,7 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
         }
     } else if let Some(budget) = vram_budget_bytes {
         opts.hardware_topology =
-            Some(versorc_compiler::HardwareMemoryTopology::dgpu_laptop_profile(budget));
+            Some(crate::compiler::HardwareMemoryTopology::dgpu_laptop_profile(budget));
     }
 
     VrcCompiler::compile_from_gguf(input_path, output_path, &opts)
@@ -576,10 +578,10 @@ fn handle_compile(args: &[String]) -> Result<(), String> {
 fn resolve_execution_target(
     engine: &VrcRuntimeEngine,
     requested: versorc_runtime::DeviceTarget,
-) -> versorc_sys::ExecutionTarget {
+) -> crate::sys::ExecutionTarget {
     let on_gpu = engine.int4_gpu_active() || engine.vulkan_executor.is_some();
     if !on_gpu {
-        return versorc_sys::ExecutionTarget::CpuAvx2;
+        return crate::sys::ExecutionTarget::CpuAvx2;
     }
     if let Some(name) = engine.active_gpu_name() {
         let lower = name.to_ascii_lowercase();
@@ -590,20 +592,20 @@ fn resolve_execution_target(
             || lower.contains("intel")
             || lower.contains("integrated")
         {
-            return versorc_sys::ExecutionTarget::AmdIgpu;
+            return crate::sys::ExecutionTarget::AmdIgpu;
         }
         if lower.contains("nvidia")
             || lower.contains("geforce")
             || lower.contains("rtx")
             || lower.contains("gtx")
         {
-            return versorc_sys::ExecutionTarget::NvidiaDgpu;
+            return crate::sys::ExecutionTarget::NvidiaDgpu;
         }
     }
     match requested {
-        versorc_runtime::DeviceTarget::Igpu => versorc_sys::ExecutionTarget::AmdIgpu,
-        versorc_runtime::DeviceTarget::Cpu => versorc_sys::ExecutionTarget::CpuAvx2,
-        _ => versorc_sys::ExecutionTarget::NvidiaDgpu,
+        versorc_runtime::DeviceTarget::Igpu => crate::sys::ExecutionTarget::AmdIgpu,
+        versorc_runtime::DeviceTarget::Cpu => crate::sys::ExecutionTarget::CpuAvx2,
+        _ => crate::sys::ExecutionTarget::NvidiaDgpu,
     }
 }
 
@@ -825,7 +827,7 @@ fn handle_bench(args: &[String]) -> Result<(), String> {
         .map(|s| s.as_str())
         .unwrap_or("cpu");
 
-    let mut gov = versorc_sys::ThermalHardwareGovernor::new();
+    let mut gov = crate::sys::ThermalHardwareGovernor::new();
     let _initial_telemetry = gov.sample_telemetry();
 
     let (path_buf, _) = resolver::ModelResolver::resolve_vrc_and_gguf(model_path)?;
@@ -952,7 +954,7 @@ fn handle_profile(args: &[String]) -> Result<(), String> {
         .map(|s| s.as_str())
         .unwrap_or("cpu");
 
-    let mut gov = versorc_sys::ThermalHardwareGovernor::new();
+    let mut gov = crate::sys::ThermalHardwareGovernor::new();
     let _initial_telemetry = gov.sample_telemetry();
 
     let (path_buf, _) = resolver::ModelResolver::resolve_vrc_and_gguf(model_path)?;
@@ -992,19 +994,19 @@ fn handle_profile(args: &[String]) -> Result<(), String> {
     let target = match device_arg.to_lowercase().as_str() {
         "cpu" => {
             let _ = engine.set_vulkan_preference(None);
-            versorc_sys::ExecutionTarget::CpuAvx2
+            crate::sys::ExecutionTarget::CpuAvx2
         }
         "igpu" => {
             engine
                 .set_vulkan_preference(Some(false))
                 .map_err(|e| format!("Failed to bind iGPU Vulkan pipeline: {}", e))?;
-            versorc_sys::ExecutionTarget::AmdIgpu
+            crate::sys::ExecutionTarget::AmdIgpu
         }
         "dgpu" => {
             engine
                 .set_vulkan_preference(Some(true))
                 .map_err(|e| format!("Failed to bind dGPU Vulkan pipeline: {}", e))?;
-            versorc_sys::ExecutionTarget::NvidiaDgpu
+            crate::sys::ExecutionTarget::NvidiaDgpu
         }
         "auto" => resolve_execution_target(&engine, versorc_runtime::DeviceTarget::Auto),
         other => {
@@ -1122,7 +1124,7 @@ fn handle_profile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalHardwareGovernor) {
+fn bench_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: crate::sys::ThermalHardwareGovernor) {
     let total_layers = m.total_layers();
     let d_model = m.header().d_model as usize;
     println!("\x1b[32m[OK] MoE Engine loaded: L={}, d_model={}. Benchmarking {} tokens on CPU AVX2...\x1b[0m",
@@ -1346,7 +1348,7 @@ struct MoeLayerProfile {
     total_us: f64,
 }
 
-fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::ThermalHardwareGovernor) {
+fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: crate::sys::ThermalHardwareGovernor) {
     let total_layers = m.total_layers();
     let d_model = m.header().d_model as usize;
     println!("\x1b[32m[OK] MoE Engine loaded: L={}, d_model={}. Profiling on CPU AVX2 ({} tokens)...\x1b[0m\n",
@@ -1603,7 +1605,7 @@ fn profile_moe_vrc(m: &VrcMmapModel, tokens: usize, mut gov: versorc_sys::Therma
 
 fn handle_thermal() {
     print_banner();
-    let mut gov = versorc_sys::ThermalHardwareGovernor::new();
+    let mut gov = crate::sys::ThermalHardwareGovernor::new();
     println!("{}\n", gov.format_telemetry_report());
 }
 
@@ -1804,11 +1806,7 @@ pub fn run() -> Result<(), String> {
             Ok(())
         }
         "version" => {
-            println!(
-                "versorc-moe v{} (bridge C-ABI v{})",
-                env!("CARGO_PKG_VERSION"),
-                versorc_bridge_ffi::versorc_bridge_version()
-            );
+            println!("versorc-moe v{}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         other => {

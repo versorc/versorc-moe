@@ -855,7 +855,7 @@ fn crucible_pareto() {
         let e = cluster_energy(&a, n_clusters);
         calib_targets.push(e.iter().map(|v| *v as f32).collect());
     }
-    let (w_ridge, b_ridge) = versorc_compiler::AnalyticRidgeSolver::fit(
+    let (w_ridge, b_ridge) = versorc_cli::compiler::AnalyticRidgeSolver::fit(
         calib,
         &calib_targets,
         cfg.d_model,
@@ -872,7 +872,7 @@ fn crucible_pareto() {
     );
 
     // PUF signatures: one ARX vocablo per cluster from the cluster's mean row.
-    use versorc_arx_hash::FrequencyModulatedPuf;
+    use versorc_core::arx_hash::FrequencyModulatedPuf;
     let puf = FrequencyModulatedPuf::from_hertz(1000 + layer as u64, 1_000_000, layer as u64);
     let mut cluster_vocablo: Vec<[u64; 4]> = Vec::with_capacity(n_clusters);
     for c in 0..n_clusters {

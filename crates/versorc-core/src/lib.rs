@@ -6,6 +6,7 @@
 // ============================================================================
 
 pub mod archive_legacy;
+pub mod arx_hash;
 pub mod gguf;
 pub mod graph;
 pub mod hal;

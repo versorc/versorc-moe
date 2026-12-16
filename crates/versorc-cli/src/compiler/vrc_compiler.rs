@@ -13,8 +13,8 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 
-use crate::ridge::AnalyticRidgeSolver;
-use crate::tiering_solver::{
+use super::ridge::AnalyticRidgeSolver;
+use super::tiering_solver::{
     compute_dynamic_activation_impact, solve_optimal_tiering, NeuronTieringProfile,
 };
 use versorc_core::gguf::{
@@ -78,7 +78,7 @@ pub struct VrcCompilerOptions {
     pub iir_lambda: f32,
     pub cluster_size: usize,
     pub max_layers: Option<usize>,
-    pub hardware_topology: Option<crate::tiering_solver::HardwareMemoryTopology>,
+    pub hardware_topology: Option<super::tiering_solver::HardwareMemoryTopology>,
     pub vram_budget_bytes: Option<usize>,
 }
 
@@ -103,15 +103,15 @@ impl VrcCompiler {
         input_gguf: P,
         output_vrc: Q,
     ) -> Result<(), String> {
-        crate::autonomous_compiler::VrcAutonomousCompiler::compile(input_gguf, output_vrc)
+        super::autonomous_compiler::VrcAutonomousCompiler::compile(input_gguf, output_vrc)
     }
 
     pub fn compile_autonomous_with_codec<P: AsRef<Path>, Q: AsRef<Path>>(
         input_gguf: P,
         output_vrc: Q,
-        codec_mode: crate::autonomous_compiler::VrcCodecMode,
+        codec_mode: super::autonomous_compiler::VrcCodecMode,
     ) -> Result<(), String> {
-        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(
+        super::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec(
             input_gguf, output_vrc, codec_mode,
         )
     }
@@ -119,10 +119,10 @@ impl VrcCompiler {
     pub fn compile_autonomous_with_codec_and_seed<P: AsRef<Path>, Q: AsRef<Path>>(
         input_gguf: P,
         output_vrc: Q,
-        codec_mode: crate::autonomous_compiler::VrcCodecMode,
+        codec_mode: super::autonomous_compiler::VrcCodecMode,
         custom_versor_seed: Option<u64>,
     ) -> Result<(), String> {
-        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec_and_seed(
+        super::autonomous_compiler::VrcAutonomousCompiler::compile_with_codec_and_seed(
             input_gguf,
             output_vrc,
             codec_mode,
@@ -133,11 +133,11 @@ impl VrcCompiler {
     pub fn compile_autonomous_with_mixed_codecs<P: AsRef<Path>, Q: AsRef<Path>>(
         input_gguf: P,
         output_vrc: Q,
-        codec_mode: crate::autonomous_compiler::VrcCodecMode,
-        cold_override: Option<(usize, crate::autonomous_compiler::VrcCodecMode)>,
+        codec_mode: super::autonomous_compiler::VrcCodecMode,
+        cold_override: Option<(usize, super::autonomous_compiler::VrcCodecMode)>,
         custom_versor_seed: Option<u64>,
     ) -> Result<(), String> {
-        crate::autonomous_compiler::VrcAutonomousCompiler::compile_with_mixed_codecs(
+        super::autonomous_compiler::VrcAutonomousCompiler::compile_with_mixed_codecs(
             input_gguf,
             output_vrc,
             codec_mode,
@@ -1010,7 +1010,7 @@ impl VrcCompiler {
         for &idx in &cold_indices {
             cluster_table_u32.push(idx as u32);
         }
-        let puf = versorc_arx_hash::FrequencyModulatedPuf::from_hertz(
+        let puf = versorc_core::arx_hash::FrequencyModulatedPuf::from_hertz(
             1000 + l as u64,
             1_000_000,
             l as u64,

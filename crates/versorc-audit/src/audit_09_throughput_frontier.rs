@@ -16,7 +16,7 @@ use versorc_runtime::engine::VrcRuntimeEngine;
 use versorc_runtime::sampler::SamplingParams;
 use versorc_runtime::tokenizer::VersorCTokenizer;
 use versorc_runtime::transformer::VersorCTransformer;
-use versorc_sys::ThermalHardwareGovernor;
+use versorc_cli::sys::ThermalHardwareGovernor;
 
 #[derive(Debug, Clone)]
 pub struct StageResult {
