@@ -892,6 +892,110 @@ fn estimate_dgpu_peak_gbs(gpu_name: &str) -> Option<f64> {
     }
 }
 
+/// Interactive prompt formatting dialect inferred primarily from tokenizer metadata
+/// (`chat_template`, special role tokens, `bos_id`) rather than fragile filename substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiPromptDialect {
+    Base,
+    Granite,
+    Olmoe,
+    Llama3,
+    ChatMl,
+}
+
+impl TuiPromptDialect {
+    fn is_base(self) -> bool {
+        self == Self::Base
+    }
+
+    fn default_max_tokens(self) -> usize {
+        if self.is_base() {
+            1024
+        } else {
+            2048
+        }
+    }
+
+    fn append_trailing_newline_after_eos(self) -> bool {
+        matches!(self, Self::ChatMl | Self::Granite | Self::Olmoe)
+    }
+}
+
+fn classify_tui_prompt_dialect(
+    tokenizer: &crate::runtime::VersorCTokenizer,
+    model_filename: &str,
+) -> TuiPromptDialect {
+    let lower = model_filename.to_ascii_lowercase();
+    if lower.contains("-base") {
+        return TuiPromptDialect::Base;
+    }
+    if lower.contains("granite") || tokenizer.token_to_id.contains_key("<|start_of_role|>") {
+        return TuiPromptDialect::Granite;
+    }
+    if lower.contains("olmoe") || tokenizer.bos_id == Some(50279) {
+        return TuiPromptDialect::Olmoe;
+    }
+    if tokenizer.token_to_id.contains_key("<|start_header_id|>") {
+        return TuiPromptDialect::Llama3;
+    }
+    if tokenizer.token_to_id.contains_key("<|im_start|>")
+        || tokenizer
+            .chat_template
+            .as_deref()
+            .is_some_and(|tpl| !tpl.trim().is_empty())
+        || lower.contains("-instruct")
+        || lower.contains("-chat")
+    {
+        return TuiPromptDialect::ChatMl;
+    }
+    TuiPromptDialect::Base
+}
+
+fn format_tui_user_turn(dialect: TuiPromptDialect, trimmed: &str) -> String {
+    match dialect {
+        TuiPromptDialect::Base => {
+            if trimmed.starts_with("def ")
+                || trimmed.starts_with("class ")
+                || trimmed.starts_with("import ")
+                || trimmed.contains('{')
+            {
+                format!("{}\n", trimmed)
+            } else if trimmed.ends_with(':')
+                || trimmed.ends_with(" is")
+                || trimmed.ends_with(" are")
+            {
+                format!("{} ", trimmed)
+            } else {
+                format!("User: {}\nAssistant: ", trimmed)
+            }
+        }
+        TuiPromptDialect::Granite => format!(
+            "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
+            trimmed
+        ),
+        TuiPromptDialect::Olmoe => format!("<|user|>\n{}\n<|assistant|>\n", trimmed),
+        TuiPromptDialect::Llama3 => format!(
+            "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+            trimmed
+        ),
+        TuiPromptDialect::ChatMl => format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            trimmed
+        ),
+    }
+}
+
+fn is_tui_eos_token(eos_id: Option<u32>, sampled_tok: u32, raw_piece: &str) -> bool {
+    eos_id == Some(sampled_tok)
+        || raw_piece.contains("<|im_end|>")
+        || raw_piece.contains("<|endoftext|>")
+        || raw_piece.contains("<|end_of_text|>")
+        || raw_piece.contains("<|start_of_role|>")
+        || raw_piece.contains("<|eot_id|>")
+        || raw_piece.contains("<|user|>")
+        || raw_piece.contains("<|system|>")
+}
+
 /// Computes the left/right pane layout giving the response viewport a generous ~68-74%
 /// width on wide terminals (capped telemetry sidebar <= 50 cols) or 100% in wide mode.
 fn compute_tui_body_panes(body: Rect, wide_mode: bool) -> (Option<Rect>, Rect) {
@@ -2621,43 +2725,9 @@ pub fn run_interactive_tui(args: &[String]) {
                     chat_log.push((39, format!("You: {}", trimmed)));
                     dop_buffer.curr_turn = dop_buffer.curr_turn.wrapping_add(1);
 
-                    let lower_model = model_filename.to_lowercase();
-                    let is_granite = lower_model.contains("granite")
-                        || tokenizer.token_to_id.contains_key("<|start_of_role|>");
-                    let is_olmoe = lower_model.contains("olmoe") || tokenizer.bos_id == Some(50279);
-                    let is_base = lower_model.contains("-base")
-                        || (!is_granite
-                            && !is_olmoe
-                            && !lower_model.contains("-instruct")
-                            && !lower_model.contains("-chat"));
-                    let user_turn_str = if is_base {
-                        if trimmed.starts_with("def ")
-                            || trimmed.starts_with("class ")
-                            || trimmed.starts_with("import ")
-                            || trimmed.contains('{')
-                        {
-                            format!("{}\n", trimmed)
-                        } else if trimmed.ends_with(':')
-                            || trimmed.ends_with(" is")
-                            || trimmed.ends_with(" are")
-                        {
-                            format!("{} ", trimmed)
-                        } else {
-                            format!("User: {}\nAssistant: ", trimmed)
-                        }
-                    } else if is_granite {
-                        format!(
-                            "<|start_of_role|>user<|end_of_role|>{}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>",
-                            trimmed
-                        )
-                    } else if is_olmoe {
-                        format!("<|user|>\n{}\n<|assistant|>\n", trimmed)
-                    } else {
-                        format!(
-                            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-                            trimmed
-                        )
-                    };
+                    let dialect = classify_tui_prompt_dialect(&tokenizer, &model_filename);
+                    let is_base = dialect.is_base();
+                    let user_turn_str = format_tui_user_turn(dialect, &trimmed);
                     let mut user_turn_tokens = tokenizer.encode(&user_turn_str);
                     if dop_buffer.words.is_empty() {
                         if let Some(bos) = tokenizer.bos_id {
@@ -2671,12 +2741,10 @@ pub fn run_interactive_tui(args: &[String]) {
                     let mut turn_completed = false;
                     let mut loop_count = 0;
 
-                    let turn_params = if is_base {
-                        SamplingParams::new(0.0, 0.9, 1.1)
-                    } else if is_olmoe {
-                        SamplingParams::new(0.2, 0.9, 1.1)
-                    } else {
-                        params
+                    let turn_params = match dialect {
+                        TuiPromptDialect::Base => SamplingParams::new(0.0, 0.9, 1.1),
+                        TuiPromptDialect::Olmoe => SamplingParams::new(0.2, 0.9, 1.1),
+                        _ => params,
                     };
 
                     while !turn_completed && loop_count < 5 {
@@ -2731,7 +2799,7 @@ pub fn run_interactive_tui(args: &[String]) {
 
                         let max_gen_steps = bench_target_tokens
                             .or(max_tokens_override)
-                            .unwrap_or(if is_base { 1024 } else { 2048 });
+                            .unwrap_or_else(|| dialect.default_max_tokens());
                         let newline_tok = tokenizer
                             .encode("\n")
                             .into_iter()
@@ -2776,13 +2844,8 @@ pub fn run_interactive_tui(args: &[String]) {
                             kv_cache_pos += 1;
 
                             let raw_piece = tokenizer.decode(&[sampled_tok]);
-                            let is_eos = tokenizer.eos_id.map(|e| e == sampled_tok).unwrap_or(false)
-                                || raw_piece.contains("<|im_end|>")
-                                || raw_piece.contains("<|endoftext|>")
-                                || raw_piece.contains("<|end_of_text|>")
-                                || raw_piece.contains("<|start_of_role|>")
-                                || raw_piece.contains("<|user|>")
-                                || raw_piece.contains("<|system|>");
+                            let is_eos =
+                                is_tui_eos_token(tokenizer.eos_id, sampled_tok, &raw_piece);
 
                             // In `/bench N` mode, seamlessly continue across early EOS with a newline
                             // so the full N-token sustained silicon stream runs uninterrupted.
@@ -2828,9 +2891,19 @@ pub fn run_interactive_tui(args: &[String]) {
                             if bench_target_tokens.is_none()
                                 && (generated_text.ends_with("<|user|>")
                                     || generated_text.ends_with("<|endoftext|>")
+                                    || generated_text.ends_with("<|im_end|>")
+                                    || generated_text.ends_with("<|end_of_text|>")
+                                    || generated_text.ends_with("<|eot_id|>")
                                     || generated_text.ends_with("<|assistant|>"))
                             {
-                                for tag in ["<|user|>", "<|endoftext|>", "<|assistant|>"] {
+                                for tag in [
+                                    "<|user|>",
+                                    "<|endoftext|>",
+                                    "<|im_end|>",
+                                    "<|end_of_text|>",
+                                    "<|eot_id|>",
+                                    "<|assistant|>",
+                                ] {
                                     if generated_text.ends_with(tag) {
                                         let new_len = generated_text.len() - tag.len();
                                         generated_text.truncate(new_len);
@@ -3041,14 +3114,16 @@ pub fn run_interactive_tui(args: &[String]) {
                                 turn_completed = true;
                             }
                         } else {
-                            if is_olmoe {
+                            if !dialect.is_base() {
                                 if let Some(eos) = tokenizer.eos_id {
                                     if dop_buffer.as_token_slice().last() != Some(&eos) {
                                         dop_buffer.push_token(eos, DopTokenWord::FLAG_ASSISTANT);
                                     }
-                                    let nl_tokens = tokenizer.encode("\n");
-                                    dop_buffer
-                                        .push_tokens(&nl_tokens, DopTokenWord::FLAG_ASSISTANT);
+                                    if dialect.append_trailing_newline_after_eos() {
+                                        let nl_tokens = tokenizer.encode("\n");
+                                        dop_buffer
+                                            .push_tokens(&nl_tokens, DopTokenWord::FLAG_ASSISTANT);
+                                    }
                                 }
                             }
                             turn_completed = true;
@@ -3213,5 +3288,61 @@ mod tests {
         assert!(estimate_dgpu_peak_gbs("Custom Vulkan Accelerator X99").is_none());
         assert_eq!(estimate_dgpu_peak_gbs("NVIDIA GeForce RTX 4050 Laptop GPU"), Some(192.0));
         assert_eq!(estimate_dgpu_peak_gbs("AMD Radeon RX 7900 XTX"), Some(960.0));
+    }
+
+    #[test]
+    fn test_tui_prompt_dialect_and_stop_token_classification() {
+        // 1. Qwen3-30B-A3B without "-instruct" / "-chat" in filename MUST be ChatMl via <|im_start|> or chat_template
+        let mut qwen_tok = crate::runtime::VersorCTokenizer::new_byte_fallback();
+        qwen_tok
+            .token_to_id
+            .insert("<|im_start|>".to_string(), 151644);
+        qwen_tok.eos_id = Some(151645);
+        assert_eq!(
+            classify_tui_prompt_dialect(&qwen_tok, "qwen3-30b-a3b-mixed-c4-e8"),
+            TuiPromptDialect::ChatMl
+        );
+        assert_eq!(TuiPromptDialect::ChatMl.default_max_tokens(), 2048);
+        assert_eq!(
+            format_tui_user_turn(TuiPromptDialect::ChatMl, "hello"),
+            "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        );
+
+        // 2. Tokenizer with chat_template (even without <|im_start|>) MUST NOT fall back to Base
+        let mut tpl_tok = crate::runtime::VersorCTokenizer::new_byte_fallback();
+        tpl_tok.chat_template = Some("{{ messages[0]['content'] }}".to_string());
+        assert_eq!(
+            classify_tui_prompt_dialect(&tpl_tok, "custom-moe-30b-c4"),
+            TuiPromptDialect::ChatMl
+        );
+
+        // 3. Explicit "-base" filename without instruct overrides to Base (1024 default, completion format)
+        assert_eq!(
+            classify_tui_prompt_dialect(&qwen_tok, "qwen3-30b-base"),
+            TuiPromptDialect::Base
+        );
+        assert_eq!(TuiPromptDialect::Base.default_max_tokens(), 1024);
+
+        // 4. Granite & OLMoE keep their native dialects
+        let mut gran_tok = crate::runtime::VersorCTokenizer::new_byte_fallback();
+        gran_tok
+            .token_to_id
+            .insert("<|start_of_role|>".to_string(), 100);
+        assert_eq!(
+            classify_tui_prompt_dialect(&gran_tok, "custom-model"),
+            TuiPromptDialect::Granite
+        );
+        let mut olmoe_tok = crate::runtime::VersorCTokenizer::new_byte_fallback();
+        olmoe_tok.bos_id = Some(50279);
+        assert_eq!(
+            classify_tui_prompt_dialect(&olmoe_tok, "olmoe-1b-7b-clifford4-dp4a"),
+            TuiPromptDialect::Olmoe
+        );
+
+        // 5. EOS check matches explicit eos_id and special stop tags without false positives
+        assert!(is_tui_eos_token(Some(151645), 151645, ""));
+        assert!(is_tui_eos_token(None, 0, "<|im_end|>"));
+        assert!(is_tui_eos_token(None, 0, "<|eot_id|>"));
+        assert!(!is_tui_eos_token(Some(151645), 42, "def foo():"));
     }
 }
