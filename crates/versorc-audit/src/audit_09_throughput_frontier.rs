@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use versorc_core::math::e8_lattice_decoder::E8LatticeCodebook;
-use versorc_core::GgufMmapTensorReader;
-use versorc_runtime::engine::VrcRuntimeEngine;
-use versorc_runtime::sampler::SamplingParams;
-use versorc_runtime::tokenizer::VersorCTokenizer;
-use versorc_runtime::transformer::VersorCTransformer;
-use versorc_cli::sys::ThermalHardwareGovernor;
+use versorc_moe::core::math::e8_lattice_decoder::E8LatticeCodebook;
+use versorc_moe::core::GgufMmapTensorReader;
+use versorc_moe::runtime::engine::VrcRuntimeEngine;
+use versorc_moe::runtime::sampler::SamplingParams;
+use versorc_moe::runtime::tokenizer::VersorCTokenizer;
+use versorc_moe::runtime::transformer::VersorCTransformer;
+use versorc_moe::sys::ThermalHardwareGovernor;
 
 #[derive(Debug, Clone)]
 pub struct StageResult {
@@ -131,7 +131,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
 
     // Opt into GPU dispatch only when asked: VERSORC_DEVICE=igpu|dgpu|auto.
     if let Ok(t) = std::env::var("VERSORC_DEVICE") {
-        let target = versorc_runtime::DeviceTarget::from_str(&t).map_err(|e| e.to_string())?;
+        let target = versorc_moe::runtime::DeviceTarget::from_str(&t).map_err(|e| e.to_string())?;
         engine
             .set_device_target(target)
             .map_err(|e| e.to_string())?;
@@ -379,16 +379,16 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         .map(|i| ((i * 19 % 97) as f32 / 40.0) - 1.2)
         .collect();
 
-    let bytes = versorc_core::gguf::quantize_asym64(&w).map_err(|e| format!("{:?}", e))?;
+    let bytes = versorc_moe::core::gguf::quantize_asym64(&w).map_err(|e| format!("{:?}", e))?;
     let mut out = vec![0.0f32; rows];
-    versorc_core::gguf::matvec_asym64_auto(&bytes, rows, cols, &x_test, &mut out);
+    versorc_moe::core::gguf::matvec_asym64_auto(&bytes, rows, cols, &x_test, &mut out);
 
     let mut matvec_parity_correct = true;
     let mut max_rel_err = 0.0f32;
     for r in 0..rows {
         let row_bytes = &bytes[r * (cols / 64 * 36)..(r + 1) * (cols / 64 * 36)];
         let mut deq = Vec::new();
-        versorc_core::gguf::dequantize_asym64(row_bytes, &mut deq);
+        versorc_moe::core::gguf::dequantize_asym64(row_bytes, &mut deq);
         let expected: f32 = deq.iter().zip(&x_test).map(|(a, b)| a * b).sum();
         let denom = expected.abs().max(1e-6);
         let rel_err = (out[r] - expected).abs() / denom;
@@ -474,7 +474,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let bpr_emb = raw_emb.len() / vocab_size;
     for r in 0..vocab_size {
         let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             emb_info.tensor_type,
             &raw_emb[r * bpr_emb..(r + 1) * bpr_emb],
             d_model,
@@ -493,7 +493,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             let bpr_out = raw.len() / vocab_size;
             for r in 0..vocab_size {
                 let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                versorc_core::gguf::dequantize_tensor_chunk_into(
+                versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                     info.tensor_type,
                     &raw[r * bpr_out..(r + 1) * bpr_out],
                     d_model,
@@ -519,7 +519,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         .get_tensor_data(norm_name)
         .ok_or_else(|| format!("Missing raw data for '{}'", norm_name))?;
     let mut final_norm = vec![0.0f32; d_model];
-    versorc_core::gguf::dequantize_tensor_chunk_into(
+    versorc_moe::core::gguf::dequantize_tensor_chunk_into(
         n_info.tensor_type,
         raw_norm,
         d_model,
@@ -538,7 +538,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let raw_a = reader
             .get_tensor_data(&a_name)
             .ok_or_else(|| format!("Missing raw data for '{}'", a_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             a_info.tensor_type,
             raw_a,
             d_model,
@@ -554,7 +554,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let raw_f = reader
             .get_tensor_data(&f_name)
             .ok_or_else(|| format!("Missing raw data for '{}'", f_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             f_info.tensor_type,
             raw_f,
             d_model,
@@ -654,7 +654,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 finite = false;
                 break;
             }
-            let next_tok = versorc_runtime::sampler::sample_greedy(logits);
+            let next_tok = versorc_moe::runtime::sampler::sample_greedy(logits);
             if tokenizer.eos_id == Some(next_tok) {
                 break;
             }
@@ -828,7 +828,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     // destroyed stratum must fail here.
     // ------------------------------------------------------------------------
     let d_ff = transformer.engine.intermediate_size();
-    let mut kv = versorc_runtime::KvCache::new(total_layers, n_kv_heads, head_dim, 2048);
+    let mut kv = versorc_moe::runtime::KvCache::new(total_layers, n_kv_heads, head_dim, 2048);
     let rope = transformer
         .rope
         .clone()
@@ -857,14 +857,14 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let mut min_cos_layer = 0usize;
 
     for l in 0..total_layers {
-        versorc_runtime::rms_norm(
+        versorc_moe::runtime::rms_norm(
             &hid,
             &transformer.attn_norm_weights[l],
             transformer.eps,
             &mut norm,
         );
         attn_out.iter_mut().for_each(|v| *v = 0.0);
-        if let Some(versorc_runtime::LayerSequenceOperator::Attention(gqa)) =
+        if let Some(versorc_moe::runtime::LayerSequenceOperator::Attention(gqa)) =
             transformer.sequence_operators.get_mut(l)
         {
             gqa.forward(&norm, 0, &rope, &mut kv.layers[l], &reader, &mut attn_out)
@@ -873,7 +873,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         for i in 0..d_model {
             hid[i] += attn_out[i];
         }
-        versorc_runtime::rms_norm(
+        versorc_moe::runtime::rms_norm(
             &hid,
             &transformer.ffn_norm_weights[l],
             transformer.eps,
@@ -911,16 +911,16 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 .ok_or_else(|| format!("unmapped {}", dn_name))?,
         );
 
-        versorc_core::gguf::matvec::gguf_matvec_in_place(gi, gr, &norm, &mut gate_buf, None)
+        versorc_moe::core::gguf::matvec::gguf_matvec_in_place(gi, gr, &norm, &mut gate_buf, None)
             .map_err(|e| format!("dense gate matvec failed at layer {}: {}", l, e))?;
-        versorc_core::gguf::matvec::gguf_matvec_in_place(ui, ur, &norm, &mut up_buf, None)
+        versorc_moe::core::gguf::matvec::gguf_matvec_in_place(ui, ur, &norm, &mut up_buf, None)
             .map_err(|e| format!("dense up matvec failed at layer {}: {}", l, e))?;
         for i in 0..d_ff {
             let g = gate_buf[i];
             act_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
         }
         y_dense.iter_mut().for_each(|v| *v = 0.0);
-        versorc_core::gguf::matvec::gguf_matvec_in_place(di, dr, &act_buf, &mut y_dense, None)
+        versorc_moe::core::gguf::matvec::gguf_matvec_in_place(di, dr, &act_buf, &mut y_dense, None)
             .map_err(|e| format!("dense down matvec failed at layer {}: {}", l, e))?;
 
         y_vrc.iter_mut().for_each(|v| *v = 0.0);
@@ -1028,14 +1028,14 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             let mut min_cos = 1.0f64;
 
             for l in 0..total_layers {
-                versorc_runtime::rms_norm(
+                versorc_moe::runtime::rms_norm(
                     &hid,
                     &transformer.attn_norm_weights[l],
                     transformer.eps,
                     &mut norm,
                 );
                 attn_out.iter_mut().for_each(|v| *v = 0.0);
-                if let Some(versorc_runtime::LayerSequenceOperator::Attention(gqa)) =
+                if let Some(versorc_moe::runtime::LayerSequenceOperator::Attention(gqa)) =
                     transformer.sequence_operators.get_mut(l)
                 {
                     gqa.forward(&norm, 0, &rope, &mut kv.layers[l], &reader, &mut attn_out)
@@ -1044,7 +1044,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 for i in 0..d_model {
                     hid[i] += attn_out[i];
                 }
-                versorc_runtime::rms_norm(
+                versorc_moe::runtime::rms_norm(
                     &hid,
                     &transformer.ffn_norm_weights[l],
                     transformer.eps,
@@ -1082,7 +1082,7 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                         .ok_or_else(|| format!("unmapped {}", dn_name))?,
                 );
 
-                versorc_core::gguf::matvec::gguf_matvec_in_place(
+                versorc_moe::core::gguf::matvec::gguf_matvec_in_place(
                     gi,
                     gr,
                     &norm,
@@ -1090,14 +1090,14 @@ pub fn run_throughput_frontier_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                     None,
                 )
                 .map_err(|e| format!("stage6 dense gate {}: {}", l, e))?;
-                versorc_core::gguf::matvec::gguf_matvec_in_place(ui, ur, &norm, &mut up_buf, None)
+                versorc_moe::core::gguf::matvec::gguf_matvec_in_place(ui, ur, &norm, &mut up_buf, None)
                     .map_err(|e| format!("stage6 dense up {}: {}", l, e))?;
                 for i in 0..d_ff {
                     let g = gate_buf[i];
                     act_buf[i] = (g / (1.0 + (-g).exp())) * up_buf[i];
                 }
                 y_dense.iter_mut().for_each(|v| *v = 0.0);
-                versorc_core::gguf::matvec::gguf_matvec_in_place(
+                versorc_moe::core::gguf::matvec::gguf_matvec_in_place(
                     di,
                     dr,
                     &act_buf,

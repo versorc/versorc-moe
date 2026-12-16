@@ -13,8 +13,8 @@
 
 use std::path::Path;
 use std::time::Instant;
-use versorc_core::gguf::{f32_to_f16_bits, quantize_asym64_refined};
-use versorc_core::vrc::{
+use versorc_moe::core::gguf::{f32_to_f16_bits, quantize_asym64_refined};
+use versorc_moe::core::vrc::{
     VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousWriter, VrcBpeMergeEntry,
     VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload, VrcTokenizerHeader,
     VRC_AUTONOMOUS_ARCH_GRANITEMOE, VRC_CLIFFORD3_DEFAULT_SEED, VRC_EXPERT_FORMAT_ASYM64,
@@ -32,7 +32,7 @@ use versorc_math::quantization::{
     Clifford3BitCacheLine64, Clifford3G64Pair128, Clifford4Dp4aPair128,
 };
 use versorc_math::versor::DyadicWalshVersor;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     let mut dot = 0.0f64;
@@ -589,7 +589,7 @@ fn test_splitk_sdpa_rtx4050_parity_and_multislot_kv_prefix_pool() {
         let raw_emb = vrc.token_embd_bytes();
         let bpr = d * 2;
         let tid = probe_token as usize;
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             1,
             &raw_emb[tid * bpr..(tid + 1) * bpr],
             d,
@@ -925,10 +925,10 @@ fn test_strata_v2_partial_vram_parity_asym64_and_clifford4_dp4a() {
             for l in 0..m_part.cfg.n_layers {
                 for e in 0..m_part.cfg.n_experts {
                     // Artificially boost DRAM experts so rebalance_vram_zipf performs real swaps
-                    let id = versorc_tiering::BlockId::new(
+                    let id = versorc_moe::tiering::BlockId::new(
                         l as u16,
                         e as u16,
-                        versorc_tiering::BlockKind::RoutedExpert,
+                        versorc_moe::tiering::BlockKind::RoutedExpert,
                     );
                     let in_vram = m_part
                         .tier_store
@@ -1137,7 +1137,7 @@ fn test_prerecord_and_kv_cache_q8_turboquant_parity() {
                     let raw_emb = vrc.token_embd_bytes();
                     let bpr = d * 2;
                     let tid = probe_tok as usize;
-                    versorc_core::gguf::dequantize_tensor_chunk_into(
+                    versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                         1,
                         &raw_emb[tid * bpr..(tid + 1) * bpr],
                         d,
@@ -1211,7 +1211,7 @@ fn build_qwen3_qknorm_fixture(path: &Path, per_head: bool) {
         | VRC_FLAG_AUTONOMOUS_NORM_TOPK_EXPLICIT
         | VRC_FLAG_AUTONOMOUS_NORM_TOPK_PROB
         | VRC_FLAG_AUTONOMOUS_ARCH_EXPLICIT
-        | (versorc_core::vrc::VRC_AUTONOMOUS_ARCH_QWEN3NEXT << VRC_FLAG_AUTONOMOUS_ARCH_SHIFT)
+        | (versorc_moe::core::vrc::VRC_AUTONOMOUS_ARCH_QWEN3NEXT << VRC_FLAG_AUTONOMOUS_ARCH_SHIFT)
         | VRC_FLAG_AUTONOMOUS_CLIFFORD4_DP4A;
     if per_head {
         flags |= VRC_FLAG_AUTONOMOUS_QK_NORM_PER_HEAD;

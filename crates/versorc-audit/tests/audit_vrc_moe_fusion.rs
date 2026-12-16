@@ -8,7 +8,7 @@
 //! 4. Coherent generation on real silicon without mock data or simulated fallbacks.
 
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 const GGUF_PATH_REL: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 const VRC_PATH_REL: &str = "../../models/deepseek-moe-16b-base-q4_k_m.vrc";

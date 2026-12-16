@@ -1,6 +1,6 @@
 # Phase 5: v0.2 Workspace Consolidation & Module Pruning Roadmap (Working Document)
 
-> **Status:** In Progress on branch `refactor/consolidate-v0.2` (Phase 1 complete and verified; `main` remains untouched at `bedb4f6`, `v0.1.0` preserved at `backup/v0.1.0-tag` / `993b19e`).
+> **Status:** Phase 2 Single-Crate Consolidation (`4 → 1`) **COMPLETED & VERIFIED** on branch `refactor/consolidate-v0.2` (`main` remains untouched at `bedb4f6`, `v0.1.0` preserved at `backup/v0.1.0-tag` / `993b19e`).
 > **Purpose:** Consolidate the multi-crate workspace into a single clean publishable crate **`versorc-moe`** on `crates.io` (consuming `versorc-math` externally), prune superseded research prototypes, and keep `versorc-audit`, `versorc-py` (PyPI `versorc-moe`), and `versorc-bridge-ffi` as non-published satellites (`publish = false`).
 
 ---
@@ -108,3 +108,21 @@ Execute strictly in small, independently tested commits on `refactor/consolidate
      - **PyPI `versorc-moe 0.2.0`** via Trusted Publishing (already registered as pending project on `pypi.org`)
      - **Zenodo v0.2.0** under the existing Concept DOI
    - Add live **`crates.io`** and **`PyPI`** badges to root `README.md`.
+
+
+---
+
+## 5. Phase 2 Step 2.2 Verification Log (**PASSED on `refactor/consolidate-v0.2`**)
+
+- **Single publishable crate:** `crates/versorc-moe/` (`name = "versorc-moe"`, `version = "0.2.0"`, 73 unified SPIR-V shaders in `crates/versorc-moe/shaders/`, `cargo package --no-verify` = **`1.1 MiB` compressed / `4.6 MiB` uncompressed**, 258 files).
+- **Non-published workspace satellites (`publish = false`):** `versorc-audit`, `versorc-py`, `versorc-bridge-ffi`.
+- **`spirv-val --target-env vulkan1.3`:** `73/73` shaders PASS.
+- **`cargo clippy --locked --workspace --all-targets -- -D warnings` (default & `--features moe`):** `0` warnings.
+- **`cargo test --locked --workspace --lib --release`:** `191 passed` (`versorc-moe`), `5 passed` (`versorc-audit`), `5 passed` (`versorc-bridge-ffi`), `0 failed`.
+- **`c_abi_dlopen` (`--release -- --ignored`):** `1 passed, 0 failed`.
+- **`crates/versorc-py/tests/test_py_smoke.py`:** `4/4 OK`.
+- **PyO3 build hygiene:** Removed `"rlib"` from `crates/versorc-py/Cargo.toml` (`crate-type = ["cdylib"]`) to eliminate `libversorc_moe.rlib` filename collision warnings.
+
+### Remaining Before Merging & Tagging `v0.2.0`
+1. Optional further pruning of legacy `archive_legacy/*` and `e8_lattice_decoder.rs` (currently retained because `audit_01`, `audit_09`, `audit_acs_l1_microkernel`, and `crucible` still reference them).
+2. Live silicon smoke on `granite-3b --hermes` and `qwen3-30b --hermes`, then merge `refactor/consolidate-v0.2` -> `main`, `cargo publish -p versorc-moe`, and `git tag v0.2.0`.

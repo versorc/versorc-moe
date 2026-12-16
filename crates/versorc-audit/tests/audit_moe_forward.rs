@@ -2,8 +2,8 @@
 //! Gate 2 — MoE execution on real expert weights from the 45 GB GGUF mmap.
 use std::path::Path;
 use std::time::Instant;
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::moe::{madvise_expert_banks, moe_ffn, page_faults, MoeShape};
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::moe::{madvise_expert_banks, moe_ffn, page_faults, MoeShape};
 
 const GGUF: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 

@@ -11,15 +11,15 @@
 use std::path::Path;
 use std::time::Instant;
 
-use versorc_core::gguf::f32_to_f16_bits;
-use versorc_core::gguf::vrc_asym64::quantize_asym64_refined;
-use versorc_core::vrc::{
+use versorc_moe::core::gguf::f32_to_f16_bits;
+use versorc_moe::core::gguf::vrc_asym64::quantize_asym64_refined;
+use versorc_moe::core::vrc::{
     VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousModel, VrcAutonomousWriter,
     VrcBpeMergeEntry, VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload,
     VrcTokenizerHeader, VRC_EXPERT_FORMAT_ASYM64, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_FP16,
 };
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_runtime::qwen3next::Qwen3NextModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::qwen3next::Qwen3NextModel;
 
 fn create_synthetic_autonomous_vrc(path: &Path) {
     let d_model = 64u32;
@@ -432,7 +432,7 @@ fn test_olmoe_real_dialogue_generation() {
     let start_pos = model.prefill_at(prefill_tokens, 0).unwrap();
     let mut curr_tok = *tokens.last().unwrap();
 
-    let params = versorc_runtime::sampler::SamplingParams::new(0.0, 0.0, 1.1);
+    let params = versorc_moe::runtime::sampler::SamplingParams::new(0.0, 0.0, 1.1);
 
     let mut gen_str = String::new();
     println!("Generating response:");
@@ -526,7 +526,7 @@ fn dump_olmoe_gguf_metadata() {
         panic!("olmoe-1b-7b-0924-instruct-q4_k_m.gguf missing");
     };
 
-    let r = versorc_core::gguf::GgufMmapTensorReader::open(path).unwrap();
+    let r = versorc_moe::core::gguf::GgufMmapTensorReader::open(path).unwrap();
     println!("=== OLMoE GGUF METADATA KEYS ===");
     for (k, v) in &r.metadata {
         if !k.contains("tokens")
@@ -542,11 +542,11 @@ fn dump_olmoe_gguf_metadata() {
         println!("TENSOR {}: {} {:?} type={}", i, k, t.dims, t.tensor_type);
     }
 
-    if let Some(versorc_core::gguf::GgufMetadataValue::Array(tokens)) =
+    if let Some(versorc_moe::core::gguf::GgufMetadataValue::Array(tokens)) =
         r.metadata.get("tokenizer.ggml.tokens")
     {
         for (i, tok) in tokens.iter().enumerate() {
-            if let versorc_core::gguf::GgufMetadataValue::String(s) = tok {
+            if let versorc_moe::core::gguf::GgufMetadataValue::String(s) = tok {
                 if s.contains("user") || s.contains("assistant") || s.contains("system") {
                     println!("Matched token: id={} string='{}'", i, s);
                 }
@@ -653,7 +653,7 @@ fn test_real_olmoe_generation_chem_prompt() {
         curr_tok,
         model.tokenizer.decode(&[curr_tok])
     );
-    let params = versorc_runtime::sampler::SamplingParams::new(0.2, 0.9, 1.1);
+    let params = versorc_moe::runtime::sampler::SamplingParams::new(0.2, 0.9, 1.1);
     let mut recent_tokens = all_tokens.clone();
     let mut rng_state = 0x853c49e6748fea9b_u64;
 
@@ -665,7 +665,7 @@ fn test_real_olmoe_generation_chem_prompt() {
             .wrapping_add(1442695040888963407);
         let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
-        let next_tok = versorc_runtime::sampler::sample_token(
+        let next_tok = versorc_moe::runtime::sampler::sample_token(
             &mut model.logits,
             &recent_tokens,
             &params,
@@ -722,7 +722,7 @@ fn test_real_olmoe_generation_spanish_prompts() {
 
         let mut curr_tok = *all_tokens.last().unwrap();
         let mut generated = String::new();
-        let params = versorc_runtime::sampler::SamplingParams::new(0.2, 0.9, 1.15);
+        let params = versorc_moe::runtime::sampler::SamplingParams::new(0.2, 0.9, 1.15);
         let mut recent_tokens = all_tokens.clone();
         let mut rng_state = 0x853c49e6748fea9b_u64;
 
@@ -734,7 +734,7 @@ fn test_real_olmoe_generation_spanish_prompts() {
                 .wrapping_add(1442695040888963407);
             let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
-            let next_tok = versorc_runtime::sampler::sample_token(
+            let next_tok = versorc_moe::runtime::sampler::sample_token(
                 &mut model.logits,
                 &recent_tokens,
                 &params,
@@ -790,7 +790,7 @@ fn test_real_olmoe_flea_prompt() {
 
     let mut curr_tok = *all_tokens.last().unwrap();
     let mut generated = String::new();
-    let params = versorc_runtime::sampler::SamplingParams::new(0.2, 0.9, 1.15);
+    let params = versorc_moe::runtime::sampler::SamplingParams::new(0.2, 0.9, 1.15);
     let mut recent_tokens = all_tokens.clone();
     let mut rng_state = 0x853c49e6748fea9b_u64;
 
@@ -802,7 +802,7 @@ fn test_real_olmoe_flea_prompt() {
             .wrapping_add(1442695040888963407);
         let rng_unit = ((rng_state >> 33) as f32) / (1u64 << 31) as f32;
 
-        let next_tok = versorc_runtime::sampler::sample_token(
+        let next_tok = versorc_moe::runtime::sampler::sample_token(
             &mut model.logits,
             &recent_tokens,
             &params,

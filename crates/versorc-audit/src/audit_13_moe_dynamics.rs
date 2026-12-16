@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_runtime::qwen3next::Qwen3NextModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::qwen3next::Qwen3NextModel;
 
 enum ActiveMoEModel {
     DeepSeek(Box<DeepSeekModel>),
@@ -37,7 +37,7 @@ impl ActiveMoEModel {
         &mut self,
         prompt: &str,
         max_tokens: usize,
-    ) -> Result<versorc_runtime::deepseek::GenerateStats, String> {
+    ) -> Result<versorc_moe::runtime::deepseek::GenerateStats, String> {
         match self {
             Self::DeepSeek(m) => m.generate(prompt, max_tokens),
             Self::Qwen3Next(m) => m.generate(prompt, max_tokens, 0.0),
@@ -205,7 +205,7 @@ pub fn resolve_moe_path(explicit: Option<&str>) -> Result<(PathBuf, bool), Strin
             let is_qwen = p.to_lowercase().contains("qwen");
             return Ok((pb, is_qwen));
         }
-        let all = versorc_cli::resolver::ModelResolver::scan_all_models();
+        let all = versorc_moe::resolver::ModelResolver::scan_all_models();
         if let Some(found) = all
             .into_iter()
             .find(|m| m.name.to_lowercase().contains(&p.to_lowercase()))
@@ -215,7 +215,7 @@ pub fn resolve_moe_path(explicit: Option<&str>) -> Result<(PathBuf, bool), Strin
         }
     }
 
-    let all = versorc_cli::resolver::ModelResolver::scan_all_models();
+    let all = versorc_moe::resolver::ModelResolver::scan_all_models();
     if let Some(found) = all
         .into_iter()
         .find(|m| m.name.to_lowercase().contains("qwen3-coder-next"))

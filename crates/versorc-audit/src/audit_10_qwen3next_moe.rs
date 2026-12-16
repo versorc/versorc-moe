@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use versorc_runtime::qwen3next::Qwen3NextModel;
+use versorc_moe::runtime::qwen3next::Qwen3NextModel;
 
 #[derive(Debug, Clone)]
 pub struct Qwen3NextAuditReport {
@@ -61,7 +61,7 @@ pub fn resolve_qwen3next_path(explicit: Option<&str>) -> Result<PathBuf, String>
         if pb.exists() {
             return Ok(pb);
         }
-        let all = versorc_cli::resolver::ModelResolver::scan_all_models();
+        let all = versorc_moe::resolver::ModelResolver::scan_all_models();
         if let Some(found) = all
             .into_iter()
             .find(|m| m.name.to_lowercase().contains(&p.to_lowercase()))
@@ -70,7 +70,7 @@ pub fn resolve_qwen3next_path(explicit: Option<&str>) -> Result<PathBuf, String>
         }
     }
 
-    let all = versorc_cli::resolver::ModelResolver::scan_all_models();
+    let all = versorc_moe::resolver::ModelResolver::scan_all_models();
     if let Some(found) = all.into_iter().find(|m| {
         m.name.contains("Qwen3-Coder-Next") || m.name.to_lowercase().contains("qwen3-coder-next")
     }) {

@@ -5,11 +5,11 @@
 // ============================================================================
 
 use std::path::Path;
-use versorc_core::archive_legacy::clifford::{
+use versorc_moe::core::archive_legacy::clifford::{
     binarize_input, CliffordBinarizedMatrix, CliffordQuantStrategy,
 };
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
-use versorc_core::math::ip_rht::IpRht;
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::core::math::ip_rht::IpRht;
 
 use crate::provenance::DataSource;
 
@@ -61,7 +61,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (num / den).clamp(-1.0, 1.0)
 }
 
-use versorc_core::math::silu;
+use versorc_moe::core::math::silu;
 
 /// Dense reference SwiGLU forward pass for a single token
 pub fn forward_dense_swiglu(

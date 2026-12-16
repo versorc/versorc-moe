@@ -1,10 +1,10 @@
 #![cfg(feature = "moe")]
 //! INT4 expert compaction parity: footprint + cosine vs the GGUF Q4_K/Q8_0 reference.
 use std::path::Path;
-use versorc_core::gguf::dequant::dequantize_tensor_chunk_into;
-use versorc_core::gguf::matvec::gguf_matvec_in_place;
-use versorc_core::gguf::{GgufMmapTensorReader, GgufTensorInfo};
-use versorc_core::quant::quantize_int4_blocks_64;
+use versorc_moe::core::gguf::dequant::dequantize_tensor_chunk_into;
+use versorc_moe::core::gguf::matvec::gguf_matvec_in_place;
+use versorc_moe::core::gguf::{GgufMmapTensorReader, GgufTensorInfo};
+use versorc_moe::core::quant::quantize_int4_blocks_64;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 

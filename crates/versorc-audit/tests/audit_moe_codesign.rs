@@ -3,12 +3,12 @@
 //! LRU vs SLRU residency on the real DeepSeek routing trace.
 use std::collections::BTreeMap;
 use std::path::Path;
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_runtime::expert_placement::{
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::expert_placement::{
     ExpertKey, PlacementConfig, PlacementEngine, Policy, Segment,
 };
-use versorc_runtime::expert_tier::route_topk;
+use versorc_moe::runtime::expert_tier::route_topk;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 

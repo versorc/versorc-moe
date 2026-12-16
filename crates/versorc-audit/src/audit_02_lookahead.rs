@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use versorc_core::vrc::VrcMmapModel;
+use versorc_moe::core::vrc::VrcMmapModel;
 
 use crate::provenance::DataSource;
 
@@ -93,13 +93,13 @@ pub fn run_lookahead_audit<P: AsRef<Path>>(
         if ridge_raw.len() < cold_clusters * d_model * std::mem::size_of::<f32>() {
             continue;
         }
-        if cold_raw.len() < std::mem::size_of::<versorc_core::vrc::VrcColdPayloadHeader>() {
+        if cold_raw.len() < std::mem::size_of::<versorc_moe::core::vrc::VrcColdPayloadHeader>() {
             continue;
         }
 
         let header = unsafe {
             std::ptr::read_unaligned(
-                cold_raw.as_ptr() as *const versorc_core::vrc::VrcColdPayloadHeader
+                cold_raw.as_ptr() as *const versorc_moe::core::vrc::VrcColdPayloadHeader
             )
         };
         if header.n_cold as usize != cold_clusters || header.words_per_row as usize != words_per_row

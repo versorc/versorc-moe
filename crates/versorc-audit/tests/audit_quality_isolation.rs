@@ -1,6 +1,6 @@
 #![cfg(feature = "moe")]
 //! Isolates quality degradation: fused GPU vs pure CPU, identical real prompt, greedy decoding.
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 const P: &str = "models/olmoe-1b-7b-0924-instruct-q4_k_m.vrc";
 
@@ -32,7 +32,7 @@ fn run(m: &mut DeepSeekModel, ids: &[u32], n: usize) -> (Vec<Vec<f32>>, Vec<u32>
     (all, out)
 }
 
-fn tui_like(p: &str, prompt: &str, params: versorc_runtime::sampler::SamplingParams) -> String {
+fn tui_like(p: &str, prompt: &str, params: versorc_moe::runtime::sampler::SamplingParams) -> String {
     let mut m = DeepSeekModel::open_autonomous(p, 512, true).unwrap();
     let mut ids = m.tokenizer.encode(prompt);
     if let Some(b) = m.cfg.bos_id {
@@ -63,7 +63,7 @@ fn tui_like(p: &str, prompt: &str, params: versorc_runtime::sampler::SamplingPar
 #[test]
 #[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn sampler_isolation_spanish() {
-    use versorc_runtime::sampler::SamplingParams;
+    use versorc_moe::runtime::sampler::SamplingParams;
     let p = path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let prompt_es = "<|user|>\ncomo se forma una laguna\n<|assistant|>\n";
     let prompt_en = "<|user|>\nHow is a lake formed?\n<|assistant|>\n";
@@ -125,7 +125,7 @@ fn quality_gpu_vs_cpu() {
 #[test]
 #[ignore = "requires local weights: olmoe-1b-7b-0924-instruct-q4_k_m.vrc"]
 fn multiturn_kv_cache_stability() {
-    use versorc_runtime::sampler::SamplingParams;
+    use versorc_moe::runtime::sampler::SamplingParams;
     let p = path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut m = DeepSeekModel::open_autonomous(&p, 4096, true).unwrap();
     let kv_dim = m.cfg.kv_dim();

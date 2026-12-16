@@ -9,12 +9,12 @@
 //!
 //! Everything here is measured from the tensor in the file: no analytic estimate, no
 //! quoted number from a previous report is reused.
-use versorc_core::gguf::matvec::dot_row_q8_0;
-use versorc_core::gguf::vrc_asym64::{
+use versorc_moe::core::gguf::matvec::dot_row_q8_0;
+use versorc_moe::core::gguf::vrc_asym64::{
     asym64_size, block_sums, cosine, dequantize_asym64, dequantize_sym64, dot_row_asym64,
     quantize_asym64, quantize_asym64_refined, quantize_sym64, ASYM64_BYTES, ASYM64_WEIGHTS,
 };
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 const LAYER: usize = 1;

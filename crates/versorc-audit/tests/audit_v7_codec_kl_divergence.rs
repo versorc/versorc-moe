@@ -9,7 +9,7 @@
 // ============================================================================
 
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 fn softmax_f64(logits: &[f32]) -> Vec<f64> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;

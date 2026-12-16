@@ -16,9 +16,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::moe::{accumulate_expert_scratch, MoeShape};
-use versorc_runtime::moe_distributed::{
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::moe::{accumulate_expert_scratch, MoeShape};
+use versorc_moe::runtime::moe_distributed::{
     ExpertHost, ExpertShardMap, MoeScratchpad, MoeWorkerServer, ParallelDistributedMoEDispatcher,
 };
 
@@ -218,7 +218,7 @@ fn test_deepseek_model_distributed_forward_token() {
         .expect("parse shard map");
 
     // Open DeepSeekModel with distributed shard map
-    let mut model = versorc_runtime::deepseek::DeepSeekModel::open_with_shard_map(
+    let mut model = versorc_moe::runtime::deepseek::DeepSeekModel::open_with_shard_map(
         GGUF_DEEPSEEK,
         32,
         false,

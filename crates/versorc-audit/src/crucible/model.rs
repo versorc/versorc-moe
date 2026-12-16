@@ -11,9 +11,9 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use versorc_core::gguf::dequant::dequantize_tensor_chunk_into;
-use versorc_core::gguf::reader::{GgufMetadataValue, GgufMmapTensorReader};
-use versorc_runtime::{
+use versorc_moe::core::gguf::dequant::dequantize_tensor_chunk_into;
+use versorc_moe::core::gguf::reader::{GgufMetadataValue, GgufMmapTensorReader};
+use versorc_moe::runtime::{
     rms_norm, GqaAttentionLayer, GqaConfig, KvCache, RoPeTable, VersorCTokenizer,
 };
 

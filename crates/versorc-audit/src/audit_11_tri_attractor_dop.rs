@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_tiering::{
+use versorc_moe::tiering::{
     cooling::{
         probe_host_memory_telemetry, ElasticConsolidationPlan, ElasticTierConsolidationEngine,
         HardwareStrataBandwidths, MemoryTier,

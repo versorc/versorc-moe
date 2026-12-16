@@ -10,14 +10,14 @@
 
 use std::time::Instant;
 
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
-use versorc_core::hal::vulkan::VulkanInt4Executor;
-use versorc_core::math::ip_rht::IpRht;
-use versorc_core::quant::{
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::core::hal::vulkan::VulkanInt4Executor;
+use versorc_moe::core::math::ip_rht::IpRht;
+use versorc_moe::core::quant::{
     int8_dot_blocks, quantize_activation_blocks, quantize_int4_rows, saxpy_i8_to_f32, ACT_BLOCK,
 };
-use versorc_core::vrc::{HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4};
-use versorc_runtime::{DeviceTarget, VrcRuntimeEngine};
+use versorc_moe::core::vrc::{HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4};
+use versorc_moe::runtime::{DeviceTarget, VrcRuntimeEngine};
 
 fn arg<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -318,7 +318,7 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
     }
 
     // ---- real IP-RHT rotation, same seed the compiler uses ----
-    let rht = IpRht::new(d_model, versorc_core::vrc::VRC_ROTATION_SEED);
+    let rht = IpRht::new(d_model, versorc_moe::core::vrc::VRC_ROTATION_SEED);
     let mut rot_tmp = vec![0.0f32; d_model];
     let mut rotate_rows = |m: &mut [f32], rows: usize, cols: usize| {
         for r in 0..rows {
@@ -383,16 +383,16 @@ pub fn ceiling(gguf: &str, layer: usize, iters: usize, device: &str) -> Result<S
         y_cpu.iter_mut().for_each(|v| *v = 0.0);
         for i in 0..d_ff {
             let off = i * (d_model / 2);
-            versorc_runtime::unpack_int4_row(&g_nib[off..off + d_model / 2], &mut row_i8, d_model);
+            versorc_moe::runtime::unpack_int4_row(&g_nib[off..off + d_model / 2], &mut row_i8, d_model);
             let g = unsafe {
                 int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2)
             } * g_s[i];
-            versorc_runtime::unpack_int4_row(&u_nib[off..off + d_model / 2], &mut row_i8, d_model);
+            versorc_moe::runtime::unpack_int4_row(&u_nib[off..off + d_model / 2], &mut row_i8, d_model);
             let u = unsafe {
                 int8_dot_blocks(row_i8.as_ptr(), &x_i8, &x_scales, d_model, x_blocks, avx2)
             } * u_s[i];
             let h = (g / (1.0 + (-g).exp())) * u;
-            versorc_runtime::unpack_int4_row(&d_nib[off..off + d_model / 2], &mut row_i8, d_model);
+            versorc_moe::runtime::unpack_int4_row(&d_nib[off..off + d_model / 2], &mut row_i8, d_model);
             unsafe {
                 saxpy_i8_to_f32(h * d_s[i], row_i8.as_ptr(), &mut y_cpu, d_model);
             }

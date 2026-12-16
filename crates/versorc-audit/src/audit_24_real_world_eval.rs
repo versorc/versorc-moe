@@ -1089,15 +1089,15 @@ pub fn run_real_world_eval(cfg: &RealWorldEvalConfig) -> Result<RealWorldEvalRep
         (cfg.host.clone(), cfg.port, model_id)
     } else {
         let (backend, tokenizer, model_filename) =
-            versorc_cli::serve::load_configured_backend_with_dram_and_ctx(
+            versorc_moe::serve::load_configured_backend_with_dram_and_ctx(
                 cfg.vrc_path.as_deref(),
                 cfg.gguf_path.as_deref(),
                 None,
                 None,
                 cfg.ctx_size,
             )?;
-        let grammar_engine = versorc_runtime::GrammarEngine::new(&tokenizer).ok();
-        let state = Arc::new(versorc_cli::serve::ServerState {
+        let grammar_engine = versorc_moe::runtime::GrammarEngine::new(&tokenizer).ok();
+        let state = Arc::new(versorc_moe::serve::ServerState {
             model_name: model_filename.clone(),
             backend,
             tokenizer,
@@ -1112,7 +1112,7 @@ pub fn run_real_world_eval(cfg: &RealWorldEvalConfig) -> Result<RealWorldEvalRep
             .map_err(|e| e.to_string())?
             .port();
         let flag = Arc::new(AtomicBool::new(false));
-        let handle = versorc_cli::serve::spawn_server_daemon(state, listener, Arc::clone(&flag));
+        let handle = versorc_moe::serve::spawn_server_daemon(state, listener, Arc::clone(&flag));
         shutdown_flag = Some(flag);
         daemon_handle = Some(handle);
         ("127.0.0.1".to_string(), port, model_filename)

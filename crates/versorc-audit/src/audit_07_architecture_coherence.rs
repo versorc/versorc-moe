@@ -7,11 +7,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::engine::VrcRuntimeEngine;
-use versorc_runtime::sampler::SamplingParams;
-use versorc_runtime::tokenizer::VersorCTokenizer;
-use versorc_runtime::transformer::VersorCTransformer;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::engine::VrcRuntimeEngine;
+use versorc_moe::runtime::sampler::SamplingParams;
+use versorc_moe::runtime::tokenizer::VersorCTokenizer;
+use versorc_moe::runtime::transformer::VersorCTransformer;
 
 #[derive(Debug, Clone)]
 pub struct ArchitectureCoherenceReport {
@@ -115,7 +115,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
     let bpr = raw_emb.len() / vocab_size;
     for r in 0..vocab_size {
         let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             emb_info.tensor_type,
             &raw_emb[r * bpr..(r + 1) * bpr],
             d_model,
@@ -134,7 +134,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
             let bpr_out = raw.len() / vocab_size;
             for r in 0..vocab_size {
                 let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                versorc_core::gguf::dequantize_tensor_chunk_into(
+                versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                     info.tensor_type,
                     &raw[r * bpr_out..(r + 1) * bpr_out],
                     d_model,
@@ -162,7 +162,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         .get_tensor_data(norm_name)
         .ok_or_else(|| format!("Failed to read raw data for '{}'", norm_name))?;
     let mut final_norm = vec![0.0f32; d_model];
-    versorc_core::gguf::dequantize_tensor_chunk_into(
+    versorc_moe::core::gguf::dequantize_tensor_chunk_into(
         n_info.tensor_type,
         raw_norm,
         d_model,
@@ -181,7 +181,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let raw_a = reader
             .get_tensor_data(&a_name)
             .ok_or_else(|| format!("Failed to read raw data for '{}'", a_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             a_info.tensor_type,
             raw_a,
             d_model,
@@ -197,7 +197,7 @@ pub fn run_architecture_coherence_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let raw_f = reader
             .get_tensor_data(&f_name)
             .ok_or_else(|| format!("Failed to read raw data for '{}'", f_name))?;
-        versorc_core::gguf::dequantize_tensor_chunk_into(
+        versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             f_info.tensor_type,
             raw_f,
             d_model,

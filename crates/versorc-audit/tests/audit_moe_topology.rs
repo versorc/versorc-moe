@@ -2,8 +2,8 @@
 //! structure reported. A file is only treated as MoE when it actually carries
 //! `*_exps.weight` banks — there is no name-based guessing.
 use std::path::PathBuf;
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::transformer::TransformerConfig;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::transformer::TransformerConfig;
 
 fn models() -> Vec<PathBuf> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
@@ -63,7 +63,7 @@ fn every_gguf_reports_a_consistent_topology() {
                 cfg.d_ff_expert > 0,
                 "MoE without expert_feed_forward_length"
             );
-            use versorc_core::gguf::{expert_kind, ExpertKind};
+            use versorc_moe::core::gguf::{expert_kind, ExpertKind};
             for (name, (in_dims, out_dims, ne)) in &banks {
                 assert_eq!(*ne, cfg.n_experts, "{}: expert count mismatch", name);
                 // Orientation is per-kind: gate/up are [d_model, d_ff_exp],

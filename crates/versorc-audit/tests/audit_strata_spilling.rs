@@ -3,8 +3,8 @@
 //! forcing dynamic cascaded spilling: DRAM -> ZRAM (LZ4) -> NVMe Cold (POSIX_MADV_DONTNEED).
 
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_tiering::MemoryTier;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::tiering::MemoryTier;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 

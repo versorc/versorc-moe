@@ -1,6 +1,6 @@
 //! Hot-block cache-line alignment: struct, container offset, and read throughput.
-use versorc_core::vrc::{HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4};
-use versorc_runtime::VrcRuntimeEngine;
+use versorc_moe::core::vrc::{HOT_BLOCK_MAGIC, HOT_HEADER_BYTES, HOT_LAYOUT_INT4};
+use versorc_moe::runtime::VrcRuntimeEngine;
 
 const VRC: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.vrc";
 

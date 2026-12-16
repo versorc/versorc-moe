@@ -6,7 +6,7 @@
 //   Q4K ......... the production GGUF kernel (`gguf_matvec_in_place`)
 //   E8Sign ...... `E8LatticeCodebook::{encode_e8, decode_e8}`
 //   E8Nibble .... `E8LatticeCodebook::{project_and_encode_to_nibbles, decode_4_nibbles}`
-//   Prod2Bit .... `versorc_core::quant::{quantize_2bit_rows, u2_dot_blocks_w}`
+//   Prod2Bit .... `versorc_moe::core::quant::{quantize_2bit_rows, u2_dot_blocks_w}`
 //   DualRotor ... `CliffordBinarizedMatrix` (DualRotor2Bit) reconstruction
 //
 // Only the framing is new (block scale, rotation application, f32 dot after
@@ -17,13 +17,13 @@
 // divide by 256, so a 256-weight superblock cannot cover d_model here.
 // ============================================================================
 
-use versorc_core::archive_legacy::clifford::{CliffordBinarizedMatrix, CliffordQuantStrategy};
-use versorc_core::gguf::matvec::gguf_matvec_in_place;
-use versorc_core::gguf::reader::GgufTensorInfo;
-use versorc_core::math::e8_lattice_decoder::E8LatticeCodebook;
-use versorc_core::math::ip_rht::IpRht;
+use versorc_moe::core::archive_legacy::clifford::{CliffordBinarizedMatrix, CliffordQuantStrategy};
+use versorc_moe::core::gguf::matvec::gguf_matvec_in_place;
+use versorc_moe::core::gguf::reader::GgufTensorInfo;
+use versorc_moe::core::math::e8_lattice_decoder::E8LatticeCodebook;
+use versorc_moe::core::math::ip_rht::IpRht;
 #[allow(deprecated)]
-use versorc_core::quant::{quantize_2bit_rows, u2_dot_blocks_w, TwoBitRows};
+use versorc_moe::core::quant::{quantize_2bit_rows, u2_dot_blocks_w, TwoBitRows};
 
 /// Weights per coded block (16 E8 chunks of 8).
 pub const BLOCK: usize = 128;
@@ -189,7 +189,7 @@ impl Candidate {
                 let mut xi = vec![0i8; self.cols];
                 let mut xs = vec![1.0f32; blocks];
                 let mut xsum = vec![0i32; blocks];
-                let nblocks = versorc_core::quant::quantize_activation_blocks(
+                let nblocks = versorc_moe::core::quant::quantize_activation_blocks(
                     x_ref, &mut xi, &mut xs, &mut xsum,
                 );
                 let wpr = rows_data.words_per_row();
@@ -198,7 +198,7 @@ impl Candidate {
                 let mut codes = vec![0u8; self.cols];
                 for (r, y_slot) in y.iter_mut().enumerate().take(self.rows) {
                     let w = r * wpr * 8;
-                    versorc_core::quant::unpack_2bit_row(
+                    versorc_moe::core::quant::unpack_2bit_row(
                         &bp0[w..w + wpr * 8],
                         &bp1[w..w + wpr * 8],
                         &mut codes,
@@ -422,7 +422,7 @@ pub fn int8_rows(m: &Mat) -> (Vec<i8>, Vec<f32>) {
     let mut q = Vec::with_capacity(m.data.len());
     let mut s = Vec::with_capacity(m.rows);
     for r in 0..m.rows {
-        let (row, scale) = versorc_core::quant::quantize_int8_row(m.row(r));
+        let (row, scale) = versorc_moe::core::quant::quantize_int8_row(m.row(r));
         q.extend_from_slice(&row);
         s.push(scale);
     }
@@ -435,7 +435,7 @@ pub fn int8_matvec(q: &[i8], scales: &[f32], cols: usize, x: &[f32], y: &mut [f3
     let mut xi = vec![0i8; cols];
     let mut xs = vec![1.0f32; blocks];
     let mut xsum = vec![0i32; blocks];
-    let nblocks = versorc_core::quant::quantize_activation_blocks(x, &mut xi, &mut xs, &mut xsum);
+    let nblocks = versorc_moe::core::quant::quantize_activation_blocks(x, &mut xi, &mut xs, &mut xsum);
     #[cfg(target_arch = "x86_64")]
     let avx2 = is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -443,7 +443,7 @@ pub fn int8_matvec(q: &[i8], scales: &[f32], cols: usize, x: &[f32], y: &mut [f3
     let rows = y.len();
     for r in 0..rows {
         y[r] = unsafe {
-            versorc_core::quant::int8_dot_blocks(
+            versorc_moe::core::quant::int8_dot_blocks(
                 q.as_ptr().add(r * cols),
                 &xi,
                 &xs,

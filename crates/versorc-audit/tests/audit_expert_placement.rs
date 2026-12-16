@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::expert_placement::{ExpertKey, PlacementConfig, PlacementEngine};
-use versorc_runtime::expert_tier::route_topk;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::expert_placement::{ExpertKey, PlacementConfig, PlacementEngine};
+use versorc_moe::runtime::expert_tier::route_topk;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
@@ -83,7 +83,7 @@ fn deepseek_placement_policy() {
             hot_budget_bytes: budget,
             window_tokens: 256,
             promote_min_hits: 2,
-            policy: versorc_runtime::expert_placement::Policy::Slru,
+            policy: versorc_moe::runtime::expert_placement::Policy::Slru,
         });
         for l in routers.keys() {
             for e in 0..n_experts {

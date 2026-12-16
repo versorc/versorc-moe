@@ -3,8 +3,8 @@
 //! Uses real tensor values from the local GGUF as the router matrix rows, so the
 //! arithmetic runs on real magnitudes (not a fabricated matrix), while the claim
 //! under test is only that the function selects and normalises correctly.
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
-use versorc_runtime::expert_tier::route_topk;
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::runtime::expert_tier::route_topk;
 
 const GGUF: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
 

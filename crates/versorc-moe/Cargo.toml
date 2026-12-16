@@ -1,0 +1,70 @@
+[package]
+name = "versorc-moe"
+version = "0.2.0"
+edition = "2021"
+authors = ["Versorc Contributors"]
+license = "Apache-2.0"
+description = "VersorC MoE: Portable Vulkan 1.3 Mixture-of-Experts inference engine, AOT .vrc compiler, DOP-TUI, and OpenAI/Anthropic/Ollama HTTP server."
+readme = "README.md"
+repository.workspace = true
+keywords = ["moe", "llm", "vulkan", "inference", "quantization"]
+categories = ["science", "command-line-utilities", "hardware-support"]
+default-run = "versorc-moe"
+
+[features]
+default = ["moe", "avx2"]
+moe = []
+avx2 = []
+experimental_sparsity = []
+experimental_collapse = []
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+aligned-vec = "0.6"
+blake3 = { version = "1.5", features = ["rayon"] }
+bytemuck = { version = "1.18", features = ["derive"] }
+libc = "0.2"
+llguidance = { workspace = true }
+lz4_flex = "0.11"
+minijinja = { workspace = true }
+moka = { version = "0.12", features = ["sync"] }
+parking_lot = "0.12"
+rand = "0.8"
+rand_chacha = "0.3"
+raw-cpuid = "11.2"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toktrie = { workspace = true }
+versorc-math = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.15"
+
+[dev-dependencies]
+proptest = "1.5"
+tempfile = "3.27"
+
+[lib]
+name = "versorc_moe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "versorc-moe"
+path = "src/bin/versorc-moe.rs"
+
+[[bin]]
+name = "versorc-moe-worker"
+path = "src/bin/versorc-moe-worker.rs"
+
+[[bin]]
+name = "versorc-ai"
+path = "src/bin/versorc-ai.rs"
+
+[[bin]]
+name = "versorc-cli"
+path = "src/bin/versorc-cli.rs"
+
+[[bin]]
+name = "versorc"
+path = "src/bin/versorc.rs"

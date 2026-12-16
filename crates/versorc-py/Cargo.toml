@@ -10,14 +10,12 @@ publish = false
 
 [lib]
 name = "versorc_moe"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [features]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
-moe = ["versorc-runtime/moe", "versorc-cli/moe"]
+moe = ["versorc-moe/moe"]
 
 [dependencies]
 pyo3 = { version = "0.26", features = ["extension-module", "abi3-py39"] }
-versorc-runtime = { path = "../versorc-runtime", version = "0.1.0" }
-versorc-core = { path = "../versorc-core", version = "0.1.0" }
-versorc-cli = { package = "versorc-moe", path = "../versorc-cli", version = "0.1.0" }
+versorc-moe = { path = "../versorc-moe", version = "0.2.0" }

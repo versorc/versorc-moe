@@ -1,6 +1,6 @@
 //! Residency stress: heavy expert switching must respect the VRAM budget and
 //! never leave an expert unaddressable.
-use versorc_runtime::expert_tier::{ExpertRegistry, ExpertTier};
+use versorc_moe::runtime::expert_tier::{ExpertRegistry, ExpertTier};
 
 #[test]
 fn heavy_switching_stays_within_budget() {

@@ -3,7 +3,7 @@
 //!
 //! Prefetch must not change the arithmetic, so the strings have to match exactly.
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 fn run(prompt: &str, prefetch: bool, n: usize) -> (String, f64, f64, i64, u64) {

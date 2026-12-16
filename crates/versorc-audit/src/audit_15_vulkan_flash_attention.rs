@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_tiering::{
+use versorc_moe::tiering::{
     vram_ash::DualGpuVulkanContext, vram_kv_cache::VramKvCacheAttentionPipeline,
 };
 

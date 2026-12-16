@@ -1,6 +1,6 @@
 //! 256-bit topological friction: scalar POPCNT vs AVX2 nibble-LUT vs extract-chain.
 use std::time::Instant;
-use versorc_core::arx_hash::FrequencyModulatedPuf;
+use versorc_moe::core::arx_hash::FrequencyModulatedPuf;
 
 fn scalar(a: &[u64; 4], b: &[u64; 4]) -> u32 {
     (a[0] ^ b[0]).count_ones()

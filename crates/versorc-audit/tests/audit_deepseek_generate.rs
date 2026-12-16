@@ -5,7 +5,7 @@
 //! FAILS and is marked `#[ignore]` with its measured evidence rather than deleted or
 //! weakened. Run it with `--ignored` to see the failure.
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 

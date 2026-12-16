@@ -11,7 +11,7 @@
 
 use std::path::Path;
 use std::time::Instant;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 fn resolve_path(rel: &str) -> Option<String> {
     for prefix in ["", "../../"] {

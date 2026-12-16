@@ -17,10 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use versorc_cli::serve::{load_configured_backend_with_dram_and_ctx, InferenceBackend};
-use versorc_runtime::deepseek::{DeepSeekModel, SiliconHardwareSummary};
-use versorc_runtime::grammar::{GrammarConstraint, GrammarEngine};
-use versorc_tiering::vram_full_model::SiliconTokenSample;
+use versorc_moe::serve::{load_configured_backend_with_dram_and_ctx, InferenceBackend};
+use versorc_moe::runtime::deepseek::{DeepSeekModel, SiliconHardwareSummary};
+use versorc_moe::runtime::grammar::{GrammarConstraint, GrammarEngine};
+use versorc_moe::tiering::vram_full_model::SiliconTokenSample;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecutionProfile {
@@ -683,7 +683,7 @@ struct HarnessBridgeMetrics {
 
 fn run_harness_bridge_probes(
     model: &mut DeepSeekModel,
-    tokenizer: &versorc_runtime::tokenizer::VersorCTokenizer,
+    tokenizer: &versorc_moe::runtime::tokenizer::VersorCTokenizer,
     eos_id: u32,
 ) -> Result<HarnessBridgeMetrics, String> {
     // --- H2: Multi-Turn KV Prefix Reuse + Interleaved Sidecar Subagent Isolation ---

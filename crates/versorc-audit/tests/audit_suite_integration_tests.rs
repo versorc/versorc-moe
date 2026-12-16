@@ -139,8 +139,8 @@ fn test_full_diagnostic_battery() {
 #[test]
 fn test_silicon_mechanisms_integration() {
     use versorc_bridge_ffi::AsyncExecutionCoordinator;
-    use versorc_core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
-    use versorc_core::archive_legacy::nco_router::PufNcoRouter;
+    use versorc_moe::core::archive_legacy::access_collapse::{collapse_sparse_reads, MemoryBurstRange};
+    use versorc_moe::core::archive_legacy::nco_router::PufNcoRouter;
 
     // 1. PufNcoRouter 64B alignment & Hull-Dobell guarantee
     assert_eq!(std::mem::size_of::<PufNcoRouter>(), 64);
@@ -169,7 +169,7 @@ fn test_silicon_mechanisms_integration() {
 #[test]
 fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
     use versorc_bridge_ffi::AsyncExecutionCoordinator;
-    use versorc_core::hal::vulkan::*;
+    use versorc_moe::core::hal::vulkan::*;
 
     // 1. Validate SPIR-V shader binary integrity (Magic number 0x07230203)
     assert!(HOT_STRATUM_SPIRV.len() > 16);
@@ -284,7 +284,7 @@ fn test_heterogeneous_vulkan_gpu_cpu_execution_safeguards() {
 
 #[test]
 fn test_audit_07_thermal_governor_silicon_safeguards() {
-    use versorc_cli::sys::thermal_governor::ThermalHardwareGovernor;
+    use versorc_moe::sys::thermal_governor::ThermalHardwareGovernor;
 
     // 1. Instantiate real hardware thermal governor
     let mut governor = ThermalHardwareGovernor::new();
@@ -339,7 +339,7 @@ fn test_audit_07_thermal_governor_silicon_safeguards() {
 
 #[test]
 fn test_audit_08_multitier_gap_topology_optimizer() {
-    use versorc_cli::compiler::{
+    use versorc_moe::compiler::{
         compute_dynamic_activation_impact, solve_multitier_gap, HardwareMemoryTopology,
         NeuronTieringProfile,
     };
@@ -457,7 +457,7 @@ fn test_audit_09_throughput_frontier() {
 
 #[test]
 fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
-    use versorc_runtime::{MambaConfig, MambaLayerState, ModelArchitecture};
+    use versorc_moe::runtime::{MambaConfig, MambaLayerState, ModelArchitecture};
 
     // 1. Invariant: 64-byte DOP cache-line alignment of recurrent state
     assert_eq!(
@@ -581,14 +581,14 @@ fn test_audit_10_mamba_ssm_hybrid_architecture_conformance() {
 #[test]
 #[ignore = "requires local weights: Qwen3.5-9B-abliterated-F16.gguf"]
 fn test_audit_10_physical_qwen35_gguf_conformance() {
-    use versorc_runtime::{
+    use versorc_moe::runtime::{
         ArchitectureBuilder, LayerRuntimeState, LayerSequenceOperator, ModelArchitecture,
     };
 
     let gguf_path = model("Qwen3.5-9B-abliterated-F16.gguf")
         .expect("Qwen3.5-9B-abliterated-F16.gguf missing from models/");
     let reader = std::sync::Arc::new(
-        versorc_core::GgufMmapTensorReader::open(&gguf_path.to_string_lossy())
+        versorc_moe::core::GgufMmapTensorReader::open(&gguf_path.to_string_lossy())
             .expect("Failed to open physical Qwen3.5 GGUF"),
     );
     let detected_arch = ModelArchitecture::from_gguf(&reader);

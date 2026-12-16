@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_tiering::{
+use versorc_moe::tiering::{
     cooling::MemoryTier,
     id::{BlockId, BlockKind},
     tri_attractor::VulkanTriAttractorPipeline,
@@ -163,7 +163,7 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
     let t_dram_start = Instant::now();
     for &(_e, w) in &dram_selected {
         let mut exp_out = vec![0.0f32; d_model];
-        versorc_tiering::cpu_avx2_gemv_accumulate(
+        versorc_moe::tiering::cpu_avx2_gemv_accumulate(
             &host_w[..d_model * n_ff],
             &h_norm,
             &mut exp_out,
@@ -188,12 +188,12 @@ pub fn run_audit_17_multistrata_orchestration() -> Result<MultiStrataMoeAuditRep
     for &(_e, w) in &remote_selected {
         // Zero-copy framing header
         let block_id = BlockId::new(0, _e as u16, BlockKind::RoutedExpert);
-        let hdr = versorc_tiering::VerifiedExpertPulseHeader::new(
+        let hdr = versorc_moe::tiering::VerifiedExpertPulseHeader::new(
             42,
             block_id,
             w,
             d_model as u32,
-            versorc_tiering::WeightDigest([0u8; 32]),
+            versorc_moe::tiering::WeightDigest([0u8; 32]),
         );
         assert!(
             hdr.validate().is_ok(),

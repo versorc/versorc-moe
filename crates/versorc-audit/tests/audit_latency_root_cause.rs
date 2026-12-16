@@ -5,8 +5,8 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_tiering::tri_attractor::{
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::tiering::tri_attractor::{
     VulkanTriAttractorPipeline, TRI_ATTRACTOR_GEMV_OPT_SPV, TRI_ATTRACTOR_GEMV_SPV,
 };
 
@@ -38,7 +38,7 @@ fn test_optimized_asym64_gemv_benchmark_and_parity() {
 
     let store = model.tier_store.clone().expect("tier store");
     let vrc = model.vrc_autonomous.clone().unwrap();
-    let id = versorc_tiering::BlockId::new(0, 0, versorc_tiering::BlockKind::RoutedExpert);
+    let id = versorc_moe::tiering::BlockId::new(0, 0, versorc_moe::tiering::BlockKind::RoutedExpert);
     let (buf, off, _len) = store
         .get_vram_slot_info(&id)
         .expect("expert L0E0 must be VRAM resident");
@@ -67,22 +67,22 @@ fn test_optimized_asym64_gemv_benchmark_and_parity() {
     let us = unsafe { std::slice::from_raw_parts(base.add(g_len as usize), u_len as usize) };
     let ds =
         unsafe { std::slice::from_raw_parts(base.add((g_len + u_len) as usize), d_len as usize) };
-    let hs = versorc_core::gguf::block_sums(&h);
+    let hs = versorc_moe::core::gguf::block_sums(&h);
     let mut cpu_gate = vec![0.0f32; n_ff];
     let mut cpu_up = vec![0.0f32; n_ff];
     let mut cpu_out = vec![0.0f32; d];
 
     let t0 = Instant::now();
-    versorc_core::gguf::matvec_asym64(gs, n_ff, d, &h, &hs, &mut cpu_gate);
-    versorc_core::gguf::matvec_asym64(us, n_ff, d, &h, &hs, &mut cpu_up);
+    versorc_moe::core::gguf::matvec_asym64(gs, n_ff, d, &h, &hs, &mut cpu_gate);
+    versorc_moe::core::gguf::matvec_asym64(us, n_ff, d, &h, &hs, &mut cpu_up);
     let cpu_act: Vec<f32> = (0..n_ff)
         .map(|i| {
             let g = cpu_gate[i];
             g / (1.0 + (-g).exp()) * cpu_up[i]
         })
         .collect();
-    let cs = versorc_core::gguf::block_sums(&cpu_act);
-    versorc_core::gguf::matvec_asym64(ds, d, n_ff, &cpu_act, &cs, &mut cpu_out);
+    let cs = versorc_moe::core::gguf::block_sums(&cpu_act);
+    versorc_moe::core::gguf::matvec_asym64(ds, d, n_ff, &cpu_act, &cs, &mut cpu_out);
     let cpu_us = t0.elapsed().as_secs_f64() * 1e6;
     println!(
         "── [1] CPU AVX2 Baseline ──\n  Total expert latency: {:.1} µs",
@@ -256,7 +256,7 @@ fn test_forward_stage_breakdown() {
     let _ = model.forward(1, 0);
 
     let h = vec![0.1f32; d];
-    let hs = versorc_core::gguf::block_sums(&h);
+    let hs = versorc_moe::core::gguf::block_sums(&h);
     let mut q = vec![0.0f32; d];
     let mut k = vec![0.0f32; d];
     let mut v = vec![0.0f32; d];
@@ -273,10 +273,10 @@ fn test_forward_stage_breakdown() {
 
     let t0 = Instant::now();
     for _ in 0..100 {
-        versorc_core::gguf::matvec_asym64(q_bytes, nh * hd, d, &h, &hs, &mut q);
-        versorc_core::gguf::matvec_asym64(k_bytes, nkv * hd, d, &h, &hs, &mut k);
-        versorc_core::gguf::matvec_asym64(v_bytes, nkv * hd, d, &h, &hs, &mut v);
-        versorc_core::gguf::matvec_asym64(o_bytes, d, nh * hd, &q, &hs, &mut out);
+        versorc_moe::core::gguf::matvec_asym64(q_bytes, nh * hd, d, &h, &hs, &mut q);
+        versorc_moe::core::gguf::matvec_asym64(k_bytes, nkv * hd, d, &h, &hs, &mut k);
+        versorc_moe::core::gguf::matvec_asym64(v_bytes, nkv * hd, d, &h, &hs, &mut v);
+        versorc_moe::core::gguf::matvec_asym64(o_bytes, d, nh * hd, &q, &hs, &mut out);
     }
     let per_layer_attn_gemv_us = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
 
@@ -286,7 +286,7 @@ fn test_forward_stage_breakdown() {
     let mut logits = vec![0.0f32; n_vocab];
     let t0 = Instant::now();
     for _ in 0..20 {
-        versorc_core::gguf::matvec_asym64(out_bytes, n_vocab, d, &h, &hs, &mut logits);
+        versorc_moe::core::gguf::matvec_asym64(out_bytes, n_vocab, d, &h, &hs, &mut logits);
     }
     let lm_head_ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
 

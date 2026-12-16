@@ -13,7 +13,7 @@
 // ============================================================================
 
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());

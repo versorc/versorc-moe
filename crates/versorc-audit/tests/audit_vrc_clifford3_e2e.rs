@@ -14,8 +14,8 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::time::Instant;
 
-use versorc_core::gguf::vrc_asym64::{cosine, matvec_asym64_auto, quantize_asym64_refined};
-use versorc_core::vrc::matvec_clifford3_parallel;
+use versorc_moe::core::gguf::vrc_asym64::{cosine, matvec_asym64_auto, quantize_asym64_refined};
+use versorc_moe::core::vrc::matvec_clifford3_parallel;
 use versorc_math::kernels::matvec_clifford_3bit_bytes_prerotated_avx2;
 use versorc_math::quantization::Clifford3BitCacheLine64;
 use versorc_math::versor::DyadicWalshVersor;
@@ -336,7 +336,7 @@ fn test_clifford3_modulo64_non128_padding_parity() {
     }
 
     let c3_bytes = quantize_clifford3_matrix(&w_f32, rows, cols, seed);
-    let expected_bytes = versorc_core::vrc::clifford3_matrix_bytes(rows, cols);
+    let expected_bytes = versorc_moe::core::vrc::clifford3_matrix_bytes(rows, cols);
     assert_eq!(c3_bytes.len(), expected_bytes);
     assert_eq!(expected_bytes, rows * (padded_cols / 128) * 64);
 
@@ -445,7 +445,7 @@ fn test_clifford3_vs_asym64_fp32_quality_and_throughput_benchmark() {
 #[test]
 #[ignore = "requires local weights: granite-3.1-3b-a800m-instruct"]
 fn test_granite_gguf_vs_asym64_vs_clifford3_kl_perplexity() {
-    use versorc_runtime::deepseek::DeepSeekModel;
+    use versorc_moe::runtime::deepseek::DeepSeekModel;
 
     let resolve = |name: &str| -> String {
         let local = format!("models/{name}");

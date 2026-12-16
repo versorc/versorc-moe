@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use versorc_core::vrc::{
+use versorc_moe::core::vrc::{
     VrcAutonomousModel, VRC_EXPERT_FORMAT_CLIFFORD3, VRC_EXPERT_FORMAT_CLIFFORD3_G64,
     VRC_EXPERT_FORMAT_CLIFFORD4_DP4A, VRC_EXPERT_FORMAT_E8_DP4A, VRC_FLAG_AUTONOMOUS_MOE,
     VRC_FLAG_AUTONOMOUS_QK_NORM_PER_HEAD, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_CLIFFORD3,
@@ -28,11 +28,11 @@ use versorc_core::vrc::{
 use versorc_math::{
     DyadicWalshVersor, E8Dp4aPair128, KvQ8Block64, PlanarSpinorBank, TurboQuantBlock64, VrcQuire64,
 };
-use versorc_runtime::engine::VrcRuntimeEngine;
-use versorc_tiering::{probe_vulkan_topology, KvCacheMode};
+use versorc_moe::runtime::engine::VrcRuntimeEngine;
+use versorc_moe::tiering::{probe_vulkan_topology, KvCacheMode};
 
 #[cfg(feature = "moe")]
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckStatus {
@@ -184,18 +184,18 @@ pub fn canonical_module_registry() -> Vec<ModuleSpec> {
         },
         ModuleSpec {
             id: "versorc-core".into(),
-            crate_name: "versorc-core".into(),
-            repo_relative_dir: "crates/versorc-core".into(),
+            crate_name: "versorc-moe".into(),
+            repo_relative_dir: "crates/versorc-moe/src/core".into(),
             responsibility: "Autonomous .vrc v6 container format, RAM-cached MoE tables, VrcAsym64/Clifford4/E8 quantization, mmap & VMM".into(),
-            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-core".into(), "--lib".into()],
+            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into(), "--".into(), "core::".into()],
             parity_test_targets: vec!["audit_vrc_autonomous_v6".into(), "audit_vrc_asym64_parity".into(), "audit_alignment".into()],
         },
         ModuleSpec {
             id: "versorc-tiering".into(),
-            crate_name: "versorc-tiering".into(),
-            repo_relative_dir: "crates/versorc-tiering".into(),
+            crate_name: "versorc-moe".into(),
+            repo_relative_dir: "crates/versorc-moe/src/tiering".into(),
             responsibility: "Vulkan 1.3 full-model single-submit graph, pre-recorded CBs, FA2 Q-tiled Q8/TurboQuant KV-cache, iGPU UMA E8/C4 MoE, io_uring Tier-3 NVMe".into(),
-            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-tiering".into(), "--lib".into()],
+            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into(), "--".into(), "tiering::".into()],
             parity_test_targets: vec![
                 "audit_vulkan_dense_parity".into(),
                 "audit_vulkan_flash_attention_parity".into(),
@@ -206,17 +206,17 @@ pub fn canonical_module_registry() -> Vec<ModuleSpec> {
         ModuleSpec {
             id: "versorc-compiler".into(),
             crate_name: "versorc-moe".into(),
-            repo_relative_dir: "crates/versorc-cli/src/compiler".into(),
+            repo_relative_dir: "crates/versorc-moe/src/compiler".into(),
             responsibility: "Embedded AOT GGUF->.vrc v6 compiler (Clifford4-DP4A, Mixed Strata E8-DP4A, Clifford3-G64, QK-Norm per-head)".into(),
             unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into(), "--".into(), "compiler::".into()],
             parity_test_targets: vec!["audit_vrc_clifford3_e2e".into(), "audit_moe_metadata".into()],
         },
         ModuleSpec {
             id: "versorc-runtime".into(),
-            crate_name: "versorc-runtime".into(),
-            repo_relative_dir: "crates/versorc-runtime".into(),
+            crate_name: "versorc-moe".into(),
+            repo_relative_dir: "crates/versorc-moe/src/runtime".into(),
             responsibility: "MoE & Dense inference orchestration, Strata v2 Dual-GPU overlap, Online Zipf rebalancing, KV prefix pool, llguidance tool grammar".into(),
-            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-runtime".into(), "--lib".into()],
+            unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into(), "--".into(), "runtime::".into()],
             parity_test_targets: vec![
                 "audit_batched_prefill_parity".into(),
                 "audit_moe_router_parity".into(),
@@ -227,7 +227,7 @@ pub fn canonical_module_registry() -> Vec<ModuleSpec> {
         ModuleSpec {
             id: "versorc-cli".into(),
             crate_name: "versorc-moe".into(),
-            repo_relative_dir: "crates/versorc-cli".into(),
+            repo_relative_dir: "crates/versorc-moe".into(),
             responsibility: "OpenAI/Anthropic/Ollama HTTP server, real-time Silicon TUI (`dop_tui`), CLI subcommands (`serve`, `tui`, `compile`, `harness`, embedded `sys` & `compiler`)".into(),
             unit_test_cmd: vec!["cargo".into(), "test".into(), "-p".into(), "versorc-moe".into(), "--lib".into()],
             parity_test_targets: vec!["audit_endpoint_monitor".into(), "audit_pipeline_clean".into()],

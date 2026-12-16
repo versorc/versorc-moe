@@ -19,7 +19,7 @@
 //! unprivileged mode. `perf_event_open` is attempted directly (user-space only) and the
 //! exact errno is reported either way — no hit rate is invented if the kernel refuses.
 use std::time::Instant;
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
 
 const G15: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
 
@@ -368,7 +368,7 @@ fn acs_l1_codebook_fidelity_and_lookup_throughput() {
     let cos_e8 = cosine(eval_ref, &recon);
 
     // ---- the shipped codebook, applied through the same pipeline ----
-    let shipped = versorc_core::math::e8_lattice_decoder::E8LatticeCodebook::new();
+    let shipped = versorc_moe::core::math::e8_lattice_decoder::E8LatticeCodebook::new();
     let mut shipped_table = Vec::with_capacity(CENTROIDS);
     for c in 0..CENTROIDS {
         let mut v = [0i8; DIM];

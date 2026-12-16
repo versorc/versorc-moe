@@ -1,5 +1,5 @@
 //! Phase 0/1 reconnaissance: qwen3moe routing semantics and per-layer tensor map.
-use versorc_core::gguf::GgufMmapTensorReader;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
 
 const GGUF: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 

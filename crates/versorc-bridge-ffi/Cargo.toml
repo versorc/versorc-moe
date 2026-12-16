@@ -16,9 +16,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
-moe = []
+moe = ["versorc-moe/moe"]
 
 [dependencies]
-versorc-core = { path = "../versorc-core", version = "0.1.0" }
-versorc-runtime = { path = "../versorc-runtime", version = "0.1.0" }
+versorc-moe = { path = "../versorc-moe", version = "0.2.0" }
 libc = "0.2"

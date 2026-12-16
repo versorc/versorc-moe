@@ -1,4 +1,4 @@
-use versorc_core::gguf::GgufMmapTensorReader;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 #[test]
 #[ignore = "requires local weights: deepseek-moe-16b-base-q4_k_m.gguf"]

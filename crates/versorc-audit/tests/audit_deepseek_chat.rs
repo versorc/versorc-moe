@@ -2,7 +2,7 @@
 //! Chat-template vs raw continuation: the GGUF carries a ChatML template, so raw text
 //! continuation may be out of distribution rather than a runtime defect.
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 #[test]

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
-use versorc_cli::agent::{has_complete_tool_call, try_parse_llm_json, NativeToolRegistry};
-use versorc_runtime::grammar::{GrammarConstraint, GrammarEngine};
+use versorc_moe::agent::{has_complete_tool_call, try_parse_llm_json, NativeToolRegistry};
+use versorc_moe::runtime::grammar::{GrammarConstraint, GrammarEngine};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolGrammarAuditReport {

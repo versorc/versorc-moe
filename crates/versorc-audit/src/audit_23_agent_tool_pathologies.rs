@@ -14,8 +14,8 @@ use serde_json::json;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use versorc_cli::agent::{sanitize_terminal_command, NativeToolRegistry};
-use versorc_cli::serve::{
+use versorc_moe::agent::{sanitize_terminal_command, NativeToolRegistry};
+use versorc_moe::serve::{
     extract_tool_call_validated, extract_tool_call_validated_with_options, FunctionDef, ToolDef,
 };
 

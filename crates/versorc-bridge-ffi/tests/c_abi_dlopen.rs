@@ -18,7 +18,7 @@ use versorc_bridge_ffi::{
     versorc_context_create, versorc_context_d_model, versorc_context_forward_ffn,
     versorc_context_free, versorc_context_total_layers, versorc_intercept_ffn,
 };
-use versorc_core::vrc::{
+use versorc_moe::core::vrc::{
     codec_fixture_layer_payload, VrcFileWriter, VrcHeader, VRC_MAGIC, VRC_VERSION,
 };
 

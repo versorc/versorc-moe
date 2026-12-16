@@ -5,8 +5,8 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_tiering::VramFusedMoePipeline;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::tiering::VramFusedMoePipeline;
 
 fn model_path() -> Option<String> {
     for p in [
@@ -63,7 +63,7 @@ fn test_fused_moe_pipeline_benchmark_and_parity() {
 
     for &(exp, w) in &active_experts {
         let id =
-            versorc_tiering::BlockId::new(0, exp as u16, versorc_tiering::BlockKind::RoutedExpert);
+            versorc_moe::tiering::BlockId::new(0, exp as u16, versorc_moe::tiering::BlockKind::RoutedExpert);
         let (buf, off, _len) = store
             .get_vram_slot_info(&id)
             .expect("all active experts must be resident in VRAM");
@@ -79,7 +79,7 @@ fn test_fused_moe_pipeline_benchmark_and_parity() {
     // -------------------------------------------------------------
     // 1. CPU AVX2 Reference (8 experts accumulated with routing weights)
     // -------------------------------------------------------------
-    let hs = versorc_core::gguf::block_sums(&h);
+    let hs = versorc_moe::core::gguf::block_sums(&h);
     let mut cpu_accum = vec![0.0f32; d];
     let mut cpu_latencies = Vec::new();
 
@@ -100,16 +100,16 @@ fn test_fused_moe_pipeline_benchmark_and_parity() {
             let mut up = vec![0.0f32; n_ff];
             let mut down = vec![0.0f32; d];
 
-            versorc_core::gguf::matvec_asym64(gs, n_ff, d, &h, &hs, &mut gate);
-            versorc_core::gguf::matvec_asym64(us, n_ff, d, &h, &hs, &mut up);
+            versorc_moe::core::gguf::matvec_asym64(gs, n_ff, d, &h, &hs, &mut gate);
+            versorc_moe::core::gguf::matvec_asym64(us, n_ff, d, &h, &hs, &mut up);
             let act: Vec<f32> = (0..n_ff)
                 .map(|i| {
                     let g = gate[i];
                     g / (1.0 + (-g).exp()) * up[i]
                 })
                 .collect();
-            let cs = versorc_core::gguf::block_sums(&act);
-            versorc_core::gguf::matvec_asym64(ds, d, n_ff, &act, &cs, &mut down);
+            let cs = versorc_moe::core::gguf::block_sums(&act);
+            versorc_moe::core::gguf::matvec_asym64(ds, d, n_ff, &act, &cs, &mut down);
 
             for i in 0..d {
                 cpu_accum[i] += down[i] * w;
@@ -135,10 +135,10 @@ fn test_fused_moe_pipeline_benchmark_and_parity() {
         seq_accum.fill(0.0);
         let t0 = Instant::now();
         for &(exp, w) in &active_experts {
-            let id = versorc_tiering::BlockId::new(
+            let id = versorc_moe::tiering::BlockId::new(
                 0,
                 exp as u16,
-                versorc_tiering::BlockKind::RoutedExpert,
+                versorc_moe::tiering::BlockKind::RoutedExpert,
             );
             let (buf, off, _len) = store.get_vram_slot_info(&id).unwrap();
 
@@ -281,7 +281,7 @@ fn test_step_generate_throughput() {
     let _gpu_guard = versorc_audit::GpuTestGuard::acquire();
     let p = model_path().expect("olmoe-1b-7b-0924-instruct-q4_k_m.vrc missing");
     let mut model = DeepSeekModel::open_autonomous(&p, 512, true).expect("open");
-    let params = versorc_runtime::sampler::SamplingParams::new(0.7, 0.9, 1.15);
+    let params = versorc_moe::runtime::sampler::SamplingParams::new(0.7, 0.9, 1.15);
 
     let mut curr_tok = 1u32;
     // Warmup

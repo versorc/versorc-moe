@@ -7,14 +7,14 @@
 // fidelity vs an f64 FP32 reference, and real silicon time (RDTSC cycles).
 //
 // Everything here REUSES the production code paths:
-//   * GGUF loading ......... versorc_core::gguf::{GgufMmapTensorReader, dequantize_tensor_chunk_into}
-//   * Q4_K reference kernel  versorc_core::gguf::matvec::gguf_matvec_in_place
-//   * E8 lattice codec ..... versorc_core::math::e8_lattice_decoder::E8LatticeCodebook
-//   * IP-RHT rotation ...... versorc_core::math::ip_rht::IpRht
-//   * DualRotor / Clifford . versorc_core::archive_legacy::clifford::CliffordBinarizedMatrix
-//   * W_ridge .............. versorc_cli::compiler::AnalyticRidgeSolver
-//   * ARX-NCO / PUF ........ versorc_core::arx_hash::FrequencyModulatedPuf
-//   * attention + RMSNorm .. versorc_runtime::{GqaAttentionLayer, rms_norm, KvCache, RoPeTable}
+//   * GGUF loading ......... versorc_moe::core::gguf::{GgufMmapTensorReader, dequantize_tensor_chunk_into}
+//   * Q4_K reference kernel  versorc_moe::core::gguf::matvec::gguf_matvec_in_place
+//   * E8 lattice codec ..... versorc_moe::core::math::e8_lattice_decoder::E8LatticeCodebook
+//   * IP-RHT rotation ...... versorc_moe::core::math::ip_rht::IpRht
+//   * DualRotor / Clifford . versorc_moe::core::archive_legacy::clifford::CliffordBinarizedMatrix
+//   * W_ridge .............. versorc_moe::compiler::AnalyticRidgeSolver
+//   * ARX-NCO / PUF ........ versorc_moe::core::arx_hash::FrequencyModulatedPuf
+//   * attention + RMSNorm .. versorc_moe::runtime::{GqaAttentionLayer, rms_norm, KvCache, RoPeTable}
 //
 // Nothing above is reimplemented here. The only new code is the measurement
 // scaffolding (encoding wrappers, metrics, timing, reporting) and the E8

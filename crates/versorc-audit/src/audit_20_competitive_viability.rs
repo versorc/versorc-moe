@@ -21,11 +21,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_core::vrc::VrcAutonomousModel;
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_runtime::sampler::SamplingParams;
-use versorc_tiering::{
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::core::vrc::VrcAutonomousModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::sampler::SamplingParams;
+use versorc_moe::tiering::{
     cooling::MemoryTier,
     id::{DopExpertTagTable, ProcessingAttractor},
     tri_attractor::{HeterogeneousMoECoordinator, VulkanTriAttractorPipeline},

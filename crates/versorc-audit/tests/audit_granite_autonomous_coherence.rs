@@ -1,6 +1,6 @@
 #![cfg(feature = "moe")]
-use versorc_runtime::deepseek::DeepSeekModel;
-use versorc_runtime::sampler::SamplingParams;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::sampler::SamplingParams;
 
 #[test]
 #[ignore = "requires local weights: granite-3.1-3b-a800m-instruct-autonomous.vrc"]

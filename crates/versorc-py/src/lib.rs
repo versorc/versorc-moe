@@ -2,9 +2,9 @@
 // versorc_moe — PyO3 Python bindings for the VersorC MoE & Dense v6 runtimes.
 //
 // Exposes `VrcEngine` over the same code paths the CLI uses:
-// `versorc_cli::serve::load_configured_backend_with_dram_and_ctx` performs
+// `versorc_moe::serve::load_configured_backend_with_dram_and_ctx` performs
 // container + GGUF resolution, tokenizer construction and backend assembly,
-// and `versorc_cli::serve::format_chat_prompt` formats ChatML/Granite/OLMoE
+// and `versorc_moe::serve::format_chat_prompt` formats ChatML/Granite/OLMoE
 // chat turns identically to `versorc serve` and `versorc chat`.
 //
 // Physical execution guarantee: every call drives the real engine. There are no stubs,
@@ -18,12 +18,12 @@ use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use versorc_cli::serve::{
+use ::versorc_moe::serve::{
     format_chat_prompt, load_configured_backend_with_dram_and_ctx, ChatMessage, InferenceBackend,
 };
-use versorc_runtime::sampler::SamplingParams;
-use versorc_runtime::tokenizer::{Utf8StreamDecoder, VersorCTokenizer};
-use versorc_runtime::DeviceTarget;
+use ::versorc_moe::runtime::sampler::SamplingParams;
+use ::versorc_moe::runtime::tokenizer::{Utf8StreamDecoder, VersorCTokenizer};
+use ::versorc_moe::runtime::DeviceTarget;
 
 /// Fixed RNG input used by the deterministic sampler path. The engine's sampler
 /// takes a `[0,1)` draw per token; a constant keeps Python runs reproducible so a
@@ -37,7 +37,7 @@ pub struct VrcEngine {
     model_name: String,
     device: String,
     /// Dense/MoE topology resolved from backend metadata or companion GGUF.
-    config: versorc_runtime::transformer::TransformerConfig,
+    config: ::versorc_moe::runtime::transformer::TransformerConfig,
     // metrics of the most recent generation
     last_tokens: usize,
     last_seconds: f64,

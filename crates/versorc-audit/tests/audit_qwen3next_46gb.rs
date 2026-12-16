@@ -7,14 +7,14 @@
 
 use std::path::Path;
 use std::time::Instant;
-use versorc_core::gguf::f32_to_f16_bits;
-use versorc_core::gguf::vrc_asym64::quantize_asym64_refined;
-use versorc_core::vrc::{
+use versorc_moe::core::gguf::f32_to_f16_bits;
+use versorc_moe::core::gguf::vrc_asym64::quantize_asym64_refined;
+use versorc_moe::core::vrc::{
     VrcAutonomousDenseLayerPayload, VrcAutonomousHeader, VrcAutonomousWriter, VrcBpeMergeEntry,
     VrcGlobalTensorsHeader, VrcMoeExpertPayload, VrcMoeLayerPayload, VrcTokenizerHeader,
     VRC_EXPERT_FORMAT_ASYM64, VRC_TENSOR_FORMAT_ASYM64, VRC_TENSOR_FORMAT_FP16,
 };
-use versorc_runtime::qwen3next::Qwen3NextModel;
+use versorc_moe::runtime::qwen3next::Qwen3NextModel;
 
 const MODEL_PATH: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 

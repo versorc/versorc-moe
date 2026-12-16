@@ -10,14 +10,11 @@ description = "VersorC Empirical Audit Battery: silicon verification and perform
 [features]
 default = ["moe"]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
-moe = ["versorc-runtime/moe", "versorc-cli/moe"]
+moe = ["versorc-moe/moe"]
 
 [dependencies]
-versorc-core = { path = "../versorc-core" }
-versorc-runtime = { path = "../versorc-runtime" }
-versorc-tiering = { path = "../versorc-tiering" }
+versorc-moe = { path = "../versorc-moe" }
 versorc-bridge-ffi = { path = "../versorc-bridge-ffi" }
-versorc-cli = { package = "versorc-moe", path = "../versorc-cli" }
 versorc-math = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

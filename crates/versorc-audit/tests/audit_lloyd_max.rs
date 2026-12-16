@@ -1,6 +1,6 @@
 //! Analytical (Gaussian) vs least-squares INT4 scale, measured on real rows.
-use versorc_core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
-use versorc_core::quant::{analytical_int4_scale, quantize_int4_rows};
+use versorc_moe::core::gguf::{dequantize_tensor_chunk_into, GgufMmapTensorReader};
+use versorc_moe::core::quant::{analytical_int4_scale, quantize_int4_rows};
 
 const GGUF: &str = "../../models/Qwen2.5-Coder-1.5B-Instruct-Q4_K_M.gguf";
 

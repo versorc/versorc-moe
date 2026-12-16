@@ -730,7 +730,7 @@ fn crucible_pareto() {
     let mut spear_dr = Vec::new();
     let mut xbits = vec![0u64; wpr];
     for (x, a) in heldout.iter().zip(&ref_act) {
-        versorc_core::archive_legacy::clifford::binarize_input_into(x, &mut xbits);
+        versorc_moe::core::archive_legacy::clifford::binarize_input_into(x, &mut xbits);
         let mut scores = vec![0.0f64; n_clusters];
         for c in 0..n_clusters {
             let mut pop = 0u32;
@@ -750,7 +750,7 @@ fn crucible_pareto() {
     let spear_dr_mean = spear_dr.iter().sum::<f64>() / spear_dr.len() as f64;
 
     let mut mv_route = || {
-        versorc_core::archive_legacy::clifford::binarize_input_into(&x0, &mut xbits);
+        versorc_moe::core::archive_legacy::clifford::binarize_input_into(&x0, &mut xbits);
         let mut acc = 0u32;
         for sig in cluster_sig.iter().take(n_clusters) {
             for (&sig_w, &xw) in sig.iter().zip(&xbits) {
@@ -855,7 +855,7 @@ fn crucible_pareto() {
         let e = cluster_energy(&a, n_clusters);
         calib_targets.push(e.iter().map(|v| *v as f32).collect());
     }
-    let (w_ridge, b_ridge) = versorc_cli::compiler::AnalyticRidgeSolver::fit(
+    let (w_ridge, b_ridge) = versorc_moe::compiler::AnalyticRidgeSolver::fit(
         calib,
         &calib_targets,
         cfg.d_model,
@@ -872,7 +872,7 @@ fn crucible_pareto() {
     );
 
     // PUF signatures: one ARX vocablo per cluster from the cluster's mean row.
-    use versorc_core::arx_hash::FrequencyModulatedPuf;
+    use versorc_moe::core::arx_hash::FrequencyModulatedPuf;
     let puf = FrequencyModulatedPuf::from_hertz(1000 + layer as u64, 1_000_000, layer as u64);
     let mut cluster_vocablo: Vec<[u64; 4]> = Vec::with_capacity(n_clusters);
     for c in 0..n_clusters {

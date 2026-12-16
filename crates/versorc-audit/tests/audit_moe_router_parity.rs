@@ -5,8 +5,8 @@
 //!  its result and the exact router bytes it used; `router_parity.py` recomputes
 //!  independently from those bytes and compares. Two implementations, one dataset.
 use std::io::Write;
-use versorc_core::gguf::GgufMmapTensorReader;
-use versorc_runtime::expert_tier::route_topk;
+use versorc_moe::core::gguf::GgufMmapTensorReader;
+use versorc_moe::runtime::expert_tier::route_topk;
 
 const GGUF: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 const OUT: &str = "../../target/moe_gate1";

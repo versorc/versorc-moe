@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
-use versorc_core::GgufMmapTensorReader;
-use versorc_runtime::{SamplingParams, VersorCTokenizer, VersorCTransformer, VrcRuntimeEngine};
+use versorc_moe::core::GgufMmapTensorReader;
+use versorc_moe::runtime::{SamplingParams, VersorCTokenizer, VersorCTransformer, VrcRuntimeEngine};
 
 #[derive(Debug, Clone)]
 pub struct HarnessConformanceReport {
@@ -178,7 +178,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         let bpr = raw.len() / vocab_size;
         for r in 0..vocab_size {
             let row = &mut token_embd[r * d_model..(r + 1) * d_model];
-            if let Err(e) = versorc_core::gguf::dequantize_tensor_chunk_into(
+            if let Err(e) = versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                 info.tensor_type,
                 &raw[r * bpr..(r + 1) * bpr],
                 d_model,
@@ -200,7 +200,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
                 let bpr = raw.len() / vocab_size;
                 for r in 0..vocab_size {
                     let row = &mut output_weights[r * d_model..(r + 1) * d_model];
-                    let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+                    let _ = versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                         info.tensor_type,
                         &raw[r * bpr..(r + 1) * bpr],
                         d_model,
@@ -223,7 +223,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         reader.tensors.get(norm_name),
         reader.get_tensor_data(norm_name),
     ) {
-        let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+        let _ = versorc_moe::core::gguf::dequantize_tensor_chunk_into(
             info.tensor_type,
             raw,
             d_model,
@@ -238,7 +238,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         if let (Some(info), Some(raw)) =
             (reader.tensors.get(&a_name), reader.get_tensor_data(&a_name))
         {
-            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+            let _ = versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                 info.tensor_type,
                 raw,
                 d_model,
@@ -249,7 +249,7 @@ pub fn run_harness_conformance_audit<P: AsRef<Path>, Q: AsRef<Path>>(
         if let (Some(info), Some(raw)) =
             (reader.tensors.get(&f_name), reader.get_tensor_data(&f_name))
         {
-            let _ = versorc_core::gguf::dequantize_tensor_chunk_into(
+            let _ = versorc_moe::core::gguf::dequantize_tensor_chunk_into(
                 info.tensor_type,
                 raw,
                 d_model,

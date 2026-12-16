@@ -22,7 +22,7 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
-use versorc_runtime::VrcRuntimeEngine;
+use versorc_moe::runtime::VrcRuntimeEngine;
 
 pub mod async_bridge;
 pub use async_bridge::AsyncExecutionCoordinator;
@@ -328,7 +328,7 @@ pub extern "C" fn versorc_bridge_version() -> u32 {
 mod tests {
     use super::*;
     use std::ffi::CString;
-    use versorc_core::vrc::{VrcFileWriter, VrcHeader, VRC_MAGIC, VRC_VERSION};
+    use versorc_moe::core::vrc::{VrcFileWriter, VrcHeader, VRC_MAGIC, VRC_VERSION};
 
     fn create_test_model() -> std::path::PathBuf {
         let temp_dir = std::env::temp_dir();
@@ -354,7 +354,7 @@ mod tests {
             rotation_seed: 0,
         };
 
-        let layer0 = versorc_core::vrc::codec_fixture_layer_payload(0, 64, 256, 16, 256);
+        let layer0 = versorc_moe::core::vrc::codec_fixture_layer_payload(0, 64, 256, 16, 256);
 
         VrcFileWriter::write_to_file(&path, header, &[layer0]).expect("Failed to write model");
         path

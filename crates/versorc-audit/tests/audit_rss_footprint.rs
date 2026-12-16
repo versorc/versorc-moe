@@ -11,7 +11,7 @@
 //!   RssAnon  165.5 MiB   <- KV cache (28 layers x 256 ctx x 2048 kv_dim x 4 B x2) + scratch
 //!   RssFile  10980.4 MiB <- the GGUF mmap, page cache, NOT process heap
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 /// Anonymous RSS gate limit, in KiB.

@@ -12,8 +12,8 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use versorc_core::vrc::VrcMmapModel;
-use versorc_runtime::VrcRuntimeEngine;
+use versorc_moe::core::vrc::VrcMmapModel;
+use versorc_moe::runtime::VrcRuntimeEngine;
 
 use crate::provenance::DataSource;
 
@@ -84,11 +84,11 @@ pub fn run_zero_alloc_audit<P: AsRef<Path>>(
             }
 
             if let Some(cold_raw) = m.cold_payload_bytes(l) {
-                if cold_raw.len() >= std::mem::size_of::<versorc_core::vrc::VrcColdPayloadHeader>()
+                if cold_raw.len() >= std::mem::size_of::<versorc_moe::core::vrc::VrcColdPayloadHeader>()
                 {
                     let ch = unsafe {
                         std::ptr::read_unaligned(
-                            cold_raw.as_ptr() as *const versorc_core::vrc::VrcColdPayloadHeader
+                            cold_raw.as_ptr() as *const versorc_moe::core::vrc::VrcColdPayloadHeader
                         )
                     };
                     total += 6;

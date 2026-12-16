@@ -1,13 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/versorc-core",
+    "crates/versorc-moe",
     "crates/versorc-py",
-    "crates/versorc-runtime",
     "crates/versorc-bridge-ffi",
-    "crates/versorc-cli",
     "crates/versorc-audit",
-    "crates/versorc-tiering",
 ]
 
 [workspace.package]

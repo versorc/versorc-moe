@@ -68,7 +68,7 @@ jobs:
       - name: Validate SPIR-V shaders (Vulkan 1.3)
         run: |
           shopt -s nullglob
-          for dir in crates/versorc-core/shaders crates/versorc-tiering/shaders; do
+          for dir in crates/versorc-moe/shaders; do
             spvs=("$dir"/*.spv)
             comps=("$dir"/*.comp)
             test "${#spvs[@]}" -ge "${#comps[@]}"

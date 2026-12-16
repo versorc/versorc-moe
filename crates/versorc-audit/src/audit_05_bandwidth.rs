@@ -5,7 +5,7 @@
 // ============================================================================
 
 use std::path::Path;
-use versorc_core::vrc::VrcMmapModel;
+use versorc_moe::core::vrc::VrcMmapModel;
 
 use crate::provenance::DataSource;
 
@@ -77,9 +77,9 @@ pub fn run_bandwidth_audit<P: AsRef<Path>>(
 
     let down_mode = m
         .cold_payload_bytes(0)
-        .filter(|raw| raw.len() >= std::mem::size_of::<versorc_core::vrc::VrcColdPayloadHeader>())
+        .filter(|raw| raw.len() >= std::mem::size_of::<versorc_moe::core::vrc::VrcColdPayloadHeader>())
         .map(|raw| unsafe {
-            std::ptr::read_unaligned(raw.as_ptr() as *const versorc_core::vrc::VrcColdPayloadHeader)
+            std::ptr::read_unaligned(raw.as_ptr() as *const versorc_moe::core::vrc::VrcColdPayloadHeader)
                 .down_mode
         })
         .unwrap_or(0);

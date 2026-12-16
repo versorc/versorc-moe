@@ -3,7 +3,7 @@
 //!
 //! All three must produce identical text: warm-up and pinning are memory policy, not math.
 use std::path::Path;
-use versorc_runtime::deepseek::DeepSeekModel;
+use versorc_moe::runtime::deepseek::DeepSeekModel;
 const G: &str = "../../models/deepseek-moe-16b-base-q4_k_m.gguf";
 
 struct M {

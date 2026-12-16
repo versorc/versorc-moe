@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 use std::time::Instant;
-use versorc_tiering::{
+use versorc_moe::tiering::{
     tri_attractor::VulkanTriAttractorPipeline, vram_ash::DualGpuVulkanContext,
     vram_dense_layer::VramDenseTransformerLayer, vram_kv_cache::VramKvCacheAttentionPipeline,
     vulkan_dense::VulkanDensePrimitivesPipeline,

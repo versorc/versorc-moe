@@ -3,7 +3,7 @@
 
 use std::path::Path;
 use std::time::Instant;
-use versorc_runtime::qwen3next::Qwen3NextModel;
+use versorc_moe::runtime::qwen3next::Qwen3NextModel;
 
 const MODEL_PATH: &str = "../../models/Huihui-Qwen3-Coder-Next-abliterated.Q4_K_M.gguf";
 

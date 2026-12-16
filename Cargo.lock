@@ -1197,11 +1197,8 @@ dependencies = [
  "tempfile",
  "toktrie",
  "versorc-bridge-ffi",
- "versorc-core",
  "versorc-math",
  "versorc-moe",
- "versorc-runtime",
- "versorc-tiering",
 ]
 
 [[package]]
@@ -1209,21 +1206,7 @@ name = "versorc-bridge-ffi"
 version = "0.1.0"
 dependencies = [
  "libc",
- "versorc-core",
- "versorc-runtime",
-]
-
-[[package]]
-name = "versorc-core"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "libc",
- "rand 0.8.8",
- "rand_chacha",
- "rayon",
- "serde",
- "versorc-math",
+ "versorc-moe",
 ]
 
 [[package]]
@@ -1237,51 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "versorc-moe"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "libc",
- "minijinja",
- "rand 0.8.8",
- "rand_chacha",
- "rayon",
- "serde",
- "serde_json",
- "versorc-core",
- "versorc-math",
- "versorc-runtime",
- "versorc-tiering",
-]
-
-[[package]]
-name = "versorc-py"
-version = "0.1.0"
-dependencies = [
- "pyo3",
- "versorc-core",
- "versorc-moe",
- "versorc-runtime",
-]
-
-[[package]]
-name = "versorc-runtime"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "libc",
- "llguidance",
- "parking_lot",
- "rayon",
- "serde_json",
- "toktrie",
- "versorc-core",
- "versorc-math",
- "versorc-tiering",
-]
-
-[[package]]
-name = "versorc-tiering"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aligned-vec",
  "ash",
@@ -1289,15 +1228,29 @@ dependencies = [
  "bytemuck",
  "io-uring",
  "libc",
+ "llguidance",
  "lz4_flex",
+ "minijinja",
  "moka",
  "parking_lot",
  "proptest",
+ "rand 0.8.8",
+ "rand_chacha",
  "raw-cpuid",
  "rayon",
+ "serde",
+ "serde_json",
  "tempfile",
- "versorc-core",
+ "toktrie",
  "versorc-math",
+]
+
+[[package]]
+name = "versorc-py"
+version = "0.1.0"
+dependencies = [
+ "pyo3",
+ "versorc-moe",
 ]
 
 [[package]]
