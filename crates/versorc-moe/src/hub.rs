@@ -30,30 +30,38 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         repo_id: "VersorC/granite-3.1-1b-a400m-instruct-VRC",
         filename: "granite-3.1-1b-a400m-clifford4-dp4a.vrc",
         vrc_stem: "granite-3.1-1b-a400m-clifford4-dp4a",
-        description: "IBM Granite-3.1-1B-A400M MoE (1.3B, 777 MB .vrc, 100% VRAM @ 235-325 tok/s)",
+        description: "IBM Granite-3.1-1B-A400M MoE (1.3B, 777 MB .vrc, 100% VRAM @ ~275 tok/s, 64K Hermes-ready)",
     },
     CuratedModelSpec {
         alias: "granite-3b",
         repo_id: "VersorC/granite-3.1-3b-a800m-instruct-VRC",
         filename: "granite-3.1-3b-clifford4-dp4a.vrc",
         vrc_stem: "granite-3.1-3b-clifford4-dp4a",
-        description: "IBM Granite-3.1-3B-A800M MoE (3.3B, 1.8 GB .vrc, 100% VRAM @ 164-171 tok/s)",
+        description: "IBM Granite-3.1-3B-A800M MoE (3.3B, 1.8 GB .vrc, 100% VRAM @ ~185-208 tok/s, 64K Hermes-ready)",
     },
     CuratedModelSpec {
         alias: "olmoe-7b",
         repo_id: "VersorC/OLMoE-1B-7B-0924-Instruct-VRC",
         filename: "olmoe-1b-7b-clifford4-dp4a.vrc",
         vrc_stem: "olmoe-1b-7b-clifford4-dp4a",
-        description: "AllenAI OLMoE-1B-7B MoE (6.9B, 3.6 GB .vrc, 100% VRAM Clifford4 @ 165-171 tok/s)",
+        description: "AllenAI OLMoE-1B-7B MoE (6.9B, 3.6 GB .vrc, 100% VRAM @ ~170 tok/s, 4K Chat/TUI)",
     },
     CuratedModelSpec {
         alias: "qwen3-30b",
         repo_id: "VersorC/Qwen3-30B-A3B-VRC",
         filename: "qwen3-30b-a3b-mixed-c4-e8.vrc",
         vrc_stem: "qwen3-30b-a3b-mixed-c4-e8",
-        description: "Qwen3-30B-A3B MoE (30.5B, 10.24 GiB .vrc, Dual-GPU Strata C4+E8 @ 18.7-31.1 tok/s)",
+        description: "Qwen3-30B-A3B MoE (30.5B, 10.24 GiB .vrc, Dual-GPU Strata C4+E8 @ ~36-38 tok/s, 64K Hermes-ready)",
     },
 ];
+
+/// Returns `true` if `spec` matches one of the curated VersorC model aliases.
+pub fn is_curated_alias(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    CURATED_MODELS
+        .iter()
+        .any(|m| trimmed.eq_ignore_ascii_case(m.alias))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRemoteSource {
@@ -76,14 +84,12 @@ pub fn print_curated_registry() {
         );
     }
     println!("\nPre-compiled .vrc v6 containers download directly from https://huggingface.co/VersorC (zero compile wait).");
-    println!("You can also pull & auto-compile any public GGUF from Hugging Face Hub:");
+    println!("Canonical 4-mode workflow (works with aliases, local paths, or hf:<owner>/<repo>/<file>):");
+    println!("  versorc-moe run granite-3b               # Interactive terminal chat (default)");
+    println!("  versorc-moe run granite-3b --tui         # Full-screen DOP-TUI + live Silicon Roofline HUD");
+    println!("  versorc-moe run qwen3-30b  --hermes      # 1-command 64K Hermes session + auto VRAM cleanup");
+    println!("  versorc-moe run qwen3-30b  --serve       # Headless OpenAI / Anthropic / Ollama HTTP server");
     println!("  versorc-moe pull hf:<owner>/<repo>/<file.gguf>");
-    println!("  versorc-moe run  granite-1b");
-    println!("  versorc-moe run  granite-3b");
-    println!("  versorc-moe run  granite-3b --hermes --launch  # 1-command download + 64K server + Hermes + auto-cleanup");
-    println!("  versorc-moe run  qwen3-30b --hermes --launch   # 30.5B MoE 64K server + Hermes + auto-cleanup");
-    println!("  versorc-moe run  qwen3-30b --no-think");
-    println!("  versorc-moe run  qwen3-30b --tui");
 }
 
 fn sanitize_stem(filename: &str) -> String {
@@ -453,13 +459,64 @@ pub fn handle_pull(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolves a curated alias (`granite-1b`, `granite-3b`, `olmoe-7b`, `qwen3-30b`),
+/// local `.vrc`/`.gguf` path, or remote `hf:<owner>/<repo>/<file>` / HTTPS URL into a ready
+/// `.vrc` container path, pulling from Hugging Face Hub and auto-compiling GGUF if needed.
+pub fn resolve_or_pull_model(spec: &str, prune_gguf: bool) -> Result<PathBuf, String> {
+    if Path::new(spec).is_file() {
+        let p = PathBuf::from(spec);
+        if spec.to_ascii_lowercase().ends_with(".gguf") {
+            let out_vrc = p.with_extension("vrc");
+            if !out_vrc.is_file() {
+                println!(
+                    "\x1b[36m[RUN] Auto-crystallizing local GGUF {} -> {}\x1b[0m",
+                    p.display(),
+                    out_vrc.display()
+                );
+                crate::handle_compile(&[
+                    "-i".to_string(),
+                    p.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    out_vrc.to_string_lossy().to_string(),
+                ])?;
+            }
+            return Ok(out_vrc);
+        }
+        return Ok(p);
+    }
+
+    if let Some((found_path, found_fmt)) = find_local_model(spec) {
+        if found_fmt == ModelFormat::Gguf {
+            let out_vrc = found_path.with_extension("vrc");
+            if !out_vrc.is_file() {
+                println!(
+                    "\x1b[36m[RUN] Auto-crystallizing local GGUF {} -> {}\x1b[0m",
+                    found_path.display(),
+                    out_vrc.display()
+                );
+                crate::handle_compile(&[
+                    "-i".to_string(),
+                    found_path.to_string_lossy().to_string(),
+                    "-o".to_string(),
+                    out_vrc.to_string_lossy().to_string(),
+                ])?;
+            }
+            return Ok(out_vrc);
+        }
+        return Ok(found_path);
+    }
+
+    pull_and_prepare(spec, None, false, prune_gguf, false, &[])
+}
+
 /// One-command entry point: resolves a local model, auto-compiles a local `.gguf`, or pulls &
-/// compiles a remote alias / `hf:` model, then immediately launches `chat` (default), `tui`, or `serve`.
+/// compiles a remote alias / `hf:` model, then immediately launches `chat` (default), `tui`,
+/// managed `hermes` (64K server + auto-launch + auto VRAM cleanup), or headless `serve`.
 pub fn handle_run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         print_curated_registry();
         return Err(
-            "\nUsage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--tui | --serve] [options]"
+            "\nUsage: versorc-moe run <model|alias|hf:owner/repo/file> [--chat | --tui | --hermes | --serve] [options]"
                 .to_string(),
         );
     }
@@ -467,6 +524,8 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
     let mut target_spec: Option<String> = None;
     let mut mode = "chat";
     let mut launch_hermes = false;
+    let mut server_only = false;
+    let mut force_compat = false;
     let mut prune_gguf = false;
     let mut forwarded: Vec<String> = Vec::new();
 
@@ -483,11 +542,21 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
             }
             "--hermes" | "--agent" => {
                 mode = "serve";
+                launch_hermes = true;
                 forwarded.push("--hermes".to_string());
                 i += 1;
             }
             "--launch" => {
                 launch_hermes = true;
+                i += 1;
+            }
+            "--server-only" | "--no-launch" => {
+                server_only = true;
+                i += 1;
+            }
+            "--force" => {
+                force_compat = true;
+                forwarded.push("--force".to_string());
                 i += 1;
             }
             "--chat" => {
@@ -518,56 +587,31 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
     }
 
     let spec = target_spec.ok_or_else(|| {
-        "Usage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--tui | --serve] [options]"
+        "Usage: versorc-moe run <model|alias|hf:owner/repo/file> [--chat | --tui | --hermes | --serve] [options]"
             .to_string()
     })?;
 
-    // Step 1: Try resolving locally first (exact path or local/XDG/HF/Ollama discovery).
-    let resolved_vrc: PathBuf = if Path::new(&spec).is_file() {
-        let p = PathBuf::from(&spec);
-        if spec.to_ascii_lowercase().ends_with(".gguf") {
-            let out_vrc = p.with_extension("vrc");
-            if !out_vrc.is_file() {
-                println!(
-                    "\x1b[36m[RUN] Auto-crystallizing local GGUF {} -> {}\x1b[0m",
-                    p.display(),
-                    out_vrc.display()
-                );
-                crate::handle_compile(&[
-                    "-i".to_string(),
-                    p.to_string_lossy().to_string(),
-                    "-o".to_string(),
-                    out_vrc.to_string_lossy().to_string(),
-                ])?;
+    let resolved_vrc = resolve_or_pull_model(&spec, prune_gguf)?;
+
+    // Fast-fail 4K-native RoPE models (`rope_theta <= 10,000`, e.g. OLMoE-1B-7B) before spawning
+    // a background 64K Hermes server so the user gets an immediate actionable error.
+    let is_hermes = forwarded.iter().any(|a| a == "--hermes");
+    if mode == "serve" && is_hermes && !force_compat {
+        if let Some(rope_theta) = crate::serve::probe_vrc_rope_freq_base(&resolved_vrc) {
+            if rope_theta > 0.0 && rope_theta <= 10_000.5 {
+                let stem = resolved_vrc
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&spec);
+                return Err(format!(
+                    "Model '{}' has native RoPE theta={:.0} (4,096-token training window) and cannot coherently run 64K Hermes agentic sessions (exceeding 4,096 tokens causes RoPE attention collapse).\n\
+                     Recommended 64K Hermes models: `versorc-moe run granite-3b --hermes` or `versorc-moe run qwen3-30b --hermes`.\n\
+                     Use '{}' with `--chat` or `--tui`, or pass `--force` to override.",
+                    stem, rope_theta, spec
+                ));
             }
-            out_vrc
-        } else {
-            p
         }
-    } else if let Some((found_path, found_fmt)) = find_local_model(&spec) {
-        if found_fmt == ModelFormat::Gguf {
-            let out_vrc = found_path.with_extension("vrc");
-            if !out_vrc.is_file() {
-                println!(
-                    "\x1b[36m[RUN] Auto-crystallizing local GGUF {} -> {}\x1b[0m",
-                    found_path.display(),
-                    out_vrc.display()
-                );
-                crate::handle_compile(&[
-                    "-i".to_string(),
-                    found_path.to_string_lossy().to_string(),
-                    "-o".to_string(),
-                    out_vrc.to_string_lossy().to_string(),
-                ])?;
-            }
-            out_vrc
-        } else {
-            found_path
-        }
-    } else {
-        // Step 2: Pull from Hugging Face Hub (curated alias, `hf:`, or URL) & auto-compile.
-        pull_and_prepare(&spec, None, false, prune_gguf, false, &[])?
-    };
+    }
 
     let mut launch_args = vec!["-m".to_string(), resolved_vrc.to_string_lossy().to_string()];
     launch_args.extend(forwarded);
@@ -577,7 +621,7 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
             crate::dop_tui::handle_tui(&launch_args);
             Ok(())
         }
-        "serve" if launch_hermes => launch_managed_hermes_session(&launch_args),
+        "serve" if launch_hermes && !server_only => launch_managed_hermes_session(&launch_args),
         "serve" => crate::serve::handle_serve(&launch_args),
         _ => crate::chat::handle_chat(&launch_args),
     }

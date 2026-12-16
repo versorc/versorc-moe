@@ -651,6 +651,9 @@ fn main() {
                 .or_else(|| parse_arg(rest, "--ctx"))
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(4096);
+            let prompt_tokens: usize = parse_arg(rest, "--prompt-tokens")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let run_contention = !rest.iter().any(|a| a == "--no-contention");
             let dgpu_peak_gbs_override = parse_arg(rest, "--dgpu-peak")
                 .and_then(|s| s.parse::<f64>().ok());
@@ -666,6 +669,7 @@ fn main() {
                 vrc_path: std::path::PathBuf::from(vrc),
                 tokens,
                 ctx_size,
+                prompt_tokens,
                 run_contention,
                 dgpu_peak_gbs_override,
                 uma_peak_gbs_override,

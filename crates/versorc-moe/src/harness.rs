@@ -218,7 +218,8 @@ fn print_harness_config(target: &str, port: u16, model: &str) -> Result<(), Stri
         }
         "hermes" => {
             println!("# Hermes Agent — Automatic 1-Command Setup (Recommended)");
-            println!("versorc-moe run granite-3b --hermes --launch");
+            println!("versorc-moe run granite-3b --hermes");
+            println!("versorc-moe run qwen3-30b  --hermes");
             println!("# Or connect Hermes to an already running VersorC server:");
             println!("versorc-moe harness connect hermes --port {}", port);
             println!("\n# Manual Hermes CLI commands:");

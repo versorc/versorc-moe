@@ -1,11 +1,12 @@
 [package]
 name = "versorc-moe"
-version = "0.2.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
 description = "VersorC MoE: Portable Vulkan 1.3 Mixture-of-Experts inference engine, AOT .vrc compiler, DOP-TUI, and OpenAI/Anthropic/Ollama HTTP server."
 readme = "README.md"
+documentation = "https://docs.rs/versorc-moe"
 repository.workspace = true
 keywords = ["moe", "llm", "vulkan", "inference", "quantization"]
 categories = ["science", "command-line-utilities", "hardware-support"]
@@ -52,19 +53,3 @@ path = "src/lib.rs"
 [[bin]]
 name = "versorc-moe"
 path = "src/bin/versorc-moe.rs"
-
-[[bin]]
-name = "versorc-moe-worker"
-path = "src/bin/versorc-moe-worker.rs"
-
-[[bin]]
-name = "versorc-ai"
-path = "src/bin/versorc-ai.rs"
-
-[[bin]]
-name = "versorc-cli"
-path = "src/bin/versorc-cli.rs"
-
-[[bin]]
-name = "versorc"
-path = "src/bin/versorc.rs"

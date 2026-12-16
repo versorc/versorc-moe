@@ -394,18 +394,75 @@ pub fn resolve_effective_chat_template<'a>(
     }
 }
 
+/// Strips verbose nested prose (`description`, `title`, `examples`, `$schema`,
+/// `additionalProperties`) inside JSON Schema parameter definitions while preserving
+/// every property name, `type`, `enum`, `items`, `anyOf`/`oneOf`, and `required` list.
+fn compact_tool_parameters(v: &serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                if matches!(
+                    k.as_str(),
+                    "description" | "title" | "examples" | "$schema" | "additionalProperties"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), compact_tool_parameters(val));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(compact_tool_parameters).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Condenses multi-paragraph tool descriptions down to a concise single-line summary
+/// (preserving the first sentence / up to 160 chars) so large 15-25 tool registries
+/// do not drown small/medium models or multiply Turn-1 prefill latency.
+fn compact_tool_description(desc: &str) -> String {
+    let first_non_empty = desc
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim();
+    if first_non_empty.chars().count() <= 160 {
+        return first_non_empty.to_string();
+    }
+    let truncated: String = first_non_empty.chars().take(157).collect();
+    format!("{}...", truncated.trim_end())
+}
+
 /// Normalizes OpenAI `ToolDef` entries into standard `{"type": "function", "function": ...}` JSON objects.
+/// For large harness toolsets (`>= 4` tools), strips redundant nested parameter documentation prose
+/// while strictly preserving every tool, parameter name, type, enum, and `required` constraint.
 pub fn tools_to_jinja_values(tools: &[ToolDef]) -> Vec<serde_json::Value> {
+    let compact = tools.len() >= 4;
     tools
         .iter()
         .map(|t| {
             let mut fn_map = serde_json::Map::new();
             fn_map.insert("name".to_string(), json!(t.function.name));
             if let Some(ref desc) = t.function.description {
-                fn_map.insert("description".to_string(), json!(desc));
+                let d = if compact {
+                    compact_tool_description(desc)
+                } else {
+                    desc.clone()
+                };
+                if !d.is_empty() {
+                    fn_map.insert("description".to_string(), json!(d));
+                }
             }
             if let Some(ref params) = t.function.parameters {
-                fn_map.insert("parameters".to_string(), params.clone());
+                let p = if compact {
+                    compact_tool_parameters(params)
+                } else {
+                    params.clone()
+                };
+                fn_map.insert("parameters".to_string(), p);
             } else {
                 fn_map.insert("parameters".to_string(), json!({"type": "object", "properties": {}}));
             }
@@ -443,7 +500,7 @@ fn normalize_messages_for_template(
                 && !content.contains("<|tool_call|>")
             {
                 content.push_str(
-                    "\nWhen a tool is required to answer the user's query, respond with <|tool_call|> followed by a JSON list of tools used.",
+                    "\nWhen a tool is required to answer the user's query, respond with <|tool_call|> followed by a JSON list of tool calls: [{\"name\": \"<tool_name>\", \"arguments\": {...}}].",
                 );
             }
 
@@ -541,10 +598,21 @@ pub fn render_chat_prompt_minijinja(
     if msgs.is_empty() {
         return String::new();
     }
-    let template_src = resolve_effective_chat_template(tokenizer, model_name);
+    let base_template_src = resolve_effective_chat_template(tokenizer, model_name);
     let is_granite = tokenizer.token_to_id.contains_key("<|start_of_role|>")
         || model_name.to_lowercase().contains("granite");
     let active_tools = tools.filter(|t| !t.is_empty());
+    // For large harness toolsets (`>= 4` tools), avoid 4-space pretty-printed JSON indentation
+    // on Granite so ~1,800 whitespace tokens are not wasted on every Turn-1 prefill.
+    let compact_granite_tpl: Option<String> = if is_granite
+        && active_tools.is_some_and(|t| t.len() >= 4)
+        && base_template_src.contains("tojson(indent=4)")
+    {
+        Some(base_template_src.replace("tojson(indent=4)", "tojson"))
+    } else {
+        None
+    };
+    let template_src = compact_granite_tpl.as_deref().unwrap_or(base_template_src);
     let norm_msgs =
         normalize_messages_for_template(msgs, template_src, active_tools.is_some(), is_granite);
     let tools_val = active_tools.map(tools_to_jinja_values);
@@ -622,6 +690,12 @@ pub fn safe_stream_prefix_len(stream_text: &str, emitted_len: usize) -> usize {
         if trimmed.starts_with('{') || trimmed.starts_with("```json") {
             return 0;
         }
+        if let Some(after_bracket) = trimmed.strip_prefix('[') {
+            let after_ws = after_bracket.trim_start();
+            if after_ws.is_empty() || after_ws.starts_with('{') {
+                return 0;
+            }
+        }
         if "```json".starts_with(trimmed) {
             return 0;
         }
@@ -658,7 +732,11 @@ pub fn has_complete_native_tool_call(text: &str) -> bool {
         return rest.contains("</tool_call>");
     }
     let trimmed = text.trim();
-    if trimmed.starts_with('{') {
+    if trimmed.starts_with('{')
+        || trimmed
+            .strip_prefix('[')
+            .is_some_and(|r| r.trim_start().starts_with('{'))
+    {
         return is_balanced_json_value(trimmed);
     }
     if let Some(rest) = trimmed.strip_prefix("```json") {
@@ -709,8 +787,22 @@ fn validate_single_tool_item(
     index: usize,
     allowed_tools: &[ToolDef],
 ) -> Option<serde_json::Value> {
-    let obj = item.get("function").unwrap_or(item);
-    let raw_name = obj.get("name").and_then(|n| n.as_str())?.trim();
+    let (obj, raw_name) = match item.get("function") {
+        Some(serde_json::Value::Object(fn_map)) => {
+            let name = fn_map.get("name").and_then(|n| n.as_str())?.trim();
+            (item.get("function").unwrap(), name)
+        }
+        Some(serde_json::Value::String(fn_name)) => (item, fn_name.trim()),
+        _ => {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("command"))
+                .or_else(|| item.get("tool"))
+                .and_then(|n| n.as_str())?
+                .trim();
+            (item, name)
+        }
+    };
     if raw_name.is_empty() || raw_name.starts_with('<') || raw_name.ends_with('>') {
         return None;
     }
@@ -722,6 +814,8 @@ fn validate_single_tool_item(
     let args_val = obj
         .get("arguments")
         .or_else(|| obj.get("parameters"))
+        .or_else(|| item.get("arguments"))
+        .or_else(|| item.get("parameters"))
         .cloned()
         .unwrap_or_else(|| json!({}));
 
@@ -847,9 +941,9 @@ pub fn parse_native_assistant_tool_calls(
         }
     }
 
-    // 3. Direct JSON tool call at start of turn
+    // 3. Direct JSON tool call (object, array of objects, or fenced ```json) at start of turn
     let trimmed = text.trim();
-    if trimmed.starts_with('{') || trimmed.starts_with("```json") {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json") {
         let calls = parse_json_tool_payload(trimmed, tools);
         if !calls.is_empty() {
             return (String::new(), calls);
@@ -1080,5 +1174,100 @@ mod tests {
         broken_tok.chat_template = Some("{{ undefined_obj.nonexistent_method() }}".to_string());
         let fallback_out = render_chat_prompt_minijinja(&broken_tok, "qwen3-30b", &msgs, None);
         assert!(fallback_out.contains("<|im_start|>user\nHi<|im_end|>"));
+    }
+
+    #[test]
+    fn test_granite_flat_function_string_and_parameters_tool_call() {
+        let mut tools = sample_tools();
+        tools.push(ToolDef {
+            r#type: Some("function".to_string()),
+            function: FunctionDef {
+                name: "execute_code".to_string(),
+                description: Some("Execute Python code".to_string()),
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": { "code": {"type": "string"} },
+                    "required": ["code"]
+                })),
+            },
+        });
+        let raw = r#"{ "function": "execute_code", "parameters": { "code": "print(42)" } }"#;
+        let (prose, calls) = parse_native_assistant_tool_calls(raw, Some(&tools));
+        assert!(prose.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "execute_code");
+        let args: serde_json::Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["code"], "print(42)");
+    }
+
+    #[test]
+    fn test_large_harness_toolset_compacts_schemas_and_drops_granite_indent_bloat() {
+        let mut tok = VersorCTokenizer::new_byte_fallback();
+        tok.token_to_id.insert("<|start_of_role|>".to_string(), 1);
+        let verbose_desc = "Run shell commands inside the workspace.\n\nDetailed manual:\nUse this carefully with many paragraphs of prose and examples that inflate prompt tokens dramatically.";
+        let tools: Vec<ToolDef> = (0..19)
+            .map(|i| ToolDef {
+                r#type: Some("function".to_string()),
+                function: FunctionDef {
+                    name: format!("tool_{}", i),
+                    description: Some(verbose_desc.to_string()),
+                    parameters: Some(json!({
+                        "$schema": "http://json-schema.org/draft-07/schema#",
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "title": "File Path",
+                                "description": "A very long nested parameter explanation repeated across nineteen harness tools",
+                                "examples": ["src/main.rs"]
+                            },
+                            "mode": {
+                                "type": "string",
+                                "enum": ["read", "write"],
+                                "description": "Operation mode description"
+                            }
+                        },
+                        "required": ["path"]
+                    })),
+                },
+            })
+            .collect();
+
+        let msgs = vec![
+            ChatMessage::text("system", "You are a coding agent."),
+            ChatMessage::text("user", "Write hello.py"),
+        ];
+        let rendered =
+            render_chat_prompt_minijinja(&tok, "granite-3.1-3b-clifford4-dp4a", &msgs, Some(&tools));
+        // Every tool name, parameter key, enum, and required array is strictly preserved
+        assert!(rendered.contains("\"tool_0\""));
+        assert!(rendered.contains("\"tool_18\""));
+        assert!(rendered.contains("\"required\":[\"path\"]"));
+        assert!(rendered.contains("\"enum\":[\"read\",\"write\"]"));
+        // Redundant nested prose and 4-space pretty indentation are removed
+        assert!(!rendered.contains("A very long nested parameter explanation"));
+        assert!(!rendered.contains("Detailed manual:"));
+        assert!(!rendered.contains("[\n    {"));
+    }
+
+    #[test]
+    fn test_granite_bare_json_array_tool_call_and_streaming_buffer() {
+        let tools = sample_tools();
+        // Leading `[` holds until non-object prose arrives, and releases `[1] Note` immediately
+        assert_eq!(safe_stream_prefix_len("[", 0), 0);
+        assert_eq!(safe_stream_prefix_len("[{", 0), 0);
+        assert_eq!(safe_stream_prefix_len("[1] Note", 0), "[1] Note".len());
+
+        let raw = r#"[{"command": "write_file", "arguments": {"path": "fractal.py", "content": "print(1)"}}]"#;
+        assert!(has_complete_native_tool_call(raw));
+        let (prose, calls) = parse_native_assistant_tool_calls(raw, Some(&tools));
+        assert!(prose.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "write_file");
+        let args: serde_json::Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["path"], "fractal.py");
     }
 }

@@ -1,14 +1,15 @@
 // ============================================================================
 // versorc_moe — PyO3 Python bindings for the VersorC MoE & Dense v6 runtimes.
 //
-// Exposes `VrcEngine` over the same code paths the CLI uses:
-// `versorc_moe::serve::load_configured_backend_with_dram_and_ctx` performs
-// container + GGUF resolution, tokenizer construction and backend assembly,
-// and `versorc_moe::serve::format_chat_prompt` formats ChatML/Granite/OLMoE
-// chat turns identically to `versorc serve` and `versorc chat`.
+// Exposes `VrcEngine` and the 4 canonical entry points (`chat`, `tui`, `hermes`,
+// `serve`) over the exact same Rust/Vulkan code paths used by `versorc-moe`:
+// - Curated alias & Hub resolution (`granite-1b`, `granite-3b`, `olmoe-7b`,
+//   `qwen3-30b`, `hf:<owner>/<repo>/<file>`, or local `.vrc`/`.gguf` paths)
+// - Multi-tier Vulkan 1.3 MoE inference (dGPU VRAM + iGPU UMA/GTT + DDR5 + NVMe)
+// - Native `minijinja` ChatML, Qwen3, IBM Granite, and OLMoE chat formatting
 //
-// Physical execution guarantee: every call drives the real engine. There are no stubs,
-// canned strings and no silent fallbacks — errors surface as Python exceptions.
+// Physical execution guarantee: every call drives the real engine or hardware
+// probe. There are no stubs, mock responses, or silent fallbacks.
 // ============================================================================
 
 use std::collections::HashMap;
@@ -16,14 +17,14 @@ use std::time::Instant;
 
 use pyo3::exceptions::{PyFileNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 
-use ::versorc_moe::serve::{
-    format_chat_prompt, load_configured_backend_with_dram_and_ctx, ChatMessage, InferenceBackend,
-};
 use ::versorc_moe::runtime::sampler::SamplingParams;
 use ::versorc_moe::runtime::tokenizer::{Utf8StreamDecoder, VersorCTokenizer};
 use ::versorc_moe::runtime::DeviceTarget;
+use ::versorc_moe::serve::{
+    format_chat_prompt, load_configured_backend_with_dram_and_ctx, ChatMessage, InferenceBackend,
+};
 
 /// Fixed RNG input used by the deterministic sampler path. The engine's sampler
 /// takes a `[0,1)` draw per token; a constant keeps Python runs reproducible so a
@@ -38,7 +39,7 @@ pub struct VrcEngine {
     device: String,
     /// Dense/MoE topology resolved from backend metadata or companion GGUF.
     config: ::versorc_moe::runtime::transformer::TransformerConfig,
-    // metrics of the most recent generation
+    // Metrics of the most recent generation
     last_tokens: usize,
     last_seconds: f64,
     last_prompt_tokens: usize,
@@ -47,11 +48,13 @@ pub struct VrcEngine {
 
 #[pymethods]
 impl VrcEngine {
-    /// Load a `.vrc` container (Dense INT4 or MoE v6 autonomous) or `.gguf`.
+    /// Load a curated alias (`"granite-1b"`, `"granite-3b"`, `"olmoe-7b"`, `"qwen3-30b"`),
+    /// `hf:<owner>/<repo>/<file>`, or local `.vrc`/`.gguf` path.
+    ///
     /// Defaults to automatic multi-tier GPU execution (`device="auto"`), `ctx_size=4096`,
     /// and `kv_cache="auto"` (`"q8"` below 16K, `"turboquant"` at `>= 16384` tokens).
     #[new]
-    #[pyo3(signature = (model_path, device = "auto", gguf_path = None, ctx_size = 4096, kv_cache = "auto"))]
+    #[pyo3(signature = (model_path = "granite-3b", device = "auto", gguf_path = None, ctx_size = 4096, kv_cache = "auto"))]
     fn new(
         model_path: &str,
         device: &str,
@@ -59,12 +62,24 @@ impl VrcEngine {
         ctx_size: usize,
         kv_cache: &str,
     ) -> PyResult<Self> {
-        if !std::path::Path::new(model_path).exists() {
+        let resolved_path_buf = if std::path::Path::new(model_path).exists() {
+            std::path::PathBuf::from(model_path)
+        } else if ::versorc_moe::hub::is_curated_alias(model_path)
+            || model_path.starts_with("hf:")
+            || model_path.starts_with("HF:")
+            || model_path.starts_with("https://")
+            || model_path.starts_with("http://")
+        {
+            ::versorc_moe::hub::resolve_or_pull_model(model_path, false)
+                .map_err(PyRuntimeError::new_err)?
+        } else {
             return Err(PyFileNotFoundError::new_err(format!(
-                "model not found: {}",
+                "model not found: {} (pass a curated alias like 'granite-3b' / 'qwen3-30b', 'hf:owner/repo/file', or an existing .vrc/.gguf path)",
                 model_path
             )));
-        }
+        };
+        let resolved_model_str = resolved_path_buf.to_string_lossy().to_string();
+        let model_path = resolved_model_str.as_str();
         if ctx_size < 128 {
             return Err(PyValueError::new_err("ctx_size must be >= 128"));
         }
@@ -99,7 +114,7 @@ impl VrcEngine {
         )
         .map_err(PyRuntimeError::new_err)?;
 
-        // Device selection is explicit for Dense; GPU targets error instead of silently downgrading.
+        // Device selection is explicit; GPU targets error instead of silently downgrading.
         let resolved = backend
             .configure_device_target(target)
             .map_err(PyRuntimeError::new_err)?;
@@ -119,7 +134,32 @@ impl VrcEngine {
         })
     }
 
-    /// Autoregressive completion of `prompt`. Returns the generated text only.
+    #[getter]
+    fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    #[getter]
+    fn device(&self) -> &str {
+        &self.device
+    }
+
+    #[getter]
+    fn max_ctx(&self) -> usize {
+        self.backend.max_ctx()
+    }
+
+    #[getter]
+    fn is_moe(&self) -> bool {
+        self.backend.is_moe() || self.config.is_moe()
+    }
+
+    #[getter]
+    fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// Raw autoregressive completion of `prompt`. Returns generated text only.
     #[pyo3(signature = (prompt, max_tokens = 128, temperature = 0.7, top_p = 0.9))]
     fn generate(
         &mut self,
@@ -134,26 +174,57 @@ impl VrcEngine {
         if !(0.0..=2.0).contains(&temperature) {
             return Err(PyValueError::new_err("temperature must be within [0, 2]"));
         }
-        self.run(prompt, max_tokens, temperature, top_p)
+        if !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+            return Err(PyValueError::new_err("top_p must be within (0, 1]"));
+        }
+        self.run_generation(prompt, max_tokens, temperature, top_p)
             .map_err(PyRuntimeError::new_err)
     }
 
-    /// Chat completion. Accepts OpenAI-style messages:
-    /// `[{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]`.
-    #[pyo3(signature = (messages, max_tokens = 256, temperature = 0.7, no_think = false))]
-    fn chat(
+    /// Single-turn chat helper. Wraps `prompt` as a `user` message using the model's native chat template.
+    #[pyo3(signature = (prompt, max_tokens = 256, temperature = 0.7, top_p = 0.9, no_think = false))]
+    fn ask(
         &mut self,
-        messages: Vec<HashMap<String, String>>,
+        prompt: &str,
         max_tokens: usize,
         temperature: f32,
+        top_p: f32,
         no_think: bool,
     ) -> PyResult<String> {
-        if messages.is_empty() {
+        if prompt.trim().is_empty() {
+            return Err(PyValueError::new_err("prompt is empty"));
+        }
+        let msgs = vec![ChatMessage::text("user", prompt)];
+        self.run_chat_messages(&msgs, max_tokens, temperature, top_p, no_think)
+    }
+
+    /// Chat completion. Accepts either a plain `str` user prompt OR OpenAI-style messages:
+    /// `[{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]`.
+    #[pyo3(signature = (messages, max_tokens = 256, temperature = 0.7, top_p = 0.9, no_think = false))]
+    fn chat(
+        &mut self,
+        messages: &Bound<'_, PyAny>,
+        max_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        no_think: bool,
+    ) -> PyResult<String> {
+        if let Ok(single_prompt) = messages.extract::<String>() {
+            return self.ask(&single_prompt, max_tokens, temperature, top_p, no_think);
+        }
+
+        let raw_msgs: Vec<HashMap<String, String>> = messages.extract().map_err(|_| {
+            PyValueError::new_err(
+                "messages must be a string prompt or a list of {'role', 'content'} dicts",
+            )
+        })?;
+        if raw_msgs.is_empty() {
             return Err(PyValueError::new_err("messages is empty"));
         }
-        let mut chat_msgs = Vec::with_capacity(messages.len());
+
+        let mut chat_msgs = Vec::with_capacity(raw_msgs.len());
         let mut saw_user = false;
-        for m in &messages {
+        for m in &raw_msgs {
             let role = m
                 .get("role")
                 .ok_or_else(|| PyValueError::new_err("message missing 'role'"))?;
@@ -177,18 +248,10 @@ impl VrcEngine {
         if !saw_user {
             return Err(PyValueError::new_err("messages contain no user turn"));
         }
-        let mut prompt = format_chat_prompt(&self.tokenizer, &self.model_name, &chat_msgs, None);
-        if no_think
-            && self.model_name.to_ascii_lowercase().contains("qwen3")
-            && !prompt.ends_with("</think>\n\n")
-        {
-            prompt.push_str("<think>\n\n</think>\n\n");
-        }
-        self.run(&prompt, max_tokens, temperature, 0.9)
-            .map_err(PyRuntimeError::new_err)
+        self.run_chat_messages(&chat_msgs, max_tokens, temperature, top_p, no_think)
     }
 
-    /// Execution metrics of the last generation plus resolved device & MoE telemetry.
+    /// Execution metrics of the last generation plus resolved device & MoE strata telemetry.
     fn get_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let d = PyDict::new(py);
         d.set_item("model", &self.model_name)?;
@@ -259,11 +322,27 @@ impl VrcEngine {
         self.backend.reset_cache();
     }
 
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_value = None, _traceback = None))]
+    fn __exit__(
+        &mut self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.backend.reset_cache();
+        false
+    }
+
     fn __repr__(&self) -> String {
         format!(
-            "VrcEngine(model='{}', device='{}', vocab={}, is_moe={})",
+            "VrcEngine(model='{}', device='{}', ctx={}, vocab={}, is_moe={})",
             self.model_name,
             self.device,
+            self.backend.max_ctx(),
             self.tokenizer.vocab_size(),
             self.backend.is_moe(),
         )
@@ -271,7 +350,32 @@ impl VrcEngine {
 }
 
 impl VrcEngine {
-    fn run(
+    fn run_chat_messages(
+        &mut self,
+        chat_msgs: &[ChatMessage],
+        max_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        no_think: bool,
+    ) -> PyResult<String> {
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err(PyValueError::new_err("temperature must be within [0, 2]"));
+        }
+        if !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+            return Err(PyValueError::new_err("top_p must be within (0, 1]"));
+        }
+        let mut prompt = format_chat_prompt(&self.tokenizer, &self.model_name, chat_msgs, None);
+        if no_think
+            && self.model_name.to_ascii_lowercase().contains("qwen3")
+            && !prompt.ends_with("</think>\n\n")
+        {
+            prompt.push_str("<think>\n\n</think>\n\n");
+        }
+        self.run_generation(&prompt, max_tokens, temperature, top_p)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    fn run_generation(
         &mut self,
         prompt: &str,
         max_tokens: usize,
@@ -326,10 +430,152 @@ impl VrcEngine {
     }
 }
 
+/// Probes live host CPU SIMD ISA and physical Vulkan 1.3 GPUs (dGPU/iGPU) without mock data.
+#[pyfunction]
+fn discover<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let dispatcher = ::versorc_moe::core::hal::simd::SimdKernelDispatcher::detect();
+    d.set_item("cpu_simd", dispatcher.isa_name())?;
+    d.set_item("cpu_arch", format!("{:?}", dispatcher.architecture()))?;
+    let vk_avail =
+        ::versorc_moe::core::hal::vulkan::VulkanMemoryHostImporter::is_vulkan_driver_available();
+    d.set_item("vulkan_available", vk_avail)?;
+
+    let devs_list = PyList::empty(py);
+    for dev in ::versorc_moe::core::hal::vulkan::VulkanMemoryHostImporter::enumerate_devices() {
+        let item = PyDict::new(py);
+        item.set_item("index", dev.device_index)?;
+        item.set_item("name", dev.name)?;
+        item.set_item("vendor", dev.vendor_name)?;
+        item.set_item("device_type", format!("{:?}", dev.device_type))?;
+        item.set_item("subgroup_size", dev.native_subgroup_size)?;
+        item.set_item("external_memory_host", dev.supports_external_memory_host)?;
+        devs_list.append(item)?;
+    }
+    d.set_item("devices", devs_list)?;
+    Ok(d)
+}
+
+/// Returns the curated VersorC model catalog (`granite-1b`, `granite-3b`, `olmoe-7b`, `qwen3-30b`).
+#[pyfunction]
+fn list_models<'py>(py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut out = Vec::with_capacity(::versorc_moe::hub::CURATED_MODELS.len());
+    for m in ::versorc_moe::hub::CURATED_MODELS {
+        let d = PyDict::new(py);
+        d.set_item("alias", m.alias)?;
+        d.set_item("repo_id", m.repo_id)?;
+        d.set_item("filename", m.filename)?;
+        d.set_item("description", m.description)?;
+        d.set_item("hermes_compatible", m.alias != "olmoe-7b")?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// Resolves a curated alias, `hf:<owner>/<repo>/<file>`, or local path into a ready `.vrc` path
+/// (downloading pre-compiled `.vrc` containers from Hugging Face Hub if absent).
+#[pyfunction]
+fn resolve_model(spec: &str) -> PyResult<String> {
+    ::versorc_moe::hub::resolve_or_pull_model(spec, false)
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(PyRuntimeError::new_err)
+}
+
+/// Launches one of the 4 canonical interactive/server modes (`chat`, `tui`, `hermes`, `serve`)
+/// directly from Python using the exact same Rust runtime entry point as `versorc-moe run`.
+#[pyfunction]
+#[pyo3(signature = (model = "granite-3b", mode = "chat", port = 11434, ctx_size = None, no_think = false, server_only = false))]
+fn run(
+    model: &str,
+    mode: &str,
+    port: u16,
+    ctx_size: Option<usize>,
+    no_think: bool,
+    server_only: bool,
+) -> PyResult<()> {
+    let mut args = vec![model.to_string()];
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "chat" => args.push("--chat".to_string()),
+        "tui" => args.push("--tui".to_string()),
+        "hermes" => {
+            args.push("--hermes".to_string());
+            args.push("--port".to_string());
+            args.push(port.to_string());
+            if server_only {
+                args.push("--server-only".to_string());
+            }
+        }
+        "serve" => {
+            args.push("--serve".to_string());
+            args.push("--port".to_string());
+            args.push(port.to_string());
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unsupported mode '{}' (expected 'chat', 'tui', 'hermes', or 'serve')",
+                other
+            )));
+        }
+    }
+    if let Some(ctx) = ctx_size {
+        args.push("--ctx-size".to_string());
+        args.push(ctx.to_string());
+    }
+    if no_think {
+        args.push("--no-think".to_string());
+    }
+    ::versorc_moe::hub::handle_run(&args).map_err(PyRuntimeError::new_err)
+}
+
+/// Launches interactive terminal chat for `model` (curated alias, `hf:` spec, or local `.vrc`/`.gguf`).
+#[pyfunction]
+#[pyo3(signature = (model = "granite-3b", ctx_size = None, no_think = false))]
+fn chat(model: &str, ctx_size: Option<usize>, no_think: bool) -> PyResult<()> {
+    run(model, "chat", 11434, ctx_size, no_think, false)
+}
+
+/// Launches the full-screen 64B DOP-TUI with live Silicon Roofline HUD for `model`.
+#[pyfunction]
+#[pyo3(signature = (model = "granite-3b", ctx_size = None))]
+fn tui(model: &str, ctx_size: Option<usize>) -> PyResult<()> {
+    run(model, "tui", 11434, ctx_size, false, false)
+}
+
+/// Launches a 1-command 64K TurboQuant64 Hermes Agent session (with automatic VRAM release on exit).
+#[pyfunction]
+#[pyo3(signature = (model = "granite-3b", port = 11434, server_only = false))]
+fn hermes(model: &str, port: u16, server_only: bool) -> PyResult<()> {
+    run(model, "hermes", port, None, false, server_only)
+}
+
+/// Starts the headless OpenAI / Anthropic / Ollama HTTP inference server.
+#[pyfunction]
+#[pyo3(signature = (model = "granite-3b", port = 11434, ctx_size = None, hermes = false))]
+fn serve(model: &str, port: u16, ctx_size: Option<usize>, hermes: bool) -> PyResult<()> {
+    if hermes {
+        run(model, "hermes", port, ctx_size, false, true)
+    } else {
+        run(model, "serve", port, ctx_size, false, false)
+    }
+}
+
 #[pymodule]
 fn versorc_moe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VrcEngine>()?;
+    m.add_function(wrap_pyfunction!(discover, m)?)?;
+    m.add_function(wrap_pyfunction!(list_models, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_model, m)?)?;
+    m.add_function(wrap_pyfunction!(run, m)?)?;
+    m.add_function(wrap_pyfunction!(chat, m)?)?;
+    m.add_function(wrap_pyfunction!(tui, m)?)?;
+    m.add_function(wrap_pyfunction!(hermes, m)?)?;
+    m.add_function(wrap_pyfunction!(serve, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("SUPPORTED_DEVICES", vec!["cpu", "igpu", "dgpu", "auto"])?;
+    m.add("SUPPORTED_MODES", vec!["chat", "tui", "hermes", "serve"])?;
+    m.add(
+        "CURATED_MODELS",
+        vec!["granite-1b", "granite-3b", "olmoe-7b", "qwen3-30b"],
+    )?;
     Ok(())
 }

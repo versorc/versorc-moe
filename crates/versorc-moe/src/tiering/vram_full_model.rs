@@ -150,7 +150,7 @@ pub static E8_FP32_MOE_GROUPED_DOWN_GEMM_SPV: &[u8] =
 /// Maximum number of prompt tokens processed in a single Vulkan batched prefill submission.
 pub const MAX_PREFILL_BATCH: usize = 256;
 /// Maximum Split-K partitions for long-context FlashDecoding SDPA.
-pub const MAX_SDPA_SPLITS: usize = 32;
+pub const MAX_SDPA_SPLITS: usize = 64;
 /// Sequence position threshold above which single-token decode dispatches 2-pass Split-K SDPA.
 pub const SDPA_SPLITK_MIN_POS: usize = 256;
 
@@ -919,7 +919,8 @@ impl VramFullModelPipeline {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| format!("create_fence_b: {}", e))?
         };
-        let timestamp_pool = device.create_timestamp_query_pool(4);
+        let timestamp_pool =
+            device.create_timestamp_query_pool((4 + cfg.n_layers * 2).max(16) as u32);
         let dense_weights_bytes = dense_weights_blob.len() as u64;
         let routers_bytes = (routers_blob.len() as u64) * 4;
         let down_bytes: u64 = match cfg.layer_quant_type {
@@ -2101,7 +2102,18 @@ impl VramFullModelPipeline {
 
         let dev = &self.device.device;
         let use_splitk = splitk_override.unwrap_or(pos >= SDPA_SPLITK_MIN_POS) && pos >= 1;
-        let allow_prerecord = self.prerecord_enabled && !self.has_offloaded_experts;
+        static PROFILE_STRATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROFILE_STRATA.get_or_init(|| {
+            std::env::var("VERSORC_STRATA_PROFILE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+        });
+        static PROFILE_STAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let stage_prof = *PROFILE_STAGE.get_or_init(|| {
+            std::env::var("VERSORC_STAGE_PROFILE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+        });
+        let allow_prerecord =
+            self.prerecord_enabled && !self.has_offloaded_experts && !stage_prof;
         let prerecord_slot = ((use_splitk as usize) << 1) | (compute_logits as usize);
         let mut cmd = if allow_prerecord {
             self.cmd_prerecord[prerecord_slot]
@@ -2113,20 +2125,17 @@ impl VramFullModelPipeline {
         } else {
             self.normed_buf
         };
-        static PROFILE_STRATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let prof = *PROFILE_STRATA.get_or_init(|| {
-            std::env::var("VERSORC_STRATA_PROFILE")
-                .is_ok_and(|v| !v.is_empty() && v != "0")
-        });
         let silicon_prof = self
             .silicon_profiling
             .load(std::sync::atomic::Ordering::Relaxed);
-        let record_ts = silicon_prof && self.timestamp_pool.is_some();
-        let t_tok_start = if prof || silicon_prof {
+        let record_ts = (silicon_prof || stage_prof) && self.timestamp_pool.is_some();
+        let t_tok_start = if prof || silicon_prof || stage_prof {
             Some(std::time::Instant::now())
         } else {
             None
         };
+        let mut prof_sdpa_hw_ns = 0u64;
+        let mut sdpa_batch_start = 0usize;
         let mut prof_gpu_pre_ns = 0u64;
         let mut prof_gpu_pre_hw_ns = 0u64;
         let mut prof_dgpu_shader_ns = 0u64;
@@ -2181,7 +2190,12 @@ impl VramFullModelPipeline {
 
             if record_ts {
                 if let Some(pool) = self.timestamp_pool {
-                    dev.cmd_reset_query_pool(cmd, pool, 0, 2);
+                    let reset_cnt = if stage_prof {
+                        (4 + self.cfg.n_layers * 2) as u32
+                    } else {
+                        2
+                    };
+                    dev.cmd_reset_query_pool(cmd, pool, 0, reset_cnt);
                     dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
                 }
             }
@@ -2683,9 +2697,28 @@ impl VramFullModelPipeline {
                 // 6. FlashAttention SDPA: q_buf, kv_buffer -> ctx_buf (or fused -> ctx_rot_buf for Clifford3)
                 // Automatically uses 2-pass Split-K FlashDecoding for long contexts (pos >= 256)
                 // to saturate all GPU SMs and GDDR6 memory bandwidth.
+                if stage_prof {
+                    if let Some(pool) = self.timestamp_pool {
+                        dev.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            pool,
+                            (4 + l * 2) as u32,
+                        );
+                    }
+                }
                 let did_fuse_ctx_fwht = if use_splitk {
                     let num_splits = if allow_prerecord {
-                        8u32.min(MAX_SDPA_SPLITS as u32)
+                        let target = if self.cfg.max_seq_len >= 8192 {
+                            if self.cfg.kv_cache_mode == KvCacheMode::TurboQuant {
+                                64u32
+                            } else {
+                                32u32
+                            }
+                        } else {
+                            8u32
+                        };
+                        target.min(MAX_SDPA_SPLITS as u32)
                     } else {
                         ((pos + 1) / 128).clamp(2, MAX_SDPA_SPLITS) as u32
                     };
@@ -2719,7 +2752,14 @@ impl VramFullModelPipeline {
                         0,
                         bytemuck::bytes_of(&pc_sdpa),
                     );
-                    dev.cmd_dispatch(cmd, nh as u32, num_splits, 1);
+                    let splitk_wg_x = if self.cfg.kv_cache_mode == KvCacheMode::TurboQuant {
+                        let heads_per_kv = (nh / nkv.max(1)).max(1);
+                        let q_groups = heads_per_kv.div_ceil(8);
+                        (nkv * q_groups) as u32
+                    } else {
+                        nh as u32
+                    };
+                    dev.cmd_dispatch(cmd, splitk_wg_x, num_splits, 1);
 
                     dev.cmd_pipeline_barrier(
                         cmd,
@@ -2865,6 +2905,16 @@ impl VramFullModelPipeline {
                     &[],
                     &[],
                 );
+                if stage_prof {
+                    if let Some(pool) = self.timestamp_pool {
+                        dev.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            pool,
+                            (4 + l * 2 + 1) as u32,
+                        );
+                    }
+                }
 
                 if self.cfg.is_clifford3 && !did_fuse_ctx_fwht {
                     if block_q <= 2048 {
@@ -3160,7 +3210,7 @@ impl VramFullModelPipeline {
                     }
                     dev.end_command_buffer(cmd)
                         .map_err(|e| format!("end_command_buffer (partial attn): {}", e))?;
-                    let t_pre = if prof || silicon_prof {
+                    let t_pre = if prof || silicon_prof || stage_prof {
                         Some(std::time::Instant::now())
                     } else {
                         None
@@ -3174,6 +3224,14 @@ impl VramFullModelPipeline {
                             let hw_ns = self.device.read_timestamp_delta_ns(pool, 0);
                             prof_dgpu_shader_ns += hw_ns;
                             prof_gpu_pre_hw_ns += hw_ns;
+                            if stage_prof {
+                                for k in sdpa_batch_start..=l {
+                                    prof_sdpa_hw_ns += self
+                                        .device
+                                        .read_timestamp_delta_ns(pool, (4 + k * 2) as u32);
+                                }
+                                sdpa_batch_start = l + 1;
+                            }
                         }
                     }
 
@@ -3455,7 +3513,7 @@ impl VramFullModelPipeline {
                         self.device.submit_async(cmd, self.fence_b)?;
                     }
 
-                    let t_hc = if prof || silicon_prof {
+                    let t_hc = if prof || silicon_prof || stage_prof {
                         Some(std::time::Instant::now())
                     } else {
                         None
@@ -3483,7 +3541,7 @@ impl VramFullModelPipeline {
                     }
 
                     if run_gpu_moe {
-                        let t_wb = if prof || silicon_prof {
+                        let t_wb = if prof || silicon_prof || stage_prof {
                             Some(std::time::Instant::now())
                         } else {
                             None
@@ -3755,7 +3813,7 @@ impl VramFullModelPipeline {
             } // end if needs_record
 
             // Single submit + single fence wait for the entire forward pass under `queue_lock`.
-            let t_tail = if prof || silicon_prof {
+            let t_tail = if prof || silicon_prof || stage_prof {
                 Some(std::time::Instant::now())
             } else {
                 None
@@ -3767,6 +3825,13 @@ impl VramFullModelPipeline {
                 if let Some(pool) = self.timestamp_pool {
                     tail_dgpu_hw_ns = self.device.read_timestamp_delta_ns(pool, 0);
                     prof_dgpu_shader_ns += tail_dgpu_hw_ns;
+                    if stage_prof {
+                        for k in sdpa_batch_start..self.cfg.n_layers {
+                            prof_sdpa_hw_ns += self
+                                .device
+                                .read_timestamp_delta_ns(pool, (4 + k * 2) as u32);
+                        }
+                    }
                 }
             }
             if silicon_prof {
@@ -3822,6 +3887,38 @@ impl VramFullModelPipeline {
                         tail_submit_wait_ns,
                         tail_dgpu_hw_ns,
                     });
+                }
+            }
+            if stage_prof {
+                if let Some(t_all) = t_tok_start {
+                    let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+                    let dgpu_hw_ms = prof_dgpu_shader_ns as f64 * 1e-6;
+                    let sdpa_hw_ms = prof_sdpa_hw_ns as f64 * 1e-6;
+                    let hot_moe_hw_ms = prof_dgpu_hot_moe_hw_ns as f64 * 1e-6;
+                    let tail_hw_ms = tail_dgpu_hw_ns as f64 * 1e-6;
+                    let dense_other_hw_ms = (dgpu_hw_ms - sdpa_hw_ms - hot_moe_hw_ms - tail_hw_ms).max(0.0);
+                    let pre_wall_ms = prof_gpu_pre_ns as f64 * 1e-6;
+                    let pre_hw_ms = prof_gpu_pre_hw_ns as f64 * 1e-6;
+                    let host_cold_ms = prof_host_cold_ns as f64 * 1e-6;
+                    let ov_wait_ms = prof_gpu_overlap_wait_ns as f64 * 1e-6;
+                    let pcie_rec_ms = (total_ms - pre_hw_ms - host_cold_ms - ov_wait_ms - tail_hw_ms).max(0.0);
+                    if pos % 8 == 7 || pos < 4 {
+                        eprintln!(
+                            "[STAGE_DECODE pos={:5}] total={:6.2}ms | dgpu_hw={:5.2}ms (SDPA={:5.2}ms [{:4.1}%], dense_other={:5.2}ms, hot_moe={:4.2}ms, tail={:4.2}ms) | pre_wall={:5.2}ms | host_cold={:5.2}ms | ov_wait={:4.2}ms | sync_rec_ovh={:5.2}ms",
+                            pos,
+                            total_ms,
+                            dgpu_hw_ms,
+                            sdpa_hw_ms,
+                            100.0 * sdpa_hw_ms / total_ms.max(1e-6),
+                            dense_other_hw_ms,
+                            hot_moe_hw_ms,
+                            tail_hw_ms,
+                            pre_wall_ms,
+                            host_cold_ms,
+                            ov_wait_ms,
+                            pcie_rec_ms,
+                        );
+                    }
                 }
             }
             if prof {
@@ -3960,6 +4057,24 @@ impl VramFullModelPipeline {
         let compute_barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+        static PROFILE_STAGE_PF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let stage_prof = *PROFILE_STAGE_PF.get_or_init(|| {
+            std::env::var("VERSORC_STAGE_PROFILE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+        });
+        let record_ts = stage_prof && self.timestamp_pool.is_some();
+        let t_chunk_start = if stage_prof {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut pf_dgpu_pre_hw_ns = 0u64;
+        let mut pf_dgpu_pre_wall_ns = 0u64;
+        let mut pf_sdpa_hw_ns = 0u64;
+        let mut pf_dgpu_moe_hw_ns = 0u64;
+        let mut pf_host_cold_ns = 0u64;
+        let mut pf_ov_wait_ns = 0u64;
+        let mut pf_sdpa_batch_start = 0usize;
 
         unsafe {
             dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -3969,6 +4084,13 @@ impl VramFullModelPipeline {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             dev.begin_command_buffer(cmd, &begin)
                 .map_err(|e| format!("begin_command_buffer: {}", e))?;
+
+            if record_ts {
+                if let Some(pool) = self.timestamp_pool {
+                    dev.cmd_reset_query_pool(cmd, pool, 0, (4 + self.cfg.n_layers * 2) as u32);
+                    dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 0);
+                }
+            }
 
             let host_in_barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)
@@ -4491,6 +4613,16 @@ impl VramFullModelPipeline {
                 );
 
                 // 6. Batched Causal FlashAttention SDPA: each tok_idx attends to 0..=(start_pos + tok_idx)
+                if record_ts {
+                    if let Some(pool) = self.timestamp_pool {
+                        dev.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            pool,
+                            (4 + l * 2) as u32,
+                        );
+                    }
+                }
                 if use_tiled_prefill_sdpa {
                     // FlashAttention-2 Q-tiled prefill (Br=16, Bc=32): 16x less KV VRAM bandwidth!
                     dev.cmd_bind_pipeline(
@@ -4734,6 +4866,17 @@ impl VramFullModelPipeline {
                     }
                 }
 
+                if record_ts {
+                    if let Some(pool) = self.timestamp_pool {
+                        dev.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            pool,
+                            (4 + l * 2 + 1) as u32,
+                        );
+                    }
+                }
+
                 // 7. Batched Output Projection O + Residual Add via tiled GEMM (TILE_M = 8)
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, dense_gemm_pipe);
                 dev.cmd_bind_descriptor_sets(
@@ -4945,10 +5088,39 @@ impl VramFullModelPipeline {
                         &[],
                         &[],
                     );
+                    if record_ts {
+                        if let Some(pool) = self.timestamp_pool {
+                            dev.cmd_write_timestamp(
+                                cmd,
+                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                pool,
+                                1,
+                            );
+                        }
+                    }
                     dev.end_command_buffer(cmd)
                         .map_err(|e| format!("end_command_buffer (prefill partial attn): {}", e))?;
+                    let t_pre = if stage_prof {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
                     self.device
                         .submit_and_wait(cmd, self.fence, 30_000_000_000)?;
+                    if let Some(t0) = t_pre {
+                        pf_dgpu_pre_wall_ns += t0.elapsed().as_nanos() as u64;
+                    }
+                    if record_ts {
+                        if let Some(pool) = self.timestamp_pool {
+                            pf_dgpu_pre_hw_ns += self.device.read_timestamp_delta_ns(pool, 0);
+                            for k in pf_sdpa_batch_start..=l {
+                                pf_sdpa_hw_ns += self
+                                    .device
+                                    .read_timestamp_delta_ns(pool, (4 + k * 2) as u32);
+                            }
+                            pf_sdpa_batch_start = l + 1;
+                        }
+                    }
 
                     let mut vram_hits = 0usize;
                     let total_pairs = batch_size * top_k;
@@ -4973,6 +5145,17 @@ impl VramFullModelPipeline {
                             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                         dev.begin_command_buffer(cmd, &begin_b)
                             .map_err(|e| format!("begin_command_buffer_b (prefill): {}", e))?;
+                        if record_ts {
+                            if let Some(pool) = self.timestamp_pool {
+                                dev.cmd_reset_query_pool(cmd, pool, 2, 2);
+                                dev.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                                    pool,
+                                    2,
+                                );
+                            }
+                        }
                         if use_grouped_moe && n_cold_pairs > 0 {
                             let down_fill_bytes = ((batch_size * top_k * d * 4) as u64)
                                 .min(self.moe_down_out_buf.size);
@@ -5318,12 +5501,27 @@ impl VramFullModelPipeline {
 
                 if is_partial_layer {
                     if run_gpu_moe {
+                        if record_ts {
+                            if let Some(pool) = self.timestamp_pool {
+                                dev.cmd_write_timestamp(
+                                    cmd,
+                                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                                    pool,
+                                    3,
+                                );
+                            }
+                        }
                         dev.end_command_buffer(cmd)
                             .map_err(|e| format!("end_command_buffer_b (prefill): {}", e))?;
                         self.device.submit_async(cmd, self.fence_b)?;
                     }
 
                     if n_cold_pairs > 0 {
+                        let t_hc = if stage_prof {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
                         let norm_floats = batch_size * (gemv_d_cols as usize);
                         let ae_bytes_len = batch_size * top_k * 16;
                         if let (Some(norm_bytes), Some(ae_bytes), Some(add_bytes)) = (
@@ -5342,10 +5540,26 @@ impl VramFullModelPipeline {
                             add_mut.fill(0.0);
                             eval_cold_batch(l, batch_size, norm_slice, ae_slice, add_mut);
                         }
+                        if let Some(t0) = t_hc {
+                            pf_host_cold_ns += t0.elapsed().as_nanos() as u64;
+                        }
                     }
 
                     if run_gpu_moe {
+                        let t_wb = if stage_prof {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        };
                         self.device.wait_fence(self.fence_b, 30_000_000_000)?;
+                        if let Some(t0) = t_wb {
+                            pf_ov_wait_ns += t0.elapsed().as_nanos() as u64;
+                        }
+                        if record_ts {
+                            if let Some(pool) = self.timestamp_pool {
+                                pf_dgpu_moe_hw_ns += self.device.read_timestamp_delta_ns(pool, 2);
+                            }
+                        }
                     }
 
                     cmd = self.command_buffer;
@@ -5355,6 +5569,17 @@ impl VramFullModelPipeline {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                     dev.begin_command_buffer(cmd, &begin_next)
                         .map_err(|e| format!("begin_command_buffer (prefill post-partial): {}", e))?;
+                    if record_ts {
+                        if let Some(pool) = self.timestamp_pool {
+                            dev.cmd_reset_query_pool(cmd, pool, 0, 2);
+                            dev.cmd_write_timestamp(
+                                cmd,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                pool,
+                                0,
+                            );
+                        }
+                    }
 
                     if n_cold_pairs > 0 {
                         dev.cmd_pipeline_barrier(
@@ -5407,10 +5632,63 @@ impl VramFullModelPipeline {
                 }
             }
 
+            if record_ts {
+                if let Some(pool) = self.timestamp_pool {
+                    dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 1);
+                }
+            }
             dev.end_command_buffer(cmd)
                 .map_err(|e| format!("end_command_buffer: {}", e))?;
 
+            let t_end_sub = if stage_prof {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             self.device.submit_and_wait(cmd, self.fence, 30_000_000_000)?;
+            if let Some(t0) = t_end_sub {
+                pf_dgpu_pre_wall_ns += t0.elapsed().as_nanos() as u64;
+            }
+            if record_ts {
+                if let Some(pool) = self.timestamp_pool {
+                    pf_dgpu_pre_hw_ns += self.device.read_timestamp_delta_ns(pool, 0);
+                    for k in pf_sdpa_batch_start..self.cfg.n_layers {
+                        pf_sdpa_hw_ns += self
+                            .device
+                            .read_timestamp_delta_ns(pool, (4 + k * 2) as u32);
+                    }
+                }
+            }
+            if stage_prof {
+                if let Some(t0) = t_chunk_start {
+                    let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let pre_hw = pf_dgpu_pre_hw_ns as f64 * 1e-6;
+                    let pre_wall = pf_dgpu_pre_wall_ns as f64 * 1e-6;
+                    let sdpa_hw = pf_sdpa_hw_ns as f64 * 1e-6;
+                    let moe_hw = pf_dgpu_moe_hw_ns as f64 * 1e-6;
+                    let cold_ms = pf_host_cold_ns as f64 * 1e-6;
+                    let ov_ms = pf_ov_wait_ns as f64 * 1e-6;
+                    let dense_other = (pre_hw - sdpa_hw).max(0.0);
+                    let tok_s = (batch_size as f64) / (total_ms * 1e-3).max(1e-6);
+                    if start_pos == 0 || start_pos % 2048 < batch_size || batch_size < MAX_PREFILL_BATCH {
+                        eprintln!(
+                            "[STAGE_PREFILL pos={:5}+{:2}] total={:6.1}ms ({:5.1} t/s) | dgpu_pre_hw={:6.1}ms (SDPA_PF={:6.1}ms [{:4.1}%], dense={:5.1}ms) | dgpu_moe_hw={:5.1}ms | host_cold={:6.1}ms | ov_wait={:4.1}ms | pre_wall={:6.1}ms",
+                            start_pos,
+                            batch_size,
+                            total_ms,
+                            tok_s,
+                            pre_hw,
+                            sdpa_hw,
+                            100.0 * sdpa_hw / total_ms.max(1e-6),
+                            dense_other,
+                            moe_hw,
+                            cold_ms,
+                            ov_ms,
+                            pre_wall,
+                        );
+                    }
+                }
+            }
         }
 
         Ok(())

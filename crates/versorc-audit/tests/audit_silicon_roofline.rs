@@ -27,6 +27,7 @@ fn test_audit_25_silicon_roofline_invariants() {
         vrc_path: path,
         tokens: 128,
         ctx_size: 4096,
+        prompt_tokens: 0,
         run_contention: false,
         dgpu_peak_gbs_override: None,
         uma_peak_gbs_override: None,

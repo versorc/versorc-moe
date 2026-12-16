@@ -52,7 +52,7 @@ shared float s_m[4];
 shared float s_d[4];
 shared vec4 s_acc[4][32]; // (acc0_a, acc0_b, acc1_a, acc1_b)
 
-const float LM_C[4] = float[4](0.2450942, 0.7560070, 1.3439820, 2.1519670);
+const float LOG2E = 1.4426950408889634;
 
 float rademacher64(uint i) {
     uint h = (i * 0x9E3779B1u) ^ 0x56455253u;
@@ -110,14 +110,18 @@ void decode_tq64_lane(uint blk_base, uint lane, out float out_a, out float out_b
     uint rs_lo = kv_u32[blk_base + 7u];
     uint rs_hi = kv_u32[blk_base + 8u];
 
-    uint mag0 = (((b1_lo >> lane) & 1u) << 1u) | ((b0_lo >> lane) & 1u);
-    float u0 = (((sg_lo >> lane) & 1u) != 0u) ? -LM_C[mag0] : LM_C[mag0];
-    float r0 = (((rs_lo >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    bool lo0 = ((b0_lo >> lane) & 1u) != 0u;
+    bool lo1 = ((b1_lo >> lane) & 1u) != 0u;
+    float c0 = lo1 ? (lo0 ? 2.1519670 : 1.3439820) : (lo0 ? 0.7560070 : 0.2450942);
+    float u0 = uintBitsToFloat(floatBitsToUint(c0) ^ (((sg_lo >> lane) & 1u) << 31u));
+    float r0 = uintBitsToFloat(0x3F800000u ^ ((((rs_lo >> lane) & 1u) ^ 1u) << 31u));
     out_a = u0 * sc.x + r0 * sc.y;
 
-    uint mag1 = (((b1_hi >> lane) & 1u) << 1u) | ((b0_hi >> lane) & 1u);
-    float u1 = (((sg_hi >> lane) & 1u) != 0u) ? -LM_C[mag1] : LM_C[mag1];
-    float r1 = (((rs_hi >> lane) & 1u) != 0u) ? 1.0 : -1.0;
+    bool hi0 = ((b0_hi >> lane) & 1u) != 0u;
+    bool hi1 = ((b1_hi >> lane) & 1u) != 0u;
+    float c1 = hi1 ? (hi0 ? 2.1519670 : 1.3439820) : (hi0 ? 0.7560070 : 0.2450942);
+    float u1 = uintBitsToFloat(floatBitsToUint(c1) ^ (((sg_hi >> lane) & 1u) << 31u));
+    float r1 = uintBitsToFloat(0x3F800000u ^ ((((rs_hi >> lane) & 1u) ^ 1u) << 31u));
     out_b = u1 * sc.x + r1 * sc.y;
 }
 
@@ -142,16 +146,17 @@ void main() {
     uint kv_head_idx = (heads_per_kv > 0u) ? (head_idx / heads_per_kv) : (head_idx % pc.nkv);
     uint kvh_u32_offset = kv_head_idx * hd_blocks * 9u;
 
-    // Load & rotate Q once in registers (scaled by pc.scale)
-    float q0_a = q_f32[q_f32_base + lane] * pc.scale;
-    float q0_b = q_f32[q_f32_base + 32u + lane] * pc.scale;
+    // Load & rotate Q once in registers (scaled by pc.scale * LOG2E for hardware exp2)
+    float q_scale_log2 = pc.scale * LOG2E;
+    float q0_a = q_f32[q_f32_base + lane] * q_scale_log2;
+    float q0_b = q_f32[q_f32_base + 32u + lane] * q_scale_log2;
     fwht64_fwd(q0_a, q0_b, lane);
 
     float q1_a = 0.0;
     float q1_b = 0.0;
     if (hd_blocks == 2u) {
-        q1_a = q_f32[q_f32_base + 64u + lane] * pc.scale;
-        q1_b = q_f32[q_f32_base + 96u + lane] * pc.scale;
+        q1_a = q_f32[q_f32_base + 64u + lane] * q_scale_log2;
+        q1_b = q_f32[q_f32_base + 96u + lane] * q_scale_log2;
         fwht64_fwd(q1_a, q1_b, lane);
     }
 
@@ -177,8 +182,8 @@ void main() {
 
         float m_prev = m;
         m = max(m_prev, st);
-        float scale_prev = exp(m_prev - m);
-        float w = exp(st - m);
+        float scale_prev = exp2(m_prev - m);
+        float w = exp2(st - m);
         d = d * scale_prev + w;
 
         uint v_t = v_layer_base + t * kv_u32_dim;
@@ -210,7 +215,7 @@ void main() {
         vec4 acc_global = vec4(0.0);
         for (uint w = 0u; w < 4u; w++) {
             if (s_d[w] > 0.0) {
-                float factor = exp(s_m[w] - m_global);
+                float factor = exp2(s_m[w] - m_global);
                 d_global += s_d[w] * factor;
                 acc_global += s_acc[w][lane] * factor;
             }

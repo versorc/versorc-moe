@@ -4,14 +4,14 @@ build-backend = "maturin"
 
 [project]
 name = "versorc-moe"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native PyO3 bindings for the VersorC MoE multi-tier Vulkan 1.3 inference engine."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
 keywords = ["moe", "llm", "inference", "vulkan", "clifford", "e8", "rust"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
@@ -19,6 +19,12 @@ classifiers = [
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+
+[project.urls]
+Homepage = "https://github.com/versorc/versorc-moe"
+Repository = "https://github.com/versorc/versorc-moe"
+Issues = "https://github.com/versorc/versorc-moe/issues"
+Models = "https://huggingface.co/VersorC"
 
 [tool.maturin]
 manifest-path = "Cargo.toml"

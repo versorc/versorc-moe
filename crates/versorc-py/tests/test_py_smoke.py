@@ -1,13 +1,12 @@
 """Deterministic smoke check for the compiled `versorc_moe` PyO3 extension.
 
-Requires NO local GGUF/VRC model weights: verifies symbol export, module
-attributes, and strict exception contracts (`FileNotFoundError`, `ValueError`,
-`RuntimeError`) on invalid inputs.
+Requires NO local GGUF/VRC model weights: verifies symbol exports, version
+alignment, curated catalog, real hardware discovery, and strict exception
+contracts (`FileNotFoundError`, `ValueError`, `RuntimeError`) on invalid inputs.
 """
 
 import importlib.machinery
 import importlib.util
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,13 +46,49 @@ versorc_moe = _load_versorc_moe()
 
 
 class VersorCMoePySmokeTest(unittest.TestCase):
-    def test_module_metadata_and_devices(self) -> None:
-        self.assertIsInstance(versorc_moe.__version__, str)
-        self.assertTrue(len(versorc_moe.__version__) > 0)
+    def test_module_metadata_and_exports(self) -> None:
+        self.assertEqual(versorc_moe.__version__, "0.1.1")
         self.assertEqual(
             list(versorc_moe.SUPPORTED_DEVICES), ["cpu", "igpu", "dgpu", "auto"]
         )
-        self.assertTrue(hasattr(versorc_moe, "VrcEngine"))
+        self.assertEqual(
+            list(versorc_moe.SUPPORTED_MODES), ["chat", "tui", "hermes", "serve"]
+        )
+        self.assertEqual(
+            list(versorc_moe.CURATED_MODELS),
+            ["granite-1b", "granite-3b", "olmoe-7b", "qwen3-30b"],
+        )
+        for fn in (
+            "VrcEngine",
+            "discover",
+            "list_models",
+            "resolve_model",
+            "run",
+            "chat",
+            "tui",
+            "hermes",
+            "serve",
+        ):
+            self.assertTrue(hasattr(versorc_moe, fn), f"missing export: {fn}")
+
+    def test_list_models_and_discover_real_hardware(self) -> None:
+        models = versorc_moe.list_models()
+        self.assertEqual(len(models), 4)
+        aliases = [m["alias"] for m in models]
+        self.assertEqual(aliases, ["granite-1b", "granite-3b", "olmoe-7b", "qwen3-30b"])
+        by_alias = {m["alias"]: m for m in models}
+        self.assertTrue(by_alias["qwen3-30b"]["hermes_compatible"])
+        self.assertTrue(by_alias["granite-3b"]["hermes_compatible"])
+        self.assertFalse(by_alias["olmoe-7b"]["hermes_compatible"])
+
+        hw = versorc_moe.discover()
+        self.assertIsInstance(hw["cpu_simd"], str)
+        self.assertIsInstance(hw["vulkan_available"], bool)
+        self.assertIsInstance(hw["devices"], list)
+
+    def test_run_rejects_invalid_mode(self) -> None:
+        with self.assertRaises(ValueError):
+            versorc_moe.run("granite-3b", mode="invalid-mode")
 
     def test_missing_model_raises_file_not_found(self) -> None:
         with self.assertRaises(FileNotFoundError):

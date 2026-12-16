@@ -1461,6 +1461,41 @@ impl VramHotExpertArena {
         })
     }
 
+    /// Allocates a zero-copy `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` GTT arena
+    /// directly accessible by integrated GPU compute shaders without exhausting the
+    /// primary `DEVICE_LOCAL` UMA heap (ideal for mixed-codec overflow strata such as
+    /// `Clifford4-DP4A` layers overflowing VRAM while `E8-DP4A` occupies primary UMA).
+    pub fn new_host_visible_gtt(
+        device: Arc<GpuDeviceContext>,
+        total_slots: usize,
+        slot_size_bytes: usize,
+    ) -> Result<Self, String> {
+        let actual_cap = (total_slots * slot_size_bytes).max(256);
+        let (buffer, memory, mapped_ptr) =
+            device.allocate_host_visible_staging_buffer(actual_cap as u64)?;
+        if mapped_ptr.is_none() {
+            return Err("Failed to map host-visible GTT arena".to_string());
+        }
+        Ok(Self {
+            buffer,
+            memory,
+            mapped_ptr,
+            staging_buf: None,
+            staging_mem: None,
+            staging_ptr: None,
+            transfer_pool: None,
+            transfer_cmd: None,
+            transfer_fence: None,
+            transfer_lock: parking_lot::Mutex::new(()),
+            device,
+            capacity_bytes: actual_cap,
+            slot_size_bytes,
+            total_slots,
+            tier_a_slots: total_slots,
+            tier_b_slot_size_bytes: slot_size_bytes,
+        })
+    }
+
     /// Exact byte offset of `slot_idx` inside `self.buffer`.
     #[inline]
     pub fn slot_byte_offset(&self, slot_idx: usize) -> usize {

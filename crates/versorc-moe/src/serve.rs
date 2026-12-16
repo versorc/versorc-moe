@@ -2536,6 +2536,28 @@ pub fn load_configured_backend_with_dram_and_ctx(
     ))
 }
 
+/// Reads the 128-byte `VRC6` autonomous header without mapping weights and returns
+/// the model's native `rope_freq_base` (`rope_theta`), if present.
+pub fn probe_vrc_rope_freq_base(path: &std::path::Path) -> Option<f32> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 128];
+    f.read_exact(&mut buf).ok()?;
+    if &buf[0..4] != b"VRC6" {
+        return None;
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+    if version != 6 {
+        return None;
+    }
+    let rope_theta = f32::from_le_bytes(buf[104..108].try_into().ok()?);
+    if rope_theta.is_finite() && rope_theta > 0.0 {
+        Some(rope_theta)
+    } else {
+        None
+    }
+}
+
 pub fn handle_serve(args: &[String]) -> Result<(), String> {
     let host = args
         .iter()
@@ -2571,6 +2593,7 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .map(|s| s.as_str());
 
     let agent_preset = args.iter().any(|a| a == "--hermes" || a == "--agent");
+    let force_long_ctx = args.iter().any(|a| a == "--force");
 
     let explicit_ctx: Option<usize> = args
         .iter()
@@ -2585,6 +2608,27 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok());
 
     let ctx_size: usize = explicit_ctx.unwrap_or(if agent_preset { 65_536 } else { 4096 });
+
+    // Guard 4K-native RoPE models (`rope_theta <= 10,000`, e.g. OLMoE-1B-7B) against silent
+    // extrapolation collapse when launched in 64K `--hermes` mode.
+    if agent_preset && ctx_size > 4096 && !force_long_ctx {
+        if let Ok((vrc_p, _)) = crate::resolver::ModelResolver::resolve_vrc_and_gguf(model_path) {
+            if let Some(rope_theta) = probe_vrc_rope_freq_base(&vrc_p) {
+                if rope_theta > 0.0 && rope_theta <= 10_000.5 {
+                    let stem = vrc_p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("model");
+                    return Err(format!(
+                        "Model '{}' has native RoPE theta={:.0} (4,096-token training window) and cannot coherently run {}-token Hermes agentic sessions (exceeding 4,096 tokens causes RoPE attention collapse).\n\
+                         Recommended 64K Hermes models: `versorc-moe run granite-3b --hermes` or `versorc-moe run qwen3-30b --hermes`.\n\
+                         Use '{}' with `--chat` or `--tui` (4K context), or pass `--force` to override.",
+                        stem, rope_theta, ctx_size, stem
+                    ));
+                }
+            }
+        }
+    }
 
     let explicit_kv = args
         .iter()
@@ -3462,7 +3506,7 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
         let resp_json = json!({
             "status": "ok",
             "service": "versorc-moe",
-            "version": "0.0.1",
+            "version": env!("CARGO_PKG_VERSION"),
             "active_model": state.model_name,
             "architecture": "pure-rust-moe"
         });
@@ -3473,7 +3517,7 @@ pub fn handle_connection(mut stream: TcpStream, state: Arc<ServerState>) {
     // Ollama daemon version check (Continue.dev & Ollama SDK)
     if (method == "GET" || is_head) && clean_path == "/api/version" {
         let resp_json = json!({
-            "version": "0.0.1"
+            "version": env!("CARGO_PKG_VERSION")
         });
         send_json_response(&mut stream, 200, &resp_json, is_head);
         return;

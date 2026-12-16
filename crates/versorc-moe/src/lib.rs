@@ -26,6 +26,8 @@ pub mod serve;
 pub mod sys;
 pub mod tiering;
 
+pub use crate::hub::resolve_or_pull_model as resolve_model;
+
 pub fn print_banner() {
     println!("\x1b[38;2;0;225;255m╔══════════════════════════════════════════════════════════════════════════════╗\x1b[0m");
     println!(
@@ -39,10 +41,13 @@ pub fn print_usage() {
     print_banner();
     println!("Usage: versorc-moe <subcommand> [options]");
     println!("       versorc-moe <subcommand> --help | versorc-moe help <subcommand>\n");
-    println!("Core Workflow:");
-    println!("  run        One-command launch: resolves, pulls pre-compiled .vrc (or GGUF) from Hugging Face, and runs");
-    println!("             <model|alias|hf:owner/repo/file>  Local path, alias (granite-1b, granite-3b, olmoe-7b, qwen3-30b), or HF spec");
-    println!("             --chat (default) | --tui | --serve     Launch mode (forwards extra flags like --no-think, -p 11434)\n");
+    println!("Core 4-Mode Workflow (auto-resolves local models or pulls .vrc from Hugging Face):");
+    println!("  run        <model|alias|hf:owner/repo/file> [--chat | --tui | --hermes | --serve]");
+    println!("             Aliases: granite-1b | granite-3b | olmoe-7b | qwen3-30b  (or direct: `versorc-moe granite-3b --tui`)");
+    println!("             --chat (default)            Interactive terminal chat REPL");
+    println!("             --tui                       Full-screen 64B DOP-TUI + live Silicon Roofline HUD");
+    println!("             --hermes [--server-only]    1-command 64K TurboQuant64 server + Hermes launch + auto VRAM cleanup");
+    println!("             --serve [-p 11434]          Headless OpenAI, Anthropic & Ollama HTTP server\n");
     println!("  pull       Download a GGUF from Hugging Face Hub (with resume) and crystallize to .vrc v6");
     println!("             <alias|hf:owner/repo/file.gguf|https://...>  Target model (--list to show curated aliases)");
     println!("             --no-compile                Download only without compiling to .vrc");
@@ -109,31 +114,34 @@ pub fn print_usage() {
     println!("  worker     Remote P2P worker daemon (requires external distributed transport build)");
     println!("  version    Print CLI and C-ABI bridge version\n");
     println!("Examples:");
+    println!("  versorc-moe run granite-3b");
+    println!("  versorc-moe run granite-3b --tui");
+    println!("  versorc-moe run qwen3-30b  --hermes");
+    println!("  versorc-moe run qwen3-30b  --serve --port 11434");
+    println!("  versorc-moe run olmoe-7b   --chat");
     println!("  versorc-moe discover");
-    println!("  versorc-moe run granite-3b --hermes --launch");
-    println!("  versorc-moe run qwen3-30b --hermes --launch");
-    println!("  versorc-moe run qwen3-30b --no-think");
-    println!("  versorc-moe pull hf:unsloth/Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf --prune-gguf");
     println!("  versorc-moe compile model.gguf");
-    println!("  versorc-moe serve model.vrc --port 11434");
     println!("  versorc-moe harness verify --port 11434");
 }
 
 fn print_subcommand_help(subcmd: &str) -> bool {
     match subcmd {
         "run" => {
-            println!("Usage: versorc-moe run <model|alias|hf:owner/repo/file.gguf> [--chat | --tui | --serve | --hermes] [options]\n");
+            println!("Usage: versorc-moe run <model|alias|hf:owner/repo/file> [--chat | --tui | --hermes | --serve] [options]\n");
             println!("One-command launcher: resolves local .vrc/.gguf models, pulls missing models from");
-            println!("Hugging Face Hub, auto-crystallizes GGUF -> .vrc v6 with hardware-aware Mixed Strata");
-            println!("defaults, and immediately launches interactive chat, TUI, or HTTP server.\n");
-            println!("Curated aliases: granite-1b | granite-3b | olmoe-7b | qwen3-30b  (see 'versorc-moe pull --list')\n");
+            println!("Hugging Face Hub, auto-crystallizes GGUF -> .vrc v6, and launches one of 4 modes:\n");
+            println!("  --chat (default)            Interactive terminal REPL");
+            println!("  --tui                       Full-screen DOP-TUI with live Silicon Roofline HUD");
+            println!("  --hermes [--server-only]    64K TurboQuant64 server + auto-configured Hermes launch + auto VRAM cleanup");
+            println!("  --serve [-p 11434]          Headless OpenAI / Anthropic / Ollama HTTP server\n");
+            println!("Curated aliases: granite-1b | granite-3b | olmoe-7b (4K Chat/TUI) | qwen3-30b  (see 'versorc-moe pull --list')\n");
             println!("Examples:");
             println!("  versorc-moe run granite-3b");
-            println!("  versorc-moe run granite-3b --hermes --launch   # 1-command 64K Hermes session + auto VRAM cleanup");
-            println!("  versorc-moe run qwen3-30b --hermes --launch    # 30.5B MoE 64K Hermes session + auto VRAM cleanup");
-            println!("  versorc-moe run qwen3-30b --no-think");
-            println!("  versorc-moe run olmoe-7b --tui");
-            println!("  versorc-moe run qwen3-30b --serve --port 11434");
+            println!("  versorc-moe run granite-3b --tui");
+            println!("  versorc-moe run granite-3b --hermes");
+            println!("  versorc-moe run qwen3-30b  --hermes");
+            println!("  versorc-moe run qwen3-30b  --no-think");
+            println!("  versorc-moe run qwen3-30b  --serve --port 11434");
             true
         }
         "pull" => {
@@ -1812,6 +1820,7 @@ pub fn run() -> Result<(), String> {
             println!("versorc-moe v{}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        other if hub::is_curated_alias(other) => hub::handle_run(&args[1..]),
         other => {
             print_usage();
             Err(format!("Unknown subcommand '{}'", other))

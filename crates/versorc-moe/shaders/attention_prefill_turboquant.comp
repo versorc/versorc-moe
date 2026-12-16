@@ -4,20 +4,20 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 
 // ============================================================================
-// VERSORC VULKAN GEOMETRIC PREFILL: TURBOQUANT64 FLASHATTENTION-2 (Br=16, Bc=32)
+// VERSORC VULKAN GEOMETRIC PREFILL: COOPERATIVE-UNPACK TURBOQUANT64 FA2
 // License: Apache-2.0
 //
 // Exploits Clifford Versor Isometry (`H^T H = I` & linearity of `H`) inside a
-// Q-tiled FlashAttention-2 kernel (16 query slots per workgroup, Bc = 32 rows
-// cached in only 4.6 KB shared memory):
-//   - Rotates each warp's 2 query slots (`s0`, `s1`) ONCE at shader entry.
-//   - Unpacks each shared-memory `TurboQuantBlock64` (`9 x u32` = `36 B`) ONCE
-//     per K/V tile row and reuses it across BOTH `s0` and `s1` (16x GDDR6 reuse
-//     across the workgroup, 2x decode amortization per warp!).
-//   - Accumulates `acc0`, `acc1` in rotated space and applies ONE single inverse
-//     64-pt FWHT Versor per slot at output!
+// Q-tiled FlashAttention-2 kernel (Br=16 query slots, Bc=32 KV rows):
+//   - All 8 warps cooperatively unpack 32 `TurboQuantBlock64` K/V rows ONCE
+//     directly from GDDR6 into bank-conflict-free FP16 shared memory
+//     (`s_k_f16[32][65]`, `s_v_f16[32][65]` = 16.6 KB): 8x less bit-planar
+//     decode ALU and 16x GDDR6 KV bandwidth amortization!
+//   - Inner `dt=0..31` loop executes pure `unpackHalf2x16` + `FMA` + `exp2`.
+//   - Rotates each warp's 2 Q slots ONCE at entry and applies ONE inverse
+//     64-pt FWHT per slot at output.
 //
-// Dispatch: (nkv, ceil((batch_size * (nh / nkv)) / 16), 1) | Supports head_dim = 64, 128.
+// Dispatch: (nkv, ceil((batch_size * (nh / nkv)) / 16), 1) | head_dim = 64, 128.
 // ============================================================================
 
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
@@ -45,11 +45,11 @@ layout(std430, binding = 2) writeonly buffer OutCtx {
     float ctx_f32[];
 };
 
-shared uint s_k[32][18];
-shared uint s_v[32][18];
+// Bank-conflict-free cooperatively decoded FP16 K/V tiles (16.6 KB total)
+shared uint s_k_f16[32][65];
+shared uint s_v_f16[32][65];
 
 const float LOG2E = 1.4426950408889634;
-const float LM_C[4] = float[4](0.2450942, 0.7560070, 1.3439820, 2.1519670);
 
 float rademacher64(uint i) {
     uint h = (i * 0x9E3779B1u) ^ 0x56455253u;
@@ -96,48 +96,33 @@ float warp_dot_sum32(float v) {
     return subgroupAdd(v);
 }
 
-void decode_tq64_k(uint row, uint off, uint lane, out float out_a, out float out_b) {
-    vec2 sc = unpackHalf2x16(s_k[row][off + 0u]);
-    uint b0_lo = s_k[row][off + 1u];
-    uint b0_hi = s_k[row][off + 2u];
-    uint b1_lo = s_k[row][off + 3u];
-    uint b1_hi = s_k[row][off + 4u];
-    uint sg_lo = s_k[row][off + 5u];
-    uint sg_hi = s_k[row][off + 6u];
-    uint rs_lo = s_k[row][off + 7u];
-    uint rs_hi = s_k[row][off + 8u];
+// Pure register-only Lloyd-Max + QJL unpack directly from GDDR6 -> packed FP16 pair.
+uint decode_tq64_to_f16pair(uint blk_base, uint lane) {
+    vec2 sc = unpackHalf2x16(kv_u32[blk_base + 0u]);
+    uint b0_lo = kv_u32[blk_base + 1u];
+    uint b0_hi = kv_u32[blk_base + 2u];
+    uint b1_lo = kv_u32[blk_base + 3u];
+    uint b1_hi = kv_u32[blk_base + 4u];
+    uint sg_lo = kv_u32[blk_base + 5u];
+    uint sg_hi = kv_u32[blk_base + 6u];
+    uint rs_lo = kv_u32[blk_base + 7u];
+    uint rs_hi = kv_u32[blk_base + 8u];
 
-    uint mag0 = (((b1_lo >> lane) & 1u) << 1u) | ((b0_lo >> lane) & 1u);
-    float u0 = (((sg_lo >> lane) & 1u) != 0u) ? -LM_C[mag0] : LM_C[mag0];
-    float r0 = (((rs_lo >> lane) & 1u) != 0u) ? 1.0 : -1.0;
-    out_a = u0 * sc.x + r0 * sc.y;
+    bool lo0 = ((b0_lo >> lane) & 1u) != 0u;
+    bool lo1 = ((b1_lo >> lane) & 1u) != 0u;
+    float c0 = lo1 ? (lo0 ? 2.1519670 : 1.3439820) : (lo0 ? 0.7560070 : 0.2450942);
+    float u0 = uintBitsToFloat(floatBitsToUint(c0) ^ (((sg_lo >> lane) & 1u) << 31u));
+    float r0 = uintBitsToFloat(0x3F800000u ^ ((((rs_lo >> lane) & 1u) ^ 1u) << 31u));
+    float out_a = u0 * sc.x + r0 * sc.y;
 
-    uint mag1 = (((b1_hi >> lane) & 1u) << 1u) | ((b0_hi >> lane) & 1u);
-    float u1 = (((sg_hi >> lane) & 1u) != 0u) ? -LM_C[mag1] : LM_C[mag1];
-    float r1 = (((rs_hi >> lane) & 1u) != 0u) ? 1.0 : -1.0;
-    out_b = u1 * sc.x + r1 * sc.y;
-}
+    bool hi0 = ((b0_hi >> lane) & 1u) != 0u;
+    bool hi1 = ((b1_hi >> lane) & 1u) != 0u;
+    float c1 = hi1 ? (hi0 ? 2.1519670 : 1.3439820) : (hi0 ? 0.7560070 : 0.2450942);
+    float u1 = uintBitsToFloat(floatBitsToUint(c1) ^ (((sg_hi >> lane) & 1u) << 31u));
+    float r1 = uintBitsToFloat(0x3F800000u ^ ((((rs_hi >> lane) & 1u) ^ 1u) << 31u));
+    float out_b = u1 * sc.x + r1 * sc.y;
 
-void decode_tq64_v(uint row, uint off, uint lane, out float out_a, out float out_b) {
-    vec2 sc = unpackHalf2x16(s_v[row][off + 0u]);
-    uint b0_lo = s_v[row][off + 1u];
-    uint b0_hi = s_v[row][off + 2u];
-    uint b1_lo = s_v[row][off + 3u];
-    uint b1_hi = s_v[row][off + 4u];
-    uint sg_lo = s_v[row][off + 5u];
-    uint sg_hi = s_v[row][off + 6u];
-    uint rs_lo = s_v[row][off + 7u];
-    uint rs_hi = s_v[row][off + 8u];
-
-    uint mag0 = (((b1_lo >> lane) & 1u) << 1u) | ((b0_lo >> lane) & 1u);
-    float u0 = (((sg_lo >> lane) & 1u) != 0u) ? -LM_C[mag0] : LM_C[mag0];
-    float r0 = (((rs_lo >> lane) & 1u) != 0u) ? 1.0 : -1.0;
-    out_a = u0 * sc.x + r0 * sc.y;
-
-    uint mag1 = (((b1_hi >> lane) & 1u) << 1u) | ((b0_hi >> lane) & 1u);
-    float u1 = (((sg_hi >> lane) & 1u) != 0u) ? -LM_C[mag1] : LM_C[mag1];
-    float r1 = (((rs_hi >> lane) & 1u) != 0u) ? 1.0 : -1.0;
-    out_b = u1 * sc.x + r1 * sc.y;
+    return packHalf2x16(vec2(out_a, out_b));
 }
 
 void main() {
@@ -210,26 +195,29 @@ void main() {
     for (uint t_base = 0u; t_base <= max_pos_tile; t_base += 32u) {
         uint kv_len = min(32u, max_pos_tile - t_base + 1u);
 
+        // All 8 warps cooperatively unpack 32 K/V rows ONCE into FP16 shared memory (8x less decode ALU!)
         for (uint dt = warp_y; dt < kv_len; dt += 8u) {
             uint t = t_base + dt;
-            if (lane < row_u32) {
-                s_k[dt][lane] = kv_u32[k_layer_base + t * kv_u32_dim + lane];
-                s_v[dt][lane] = kv_u32[v_layer_base + t * kv_u32_dim + lane];
+            uint k_t = k_layer_base + t * kv_u32_dim;
+            uint v_t = v_layer_base + t * kv_u32_dim;
+            s_k_f16[dt][lane] = decode_tq64_to_f16pair(k_t, lane);
+            s_v_f16[dt][lane] = decode_tq64_to_f16pair(v_t, lane);
+            if (hd_blocks == 2u) {
+                s_k_f16[dt][32u + lane] = decode_tq64_to_f16pair(k_t + 9u, lane);
+                s_v_f16[dt][32u + lane] = decode_tq64_to_f16pair(v_t + 9u, lane);
             }
         }
         barrier();
 
         for (uint dt = 0u; dt < kv_len; dt++) {
             uint t = t_base + dt;
-            float k0a, k0b;
-            decode_tq64_k(dt, 0u, lane, k0a, k0b);
-            float p0 = q0_0a * k0a + q0_0b * k0b;
-            float p1 = q1_0a * k0a + q1_0b * k0b;
+            vec2 k0 = unpackHalf2x16(s_k_f16[dt][lane]);
+            float p0 = q0_0a * k0.x + q0_0b * k0.y;
+            float p1 = q1_0a * k0.x + q1_0b * k0.y;
             if (hd_blocks == 2u) {
-                float k1a, k1b;
-                decode_tq64_k(dt, 9u, lane, k1a, k1b);
-                p0 += q0_1a * k1a + q0_1b * k1b;
-                p1 += q1_1a * k1a + q1_1b * k1b;
+                vec2 k1 = unpackHalf2x16(s_k_f16[dt][32u + lane]);
+                p0 += q0_1a * k1.x + q0_1b * k1.y;
+                p1 += q1_1a * k1.x + q1_1b * k1.y;
             }
             float st0 = warp_dot_sum32(p0);
             float st1 = warp_dot_sum32(p1);
@@ -237,13 +225,9 @@ void main() {
             bool active0 = (s0 < total_slots && t <= pos0);
             bool active1 = (s1 < total_slots && t <= pos1);
             if (active0 || active1) {
-                float v0a, v0b;
-                decode_tq64_v(dt, 0u, lane, v0a, v0b);
-                float v1a = 0.0, v1b = 0.0;
-                if (hd_blocks == 2u) {
-                    decode_tq64_v(dt, 9u, lane, v1a, v1b);
-                }
-                vec4 v_rot = vec4(v0a, v0b, v1a, v1b);
+                vec2 v0 = unpackHalf2x16(s_v_f16[dt][lane]);
+                vec2 v1 = (hd_blocks == 2u) ? unpackHalf2x16(s_v_f16[dt][32u + lane]) : vec2(0.0);
+                vec4 v_rot = vec4(v0.x, v0.y, v1.x, v1.y);
 
                 if (active0) {
                     float mp = m0;

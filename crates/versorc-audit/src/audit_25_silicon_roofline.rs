@@ -75,6 +75,7 @@ pub struct SiliconRooflineConfig {
     pub vrc_path: PathBuf,
     pub tokens: usize,
     pub ctx_size: usize,
+    pub prompt_tokens: usize,
     pub run_contention: bool,
     pub dgpu_peak_gbs_override: Option<f64>,
     pub uma_peak_gbs_override: Option<f64>,
@@ -87,6 +88,7 @@ impl Default for SiliconRooflineConfig {
             vrc_path: PathBuf::from("models/granite-3.1-3b-clifford4-dp4a.vrc"),
             tokens: 256,
             ctx_size: 4096,
+            prompt_tokens: 0,
             run_contention: true,
             dgpu_peak_gbs_override: None,
             uma_peak_gbs_override: None,
@@ -879,7 +881,23 @@ pub fn run_silicon_roofline_audit(
         "3. Online Zipf hot-expert promotion and KV-cache prefix pooling inside multi-turn coding harnesses.\n",
         "Provide a thorough, structured technical analysis:\n"
     );
-    let prompt_tokens = tokenizer.encode(coding_prompt);
+    let base_prompt_tokens = tokenizer.encode(coding_prompt);
+    let prompt_tokens = if cfg.prompt_tokens > base_prompt_tokens.len() {
+        let mut ext = Vec::with_capacity(cfg.prompt_tokens);
+        // Repeat real repository source code / technical analysis to reach exact target prompt_tokens
+        let repo_seed = fs::read_to_string("crates/versorc-moe/src/tiering/vram_full_model.rs")
+            .unwrap_or_else(|_| coding_prompt.to_string());
+        let seed_toks = tokenizer.encode(&repo_seed[..repo_seed.len().min(65536)]);
+        ext.extend_from_slice(&base_prompt_tokens);
+        while ext.len() < cfg.prompt_tokens {
+            let need = cfg.prompt_tokens - ext.len();
+            let take = need.min(seed_toks.len());
+            ext.extend_from_slice(&seed_toks[..take]);
+        }
+        ext
+    } else {
+        base_prompt_tokens
+    };
     let prefill_tokens = prompt_tokens.len();
 
     // Short GPU clock/pipeline warmup before timing Headline Prefill so cold P8->P0

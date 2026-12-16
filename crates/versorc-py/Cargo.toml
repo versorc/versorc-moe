@@ -1,8 +1,8 @@
 [package]
 name = "versorc-py"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "VersorC Python Bridge: PyO3 native bindings for the VersorC MoE runtime."
+description = "VersorC MoE Python Bindings: Native PyO3 interface for the multi-tier Vulkan 1.3 Mixture-of-Experts inference engine."
 license = "Apache-2.0"
 readme = "README.md"
 repository.workspace = true
@@ -18,4 +18,4 @@ moe = ["versorc-moe/moe"]
 
 [dependencies]
 pyo3 = { version = "0.26", features = ["extension-module", "abi3-py39"] }
-versorc-moe = { path = "../versorc-moe", version = "0.2.0" }
+versorc-moe = { path = "../versorc-moe", version = "0.1.1" }

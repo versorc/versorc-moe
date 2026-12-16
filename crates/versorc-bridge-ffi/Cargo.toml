@@ -1,6 +1,6 @@
 [package]
 name = "versorc-bridge-ffi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
@@ -19,5 +19,5 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 moe = ["versorc-moe/moe"]
 
 [dependencies]
-versorc-moe = { path = "../versorc-moe", version = "0.2.0" }
+versorc-moe = { path = "../versorc-moe", version = "0.1.1" }
 libc = "0.2"

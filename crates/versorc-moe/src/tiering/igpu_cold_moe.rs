@@ -98,6 +98,9 @@ pub struct IgpuUmaColdMoeConfig {
     /// Optional secondary zero-copy GTT (`HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`) arena slot
     /// capacity for models whose cold experts overflow the primary `DEVICE_LOCAL` UMA heap.
     pub max_ext_slots: usize,
+    /// When `true`, allocates the primary arena directly in zero-copy GTT (`HOST_VISIBLE`)
+    /// instead of `DEVICE_LOCAL` UMA (used for mixed-codec overflow pipelines sharing the iGPU).
+    pub use_gtt_primary: bool,
 }
 
 struct UmaSlotTable {
@@ -278,14 +281,26 @@ impl IgpuUmaColdMoePipeline {
         let ff_padded = n_ff.div_ceil(128) * 128;
         let block_ff = clifford3_dyadic_block_size(ff_padded);
 
-        let staging_slots_req = cfg.top_k.clamp(1, 16).max(16);
+        let staging_slots_req = if cfg.use_gtt_primary {
+            cfg.top_k.clamp(1, 8)
+        } else {
+            cfg.top_k.clamp(1, 16).max(16)
+        };
         let total_arena_slots = cfg.max_slots + staging_slots_req;
         let arena_bytes = total_arena_slots * cfg.slot_size_bytes;
-        let arena = Arc::new(VramHotExpertArena::new(
-            Arc::clone(&device),
-            arena_bytes,
-            cfg.slot_size_bytes,
-        )?);
+        let arena = Arc::new(if cfg.use_gtt_primary {
+            VramHotExpertArena::new_host_visible_gtt(
+                Arc::clone(&device),
+                total_arena_slots,
+                cfg.slot_size_bytes,
+            )?
+        } else {
+            VramHotExpertArena::new(
+                Arc::clone(&device),
+                arena_bytes,
+                cfg.slot_size_bytes,
+            )?
+        });
         let resident_slot_cap = cfg.max_slots.min(arena.total_slots);
         let staging_slots = if arena.mapped_ptr.is_some() {
             arena.total_slots.saturating_sub(resident_slot_cap)

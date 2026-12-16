@@ -237,14 +237,14 @@ impl DopTerminal {
     }
 
     fn enter_raw_terminal(&mut self) {
-        // Alt screen buffer + clear screen + hide cursor
-        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+        // Alt screen buffer + clear screen + hide cursor + SGR mouse wheel tracking
+        print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1006h");
         let _ = io::stdout().flush();
     }
 
     pub fn leave_raw_terminal(&mut self) {
-        // Exit alt screen buffer + show cursor
-        print!("\x1b[?25h\x1b[?1049l");
+        // Disable SGR mouse tracking + show cursor + exit alt screen buffer
+        print!("\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
     }
 
@@ -583,9 +583,25 @@ enum TuiNavAction {
 }
 
 /// Decodes raw terminal input bytes starting with ESC (`0x1B`) so arrow/PageUp/PageDown
-/// keys scroll the response viewport instead of abruptly terminating the TUI.
+/// and SGR mouse wheel events scroll the response viewport cleanly.
 fn parse_tui_escape(bytes: &[u8], page_step: usize) -> TuiNavAction {
     let step = page_step.max(4);
+    if let Some(rest) = bytes.strip_prefix(b"\x1b[<") {
+        if matches!(rest.last(), Some(b'M' | b'm')) {
+            if let Ok(s) = std::str::from_utf8(&rest[..rest.len() - 1]) {
+                if let Some(btn_str) = s.split(';').next() {
+                    if let Ok(btn) = btn_str.parse::<u32>() {
+                        return match btn {
+                            64 => TuiNavAction::ScrollUp(3),
+                            65 => TuiNavAction::ScrollDown(3),
+                            _ => TuiNavAction::Ignore,
+                        };
+                    }
+                }
+            }
+            return TuiNavAction::Ignore;
+        }
+    }
     match bytes {
         [27] => TuiNavAction::Exit,
         b"\x1b[A" | b"\x1bOA" => TuiNavAction::ScrollUp(2),
@@ -594,7 +610,285 @@ fn parse_tui_escape(bytes: &[u8], page_step: usize) -> TuiNavAction {
         b"\x1b[6~" => TuiNavAction::ScrollDown(step),
         b"\x1b[H" | b"\x1b[1~" | b"\x1bOH" => TuiNavAction::ScrollTop,
         b"\x1b[F" | b"\x1b[4~" | b"\x1bOF" => TuiNavAction::ScrollBottom,
+        // Modified CSI arrows / Home / End (e.g. `\x1b[1;5A`, `\x1b[1;2B`)
+        seq if seq.starts_with(b"\x1b[") && seq.len() >= 4 => match *seq.last().unwrap_or(&0) {
+            b'A' => TuiNavAction::ScrollUp(2),
+            b'B' => TuiNavAction::ScrollDown(2),
+            b'H' => TuiNavAction::ScrollTop,
+            b'F' => TuiNavAction::ScrollBottom,
+            _ => TuiNavAction::Ignore,
+        },
         _ => TuiNavAction::Ignore,
+    }
+}
+
+/// High-level terminal input events decoded from a raw byte stream without ever leaking
+/// multi-key CSI bursts or split escape sequences into the text prompt buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TuiInputEvent {
+    Nav(TuiNavAction),
+    CtrlC,
+    Backspace,
+    Enter,
+    Char(char),
+}
+
+fn push_utf8_input_events(s: &str, out: &mut Vec<TuiInputEvent>) {
+    for ch in s.chars() {
+        match ch {
+            '\x03' => out.push(TuiInputEvent::CtrlC),
+            '\x7f' | '\x08' => out.push(TuiInputEvent::Backspace),
+            '\r' | '\n' => out.push(TuiInputEvent::Enter),
+            c if !c.is_control() => out.push(TuiInputEvent::Char(c)),
+            _ => {}
+        }
+    }
+}
+
+/// Incrementally drains complete ANSI CSI/SS3/SGR-mouse sequences and valid UTF-8 text from `buf`.
+/// Any incomplete trailing escape sequence or multibyte UTF-8 sequence remains in `buf` until
+/// either more bytes arrive or `flush_lone_esc` signals an idle standalone ESC keypress.
+fn drain_tui_input_buffer(
+    buf: &mut Vec<u8>,
+    page_step: usize,
+    flush_lone_esc: bool,
+) -> Vec<TuiInputEvent> {
+    let mut events = Vec::new();
+    while !buf.is_empty() {
+        if buf[0] == 0x1b {
+            if buf.len() == 1 {
+                if flush_lone_esc {
+                    buf.clear();
+                    events.push(TuiInputEvent::Nav(TuiNavAction::Exit));
+                }
+                break;
+            }
+            match buf[1] {
+                b'[' => {
+                    // CSI sequence ends on the first final byte in 0x40..=0x7E (`@`..`~`)
+                    if let Some(rel_end) = buf[2..].iter().position(|&b| (0x40..=0x7e).contains(&b))
+                    {
+                        let end = 2 + rel_end;
+                        let action = parse_tui_escape(&buf[..=end], page_step);
+                        buf.drain(..=end);
+                        if action != TuiNavAction::Ignore {
+                            events.push(TuiInputEvent::Nav(action));
+                        }
+                    } else if flush_lone_esc || buf.len() >= 32 {
+                        // Abandoned/malformed CSI: discard cleanly without leaking into input_buf
+                        buf.clear();
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                b'O' => {
+                    if buf.len() >= 3 {
+                        let action = parse_tui_escape(&buf[..3], page_step);
+                        buf.drain(..3);
+                        if action != TuiNavAction::Ignore {
+                            events.push(TuiInputEvent::Nav(action));
+                        }
+                    } else if flush_lone_esc {
+                        buf.clear();
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                0x1b => {
+                    buf.drain(..1);
+                    events.push(TuiInputEvent::Nav(TuiNavAction::Exit));
+                }
+                _ => {
+                    // Alt+key escape pair: consume cleanly instead of leaking
+                    buf.drain(..2);
+                }
+            }
+            continue;
+        }
+
+        let next_esc = buf.iter().position(|&b| b == 0x1b).unwrap_or(buf.len());
+        match std::str::from_utf8(&buf[..next_esc]) {
+            Ok(valid) => {
+                let owned = valid.to_string();
+                buf.drain(..next_esc);
+                push_utf8_input_events(&owned, &mut events);
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..valid_up_to]) {
+                        let owned = prefix.to_string();
+                        push_utf8_input_events(&owned, &mut events);
+                    }
+                    buf.drain(..valid_up_to);
+                }
+                if let Some(err_len) = e.error_len() {
+                    let drop_n = err_len.min(buf.len());
+                    buf.drain(..drop_n);
+                } else if next_esc < buf.len() {
+                    // Truncated UTF-8 followed immediately by ESC: discard incomplete lead byte
+                    buf.drain(..1);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Wraps a single line of text at word boundaries (falling back to character wrapping only
+/// for single tokens wider than `max_w`) so words never split mid-syllable across lines.
+fn wrap_line_word_aware(line: &str, max_w: usize) -> Vec<String> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let total_chars = line.chars().count();
+    if total_chars <= max_w {
+        return vec![line.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+
+    // Preserve leading indentation on first wrapped line
+    let trimmed_start = line.trim_start_matches(' ');
+    let lead_spaces = line.len() - trimmed_start.len();
+    if lead_spaces > 0 && lead_spaces < max_w {
+        for _ in 0..lead_spaces {
+            cur.push(' ');
+        }
+        cur_len = lead_spaces;
+    }
+
+    for word in trimmed_start.split(' ') {
+        let w_len = word.chars().count();
+        if w_len == 0 {
+            if cur_len > 0 && cur_len < max_w {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            continue;
+        }
+        let need_space = cur_len > 0 && !cur.ends_with(' ');
+        let added = w_len + usize::from(need_space);
+        if cur_len + added <= max_w {
+            if need_space {
+                cur.push(' ');
+                cur_len += 1;
+            }
+            cur.push_str(word);
+            cur_len += w_len;
+        } else {
+            if cur_len > 0 && !cur.trim().is_empty() {
+                out.push(cur);
+                cur = String::new();
+                cur_len = 0;
+            } else {
+                cur.clear();
+                cur_len = 0;
+            }
+            if w_len <= max_w {
+                cur.push_str(word);
+                cur_len = w_len;
+            } else {
+                let chars: Vec<char> = word.chars().collect();
+                for chunk in chars.chunks(max_w) {
+                    let s: String = chunk.iter().collect();
+                    let cl = chunk.len();
+                    if cl == max_w {
+                        out.push(s);
+                    } else {
+                        cur = s;
+                        cur_len = cl;
+                    }
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Shortens a full Vulkan device description (e.g. `NVIDIA GeForce RTX 4050 Laptop GPU (6144 MB VRAM)`)
+/// into a compact, dynamically discovered HUD label without hardcoding any hardware vendor.
+fn short_gpu_label(full_name: &str, max_chars: usize) -> String {
+    let base = full_name.split('(').next().unwrap_or(full_name).trim();
+    let cleaned = base
+        .strip_prefix("NVIDIA GeForce ")
+        .or_else(|| base.strip_prefix("NVIDIA "))
+        .or_else(|| base.strip_prefix("AMD "))
+        .or_else(|| base.strip_prefix("Intel(R) "))
+        .or_else(|| base.strip_prefix("Intel "))
+        .unwrap_or(base)
+        .trim();
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= max_chars {
+        cleaned.to_string()
+    } else {
+        chars[..max_chars].iter().collect()
+    }
+}
+
+/// Estimates peak dedicated GPU memory bandwidth (GB/s) from the dynamically probed Vulkan device name
+/// or the optional `VERSORC_DGPU_PEAK_GBS` environment variable. Returns `None` when unknown so the
+/// HUD reports raw measured GB/s instead of fabricating a percentage against an unrelated GPU.
+fn estimate_dgpu_peak_gbs(gpu_name: &str) -> Option<f64> {
+    if let Ok(raw) = std::env::var("VERSORC_DGPU_PEAK_GBS") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 1.0 {
+                return Some(v);
+            }
+        }
+    }
+    let lower = gpu_name.to_lowercase();
+    let is_laptop = lower.contains("laptop") || lower.contains("mobile") || lower.contains("max-q");
+    if lower.contains("h100") || lower.contains("h200") {
+        Some(3350.0)
+    } else if lower.contains("a100") {
+        Some(1935.0)
+    } else if lower.contains("5090") && !is_laptop {
+        Some(1792.0)
+    } else if lower.contains("5080") && !is_laptop {
+        Some(960.0)
+    } else if lower.contains("4090") && !is_laptop {
+        Some(1008.0)
+    } else if lower.contains("4080") && !is_laptop {
+        Some(716.8)
+    } else if lower.contains("4070") && !is_laptop {
+        Some(504.0)
+    } else if lower.contains("4060") {
+        Some(272.0)
+    } else if lower.contains("4050") {
+        Some(192.0)
+    } else if lower.contains("3090") {
+        Some(936.0)
+    } else if lower.contains("3080") && !is_laptop {
+        Some(760.0)
+    } else if lower.contains("3070") && !is_laptop {
+        Some(448.0)
+    } else if lower.contains("3060") && !is_laptop {
+        Some(360.0)
+    } else if lower.contains("7900 xtx") {
+        Some(960.0)
+    } else if lower.contains("7900 xt") {
+        Some(800.0)
+    } else if lower.contains("7800 xt") {
+        Some(624.0)
+    } else if lower.contains("7700 xt") {
+        Some(432.0)
+    } else if lower.contains("7600") {
+        Some(288.0)
+    } else if lower.contains("a770") || lower.contains("a750") {
+        Some(512.0)
+    } else if lower.contains("b580") {
+        Some(456.0)
+    } else {
+        None
     }
 }
 
@@ -614,7 +908,7 @@ fn compute_tui_body_panes(body: Rect, wide_mode: bool) -> (Option<Rect>, Rect) {
 /// Real-time Hard Silicon Roofline HUD state (Audit 25 KPIs S1–S7 updated live at 10 FPS in TUI).
 struct LiveSiliconHud {
     hud_mode_silicon: bool,
-    dgpu_peak_gbs: f64,
+    dgpu_peak_gbs: Option<f64>,
     uma_peak_gbs: f64,
     has_offload: bool,
     vram_slots: usize,
@@ -650,26 +944,14 @@ struct LiveSiliconHud {
     zipf_swaps: u64,
     zipf_thrash: u64,
     total_joules: f64,
+    total_energy_secs: f64,
     last_energy_tick: std::time::Instant,
     inst_tok_s: f64,
 }
 
 impl LiveSiliconHud {
     fn new(gpu_name: &str) -> Self {
-        let lower = gpu_name.to_lowercase();
-        let dgpu_peak_gbs = if lower.contains("4090") && !lower.contains("laptop") {
-            1008.0
-        } else if lower.contains("4080") && !lower.contains("laptop") {
-            716.8
-        } else if lower.contains("4070") && !lower.contains("laptop") {
-            504.0
-        } else if lower.contains("3060") && !lower.contains("laptop") {
-            360.0
-        } else if lower.contains("4060") {
-            272.0
-        } else {
-            192.0
-        };
+        let dgpu_peak_gbs = estimate_dgpu_peak_gbs(gpu_name);
         Self {
             hud_mode_silicon: true,
             dgpu_peak_gbs,
@@ -706,6 +988,7 @@ impl LiveSiliconHud {
             zipf_swaps: 0,
             zipf_thrash: 0,
             total_joules: 0.0,
+            total_energy_secs: 0.0,
             last_energy_tick: std::time::Instant::now(),
             inst_tok_s: 0.0,
         }
@@ -750,6 +1033,7 @@ impl LiveSiliconHud {
         self.majflt_start = Self::read_live_majflt();
         self.majflt_delta = 0;
         self.total_joules = 0.0;
+        self.total_energy_secs = 0.0;
         self.last_energy_tick = std::time::Instant::now();
         self.inst_tok_s = 0.0;
     }
@@ -783,6 +1067,7 @@ impl LiveSiliconHud {
         let total_w = (mem.dgpu_power_mw as f64 + mem.apu_power_mw as f64) * 1e-3;
         if total_w > 0.0 && !samples.is_empty() {
             self.total_joules += total_w * dt_s;
+            self.total_energy_secs += dt_s;
         }
         self.majflt_delta = Self::read_live_majflt().saturating_sub(self.majflt_start);
 
@@ -1058,14 +1343,16 @@ pub fn run_interactive_tui(args: &[String]) {
         (
             48,
             if backend.is_moe() {
-                if gpu_name.contains("RTX")
-                    || gpu_name.contains("NVIDIA")
-                    || gpu_name.contains("Vulkan")
-                    || gpu_name.contains("GB VRAM")
+                if let Some(summary) = backend.silicon_strata_summary() {
+                    format!("[SYSTEM] Execution Strata: {} | {}", gpu_name, summary)
+                } else if !gpu_name.is_empty()
+                    && !gpu_name.starts_with("None")
+                    && !gpu_name.contains("CPU")
                 {
-                    format!("[SYSTEM] Execution Strata: VRAM Hot Arena ({}) -> Host RAM -> ZRAM (LZ4) -> NVMe", gpu_name)
+                    format!("[SYSTEM] Execution Strata: Vulkan Compute ({})", gpu_name)
                 } else {
-                    "[SYSTEM] Execution Strata: Host RAM -> ZRAM (LZ4) -> NVMe Backing (AVX2 CPU Engine)".to_string()
+                    "[SYSTEM] Execution Strata: Host RAM -> NVMe Backing (CPU SIMD Engine)"
+                        .to_string()
                 }
             } else {
                 "[SYSTEM] In-Process Tools Ready: bash, read_file, write_file, list_dir".to_string()
@@ -1077,10 +1364,11 @@ pub fn run_interactive_tui(args: &[String]) {
         ),
     ];
     let mut input_buf = String::new();
-    let mut pending_utf8: Vec<u8> = Vec::new();
+    let mut pending_input: Vec<u8> = Vec::new();
     let mut scroll_offset: usize = 0; // Lines scrolled UP from the bottom of the response viewport
     let mut status_msg =
-        "IDLE | /bench 1000 | /silicon HUD | /wide | [PgUp/PgDn] Scroll | [Esc] Exit".to_string();
+        "IDLE | /bench 1000 | /silicon HUD | /wide | [↑↓/Wheel/PgUp/PgDn] Scroll | [Esc] Exit"
+            .to_string();
 
     let render_workspace = |term: &mut DopTerminal,
                             chat_log: &[(u8, String)],
@@ -1208,15 +1496,23 @@ pub fn run_interactive_tui(args: &[String]) {
                 } else {
                     silicon.total_wall_ns as f64 * 1e-9
                 };
-                let gddr_gbs = (silicon.total_dgpu_bytes as f64) / (dgpu_s.max(1e-9) * 1e9);
-                let gddr_pct = (gddr_gbs / silicon.dgpu_peak_gbs.max(1.0)) * 100.0;
-                let (s1a_p, s1a_w) = if silicon.has_offload { (45.0, 30.0) } else { (55.0, 40.0) };
-                let (c1a, g1a) = gate_col(gddr_pct >= s1a_p, gddr_pct >= s1a_w);
-                writer.print_line(
-                    &format!("S1a GDDR6: {:5.1} GB/s ({:4.1}%) [{}]", gddr_gbs, gddr_pct, g1a),
-                    c1a,
-                    ATTR_BOLD,
-                );
+                let vram_gbs = (silicon.total_dgpu_bytes as f64) / (dgpu_s.max(1e-9) * 1e9);
+                if let Some(peak) = silicon.dgpu_peak_gbs {
+                    let vram_pct = (vram_gbs / peak.max(1.0)) * 100.0;
+                    let (s1a_p, s1a_w) = if silicon.has_offload { (45.0, 30.0) } else { (55.0, 40.0) };
+                    let (c1a, g1a) = gate_col(vram_pct >= s1a_p, vram_pct >= s1a_w);
+                    writer.print_line(
+                        &format!("S1a VRAM: {:5.1} GB/s ({:4.1}%) [{}]", vram_gbs, vram_pct, g1a),
+                        c1a,
+                        ATTR_BOLD,
+                    );
+                } else {
+                    writer.print_line(
+                        &format!("S1a VRAM: {:5.1} GB/s [LIVE]", vram_gbs),
+                        45,
+                        ATTR_BOLD,
+                    );
+                }
 
                 if silicon.total_cold_bytes > 0 {
                     let uma_ns = if silicon.total_igpu_hw_ns > 0 {
@@ -1349,6 +1645,11 @@ pub fn run_interactive_tui(args: &[String]) {
                 );
 
                 let total_w = (mem.dgpu_power_mw + mem.apu_power_mw) as f64 * 1e-3;
+                let avg_w = if silicon.total_energy_secs > 0.05 {
+                    silicon.total_joules / silicon.total_energy_secs
+                } else {
+                    total_w
+                };
                 let tok_j = if silicon.total_joules > 0.01 {
                     (n_s as f64) / silicon.total_joules
                 } else if total_w > 0.1 && perf.decode_tok_s > 0.0 {
@@ -1360,8 +1661,8 @@ pub fn run_interactive_tui(args: &[String]) {
                 let (c7b, g7b) = gate_col(tok_j >= s7b_p, tok_j >= s7b_w);
                 writer.print_line(
                     &format!(
-                        "S7b Energy: {:.2} tok/J ({:.0}W) [{}]",
-                        tok_j, total_w, g7b
+                        "S7b Energy: {:.2} tok/J (~{:.0}W) [{}]",
+                        tok_j, avg_w, g7b
                     ),
                     c7b,
                     0,
@@ -1371,32 +1672,46 @@ pub fn run_interactive_tui(args: &[String]) {
                 writer.print_line("live VkQueryPool & Roofline KPIs.", 244, 0);
             }
 
-            // Live Physical Clocks, Power, VRAM & UMA Residency
-            writer.print_line("── Physical Clocks, Power & Strata ──", 250, ATTR_BOLD);
-            writer.print_line(
-                &format!(
-                    "dGPU: {}MHz {:.0}W {}C | {}/{}M",
-                    mem.dgpu_gfx_mhz,
-                    mem.dgpu_power_mw as f64 * 1e-3,
-                    mem.dgpu_temp_c,
-                    mem.dgpu_vram_used_mb,
-                    mem.dgpu_vram_total_mb
-                ),
-                45,
-                0,
-            );
-            writer.print_line(
-                &format!(
-                    "iGPU: {}MHz {:.0}W {}C | GTT {}/{}M",
-                    mem.igpu_sclk_mhz,
-                    mem.apu_power_mw as f64 * 1e-3,
-                    mem.apu_temp_c,
-                    mem.igpu_gtt_used_mb,
-                    mem.igpu_gtt_total_mb
-                ),
-                42,
-                0,
-            );
+            // Live Physical Clocks, Power, VRAM & UMA Residency (dynamically probed via Vulkan/sysfs)
+            writer.print_line("── Physical Devices, Clocks & Strata ──", 250, ATTR_BOLD);
+            if !engines.dgpu_name.starts_with("None") {
+                writer.print_line(
+                    &format!("GPU0: {}", short_gpu_label(&engines.dgpu_name, 34)),
+                    45,
+                    ATTR_BOLD,
+                );
+                writer.print_line(
+                    &format!(
+                        "  {}MHz {:.0}W {}C | {}/{}M VRAM",
+                        mem.dgpu_gfx_mhz,
+                        mem.dgpu_power_mw as f64 * 1e-3,
+                        mem.dgpu_temp_c,
+                        mem.dgpu_vram_used_mb,
+                        mem.dgpu_vram_total_mb
+                    ),
+                    45,
+                    0,
+                );
+            }
+            if !engines.igpu_name.starts_with("None") {
+                writer.print_line(
+                    &format!("GPU1: {}", short_gpu_label(&engines.igpu_name, 34)),
+                    42,
+                    ATTR_BOLD,
+                );
+                writer.print_line(
+                    &format!(
+                        "  {}MHz {:.0}W {}C | GTT {}/{}M",
+                        mem.igpu_sclk_mhz,
+                        mem.apu_power_mw as f64 * 1e-3,
+                        mem.apu_temp_c,
+                        mem.igpu_gtt_used_mb,
+                        mem.igpu_gtt_total_mb
+                    ),
+                    42,
+                    0,
+                );
+            }
             if silicon.total_experts > 0 {
                 let pct = 100.0 * (silicon.vram_slots as f64) / (silicon.total_experts as f64);
                 writer.print_line(
@@ -1561,24 +1876,28 @@ pub fn run_interactive_tui(args: &[String]) {
             0,
         );
 
-        // 3. GPU Hardware Memories (dGPU GDDR6 VRAM & iGPU GTT UMA)
-        let dgpu_str = if mem.dgpu_vram_used_mb <= 50 {
-            format!(
-                "dGPU VRAM:    {} / {} MB (GDDR6 Dedicated - Idle)",
-                mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
-            )
-        } else {
-            format!(
-                "dGPU VRAM:    {} / {} MB (GDDR6 Dedicated)",
-                mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
-            )
-        };
-        writer.print_line(&dgpu_str, 45, 0);
-        let igpu_str = format!(
-            "iGPU Memory:  {} MB VRAM | {} / {} MB GTT UMA",
-            mem.igpu_vram_used_mb, mem.igpu_gtt_used_mb, mem.igpu_gtt_total_mb
-        );
-        writer.print_line(&igpu_str, 42, 0);
+        // 3. GPU Hardware Memories (Dedicated VRAM & Integrated UMA/GTT)
+        if !engines.dgpu_name.starts_with("None") {
+            let dgpu_str = if mem.dgpu_vram_used_mb <= 50 {
+                format!(
+                    "dGPU VRAM:    {} / {} MB (Dedicated - Idle)",
+                    mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
+                )
+            } else {
+                format!(
+                    "dGPU VRAM:    {} / {} MB (Dedicated)",
+                    mem.dgpu_vram_used_mb, mem.dgpu_vram_total_mb
+                )
+            };
+            writer.print_line(&dgpu_str, 45, 0);
+        }
+        if !engines.igpu_name.starts_with("None") {
+            let igpu_str = format!(
+                "iGPU Memory:  {} MB VRAM | {} / {} MB GTT UMA",
+                mem.igpu_vram_used_mb, mem.igpu_gtt_used_mb, mem.igpu_gtt_total_mb
+            );
+            writer.print_line(&igpu_str, 42, 0);
+        }
 
         // 4. MoE Storage Strata (PhysicalTierStore)
         if telem.is_moe {
@@ -1798,8 +2117,8 @@ pub fn run_interactive_tui(args: &[String]) {
         } // end silicon_hud_mode else
         }
 
-        // Right Panel: Live Agent Conversation & Tool Stream (full scrollable viewport)
-        let max_line_w = right.width.saturating_sub(4) as usize;
+        // Right Panel: Live Agent Conversation & Tool Stream (full scrollable viewport + scrollbar)
+        let max_line_w = right.width.saturating_sub(5) as usize;
         let max_lines = right.height.saturating_sub(2) as usize;
         let mut wrapped: Vec<(u8, String)> = Vec::new();
 
@@ -1815,9 +2134,8 @@ pub fn run_interactive_tui(args: &[String]) {
                         continue;
                     }
                     prev_was_empty = false;
-                    let chars: Vec<char> = raw_line.chars().collect();
-                    for chunk in chars.chunks(max_line_w) {
-                        wrapped.push((*col, chunk.iter().collect()));
+                    for line_chunk in wrap_line_word_aware(raw_line, max_line_w) {
+                        wrapped.push((*col, line_chunk));
                     }
                 }
             }
@@ -1831,24 +2149,31 @@ pub fn run_interactive_tui(args: &[String]) {
         let start_idx = end_idx.saturating_sub(max_lines);
 
         let right_title = if *scroll_up_lines > 0 {
+            let from_top = max_scroll.saturating_sub(*scroll_up_lines);
+            let pct = (from_top * 100).checked_div(max_scroll).unwrap_or(100);
             format!(
-                " VersorC Response Stream [SCROLL +{} lines | PgUp/PgDn/End] ",
-                *scroll_up_lines
+                " VersorC Stream [SCROLL {}% (+{} lines) | ↑↓/Wheel/PgUp/End] ",
+                pct, *scroll_up_lines
             )
         } else if is_wide_mode && perf.decode_tokens > 0 {
-            let gddr_gbs = if silicon.total_dgpu_hw_ns > 0 {
+            let vram_gbs = if silicon.total_dgpu_hw_ns > 0 {
                 (silicon.total_dgpu_bytes as f64) / (silicon.total_dgpu_hw_ns as f64)
             } else {
                 0.0
             };
             format!(
-                " VersorC Wide | Dec: {:.1} t/s (Inst {:.1}, {}/{}) | GDDR6: {:.0} GB/s | PF: {:.1} t/s ",
+                " VersorC Wide | Dec: {:.1} t/s (Inst {:.1}, {}/{}) | VRAM: {:.0} GB/s | PF: {:.1} t/s ",
                 perf.decode_tok_s,
                 silicon.inst_tok_s.max(perf.decode_tok_s),
                 perf.decode_tokens,
                 silicon.quota_tokens,
-                gddr_gbs,
+                vram_gbs,
                 perf.prefill_tok_s
+            )
+        } else if max_scroll > 0 {
+            format!(
+                " VersorC Native Agent Stream ({} lines | ↑↓/Wheel/PgUp to scroll) ",
+                wrapped.len()
             )
         } else {
             " VersorC Native Agent Stream (64-Byte DOP-TUI) ".to_string()
@@ -1865,6 +2190,23 @@ pub fn run_interactive_tui(args: &[String]) {
                     0,
                     0,
                 );
+            }
+            // Render proportional visual vertical scrollbar on the right pane border when scrollable
+            if max_scroll > 0 && right.width >= 6 {
+                let sb_x = right.x + right.width - 1;
+                let track_h = max_lines;
+                let thumb_h = ((max_lines * track_h) / wrapped.len().max(1)).clamp(1, track_h);
+                let from_top = max_scroll.saturating_sub(*scroll_up_lines);
+                let thumb_top = (from_top * track_h.saturating_sub(thumb_h)) / max_scroll.max(1);
+                for row in 0..track_h {
+                    let y = right.y + 1 + row as u16;
+                    let cell = if row >= thumb_top && row < thumb_top + thumb_h {
+                        DopCell::new('█', 51, 0, ATTR_BOLD)
+                    } else {
+                        DopCell::new('░', 240, 0, 0)
+                    };
+                    term.back_buffer.set_cell(sb_x, y, cell);
+                }
             }
         }
 
@@ -1937,7 +2279,9 @@ pub fn run_interactive_tui(args: &[String]) {
             events: libc::POLLIN,
             revents: 0,
         };
-        let ret = unsafe { libc::poll(&mut pfd, 1, 50) };
+        let poll_ms = if pending_input.is_empty() { 50 } else { 15 };
+        let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+        let page_step = (term.height.saturating_sub(6) / 2).max(6) as usize;
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut buf = [0u8; 256];
             let n = unsafe {
@@ -1948,92 +2292,64 @@ pub fn run_interactive_tui(args: &[String]) {
                 )
             };
             if n > 0 {
-                let slice = &buf[..n as usize];
-                if pending_utf8.is_empty() && slice[0] == 27 {
-                    let page_step = (term.height.saturating_sub(6) / 2).max(6) as usize;
-                    match parse_tui_escape(slice, page_step) {
-                        TuiNavAction::Exit => should_exit = true,
-                        TuiNavAction::ScrollUp(lines) => {
-                            scroll_offset = scroll_offset.saturating_add(lines);
-                        }
-                        TuiNavAction::ScrollDown(lines) => {
-                            scroll_offset = scroll_offset.saturating_sub(lines);
-                        }
-                        TuiNavAction::ScrollTop => {
-                            scroll_offset = usize::MAX / 2;
-                        }
-                        TuiNavAction::ScrollBottom => {
-                            scroll_offset = 0;
-                        }
-                        TuiNavAction::Ignore => {}
-                    }
-                } else {
-                    pending_utf8.extend_from_slice(slice);
-                    loop {
-                        match std::str::from_utf8(&pending_utf8) {
-                            Ok(valid) => {
-                                let owned = valid.to_string();
-                                pending_utf8.clear();
-                                for ch in owned.chars() {
-                                    match ch {
-                                        '\x03' => {
-                                            should_exit = true;
-                                            break;
-                                        }
-                                        '\x7f' | '\x08' => {
-                                            input_buf.pop();
-                                        }
-                                        '\r' | '\n' => {
-                                            should_submit = true;
-                                            break;
-                                        }
-                                        c if !c.is_control() => {
-                                            scroll_offset = 0;
-                                            input_buf.push(c);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                let valid_up_to = e.valid_up_to();
-                                if valid_up_to > 0 {
-                                    if let Ok(prefix) =
-                                        std::str::from_utf8(&pending_utf8[..valid_up_to])
-                                    {
-                                        for ch in prefix.chars() {
-                                            match ch {
-                                                '\x03' => {
-                                                    should_exit = true;
-                                                    break;
-                                                }
-                                                '\x7f' | '\x08' => {
-                                                    input_buf.pop();
-                                                }
-                                                '\r' | '\n' => {
-                                                    should_submit = true;
-                                                    break;
-                                                }
-                                                c if !c.is_control() => {
-                                                    scroll_offset = 0;
-                                                    input_buf.push(c);
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                    pending_utf8.drain(..valid_up_to);
-                                }
-                                if let Some(err_len) = e.error_len() {
-                                    pending_utf8.drain(..err_len);
-                                } else {
-                                    // Incomplete trailing UTF-8 sequence: wait for next read()
-                                    break;
-                                }
-                            }
+                pending_input.extend_from_slice(&buf[..n as usize]);
+                // If an escape sequence arrived split across reads, drain any immediate bytes
+                if pending_input.last() == Some(&0x1b)
+                    || pending_input.starts_with(b"\x1b[")
+                    || pending_input.starts_with(b"\x1bO")
+                {
+                    let mut drain_pfd = libc::pollfd {
+                        fd: libc::STDIN_FILENO,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    if unsafe { libc::poll(&mut drain_pfd, 1, 12) } > 0
+                        && (drain_pfd.revents & libc::POLLIN) != 0
+                    {
+                        let n2 = unsafe {
+                            libc::read(
+                                libc::STDIN_FILENO,
+                                buf.as_mut_ptr() as *mut libc::c_void,
+                                buf.len(),
+                            )
+                        };
+                        if n2 > 0 {
+                            pending_input.extend_from_slice(&buf[..n2 as usize]);
                         }
                     }
+                }
+            }
+        }
+        let flush_lone_esc = ret == 0 && !pending_input.is_empty();
+        for ev in drain_tui_input_buffer(&mut pending_input, page_step, flush_lone_esc) {
+            match ev {
+                TuiInputEvent::Nav(TuiNavAction::Exit) | TuiInputEvent::CtrlC => {
+                    should_exit = true;
+                    break;
+                }
+                TuiInputEvent::Nav(TuiNavAction::ScrollUp(lines)) => {
+                    scroll_offset = scroll_offset.saturating_add(lines);
+                }
+                TuiInputEvent::Nav(TuiNavAction::ScrollDown(lines)) => {
+                    scroll_offset = scroll_offset.saturating_sub(lines);
+                }
+                TuiInputEvent::Nav(TuiNavAction::ScrollTop) => {
+                    scroll_offset = usize::MAX / 2;
+                }
+                TuiInputEvent::Nav(TuiNavAction::ScrollBottom) => {
+                    scroll_offset = 0;
+                }
+                TuiInputEvent::Nav(TuiNavAction::Ignore) => {}
+                TuiInputEvent::Backspace => {
+                    input_buf.pop();
+                }
+                TuiInputEvent::Enter => {
+                    should_submit = true;
+                    break;
+                }
+                TuiInputEvent::Char(c) => {
+                    scroll_offset = 0;
+                    input_buf.push(c);
                 }
             }
         }
@@ -2588,7 +2904,7 @@ pub fn run_interactive_tui(args: &[String]) {
                                 silicon_hud.ingest(new_samples, &latest_mem);
                                 latest_telem = backend.telemetry();
                                 status_msg = format!(
-                                    "LIVE: {:.1} t/s (Inst {:.1}) | {}/{} tok | GDDR6/UMA Roofline Active",
+                                    "LIVE: {:.1} t/s (Inst {:.1}) | {}/{} tok | Multi-Tier Roofline Active",
                                     last_perf.decode_tok_s,
                                     silicon_hud.inst_tok_s.max(last_perf.decode_tok_s),
                                     gen_tokens,
@@ -2835,5 +3151,67 @@ mod tests {
         let (left_wide, right_wide) = compute_tui_body_panes(body, true);
         assert!(left_wide.is_none());
         assert_eq!(right_wide.width, 160);
+    }
+
+    #[test]
+    fn test_tui_input_stream_handles_arrow_bursts_split_csi_and_mouse_wheel() {
+        // 1. Key-repeat burst must decode all arrow events with ZERO leaked '[A'/'[B' chars
+        let mut buf = b"\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B".to_vec();
+        let evs = drain_tui_input_buffer(&mut buf, 12, false);
+        assert!(buf.is_empty());
+        assert_eq!(
+            evs,
+            vec![
+                TuiInputEvent::Nav(TuiNavAction::ScrollUp(2)),
+                TuiInputEvent::Nav(TuiNavAction::ScrollUp(2)),
+                TuiInputEvent::Nav(TuiNavAction::ScrollUp(2)),
+                TuiInputEvent::Nav(TuiNavAction::ScrollDown(2)),
+                TuiInputEvent::Nav(TuiNavAction::ScrollDown(2)),
+            ]
+        );
+
+        // 2. Split ESC + "[A" across reads must hold ESC until completion, never leaking "[A"
+        let mut split = b"\x1b".to_vec();
+        assert!(drain_tui_input_buffer(&mut split, 12, false).is_empty());
+        split.extend_from_slice(b"[A");
+        assert_eq!(
+            drain_tui_input_buffer(&mut split, 12, false),
+            vec![TuiInputEvent::Nav(TuiNavAction::ScrollUp(2))]
+        );
+        assert!(split.is_empty());
+
+        // 3. SGR mouse wheel up (64) and down (65) + left click (0) ignored cleanly
+        let mut mouse = b"\x1b[<64;80;12M\x1b[<65;80;12M\x1b[<0;10;5M\x1b[<0;10;5m".to_vec();
+        assert_eq!(
+            drain_tui_input_buffer(&mut mouse, 12, false),
+            vec![
+                TuiInputEvent::Nav(TuiNavAction::ScrollUp(3)),
+                TuiInputEvent::Nav(TuiNavAction::ScrollDown(3)),
+            ]
+        );
+        assert!(mouse.is_empty());
+
+        // 4. Standalone ESC on idle flush exits cleanly
+        let mut lone = b"\x1b".to_vec();
+        assert_eq!(
+            drain_tui_input_buffer(&mut lone, 12, true),
+            vec![TuiInputEvent::Nav(TuiNavAction::Exit)]
+        );
+
+        // 5. Word-aware wrapping avoids mid-word splits
+        let wrapped = wrap_line_word_aware("Electrons move during electrophilic addition reactions", 24);
+        assert_eq!(
+            wrapped,
+            vec![
+                "Electrons move during",
+                "electrophilic addition",
+                "reactions"
+            ]
+        );
+
+        // 6. Unknown GPU returns None rather than fabricating 192 GB/s percentage
+        assert!(estimate_dgpu_peak_gbs("Custom Vulkan Accelerator X99").is_none());
+        assert_eq!(estimate_dgpu_peak_gbs("NVIDIA GeForce RTX 4050 Laptop GPU"), Some(192.0));
+        assert_eq!(estimate_dgpu_peak_gbs("AMD Radeon RX 7900 XTX"), Some(960.0));
     }
 }
