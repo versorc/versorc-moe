@@ -31,11 +31,17 @@ Completed in commit `85f777c` (`35 files changed, 81 insertions(+), 1981 deletio
 | `versorc-compiler` | Folded & removed | `crates/versorc-cli/src/compiler/` (`versorc_cli::compiler`) | Embedded AOT `.gguf → .vrc v6` compiler directly inside `versorc-moe` |
 | `versorc-bridge-ffi` | Decoupled (`publish = false`) | `crates/versorc-bridge-ffi/` | Removed 1-line version string dependency from `versorc-cli`; C-ABI library remains intact and tested via `c_abi_dlopen` |
 
-### Verified Phase 1 CI Results (`85f777c`)
+### Verified Phase 1 CI Results (`85f777c` + Dead-Code Pruning Pass)
 - `cargo clippy --locked --workspace --all-targets -- -D warnings` (default & `--features moe`): **0 warnings**
-- `cargo test --locked --workspace --lib --release`: **0 failures** across all 7 remaining workspace members
-- `c_abi_dlopen` (`--release -- --ignored`): **PASS**
+- `cargo test --locked --workspace --lib --release` (default & `--features moe`): **0 failures** across all 7 remaining workspace members
+- `c_abi_dlopen` (`--release -- --ignored`): **PASS** (`1 passed, 0 failed`)
 - `crates/versorc-py/tests/test_py_smoke.py` (`VersorCMoePySmokeTest`): **4/4 OK**
+- Binaries verified: `./target/release/versorc-moe version` (`versorc-moe v0.1.0`) and `./target/release/versorc-audit --help`
+
+### Additional Safe Pruning Completed on `refactor/consolidate-v0.2`
+- Removed retired `crates/versorc-core/src/math/lsh_router.rs` (`397 LOC`, 0 active callers) and its re-exports in `crates/versorc-core/src/{lib.rs,math/mod.rs}`.
+- Removed legacy scratch benchmark targets `crates/versorc-core/src/bin/{jagged_sliced_gemm_benchmark,lut_gemm_benchmark}.rs` and `crates/versorc-core/benches/lut_gemm_bench.rs` (`~754 LOC` removed).
+- Updated stale provenance comments in `crates/versorc-audit/src/crucible/mod.rs`.
 
 ---
 

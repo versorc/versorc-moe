@@ -25,16 +25,3 @@ moe = []
 default = ["avx2"]
 avx2 = []
 
-[[bin]]
-name = "jagged_sliced_gemm_benchmark"
-path = "src/bin/jagged_sliced_gemm_benchmark.rs"
-
-[[bin]]
-name = "lut_gemm_benchmark"
-path = "src/bin/lut_gemm_benchmark.rs"
-
-[[bench]]
-name = "lut_gemm_bench"
-path = "benches/lut_gemm_bench.rs"
-harness = false
-

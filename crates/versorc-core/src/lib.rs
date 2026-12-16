@@ -53,9 +53,9 @@ pub use hal::{
 };
 pub use math::{
     avx2_dot_product_256, avx2_saxpy_block_256, maddness_lut_gemm_block_avx2, BcsrBlock,
-    BcsrMatrix, E8LatticeCodebook, JaggedSlicedFfnEngine, LshSignRouter, SubvectorLut,
-    BCSR_BLOCK_COLS, DEFAULT_BCSR_COLS, E8_CODEBOOK_SIZE, E8_DIMENSION, E8_NUM_CENTROIDS,
-    LSH_PROJECTION_DIM, MADDNESS_BLOCK_SIZE, MADDNESS_LUT_ENTRIES,
+    BcsrMatrix, E8LatticeCodebook, JaggedSlicedFfnEngine, SubvectorLut, BCSR_BLOCK_COLS,
+    DEFAULT_BCSR_COLS, E8_CODEBOOK_SIZE, E8_DIMENSION, E8_NUM_CENTROIDS, MADDNESS_BLOCK_SIZE,
+    MADDNESS_LUT_ENTRIES,
 };
 pub use profiler::{HardwareProfile, HardwareProfiler};
 pub use shm::{

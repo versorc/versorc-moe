@@ -12,8 +12,8 @@
 //   * E8 lattice codec ..... versorc_core::math::e8_lattice_decoder::E8LatticeCodebook
 //   * IP-RHT rotation ...... versorc_core::math::ip_rht::IpRht
 //   * DualRotor / Clifford . versorc_core::archive_legacy::clifford::CliffordBinarizedMatrix
-//   * W_ridge .............. versorc_compiler::AnalyticRidgeSolver
-//   * ARX-NCO / PUF ........ versorc_arx_hash::FrequencyModulatedPuf
+//   * W_ridge .............. versorc_cli::compiler::AnalyticRidgeSolver
+//   * ARX-NCO / PUF ........ versorc_core::arx_hash::FrequencyModulatedPuf
 //   * attention + RMSNorm .. versorc_runtime::{GqaAttentionLayer, rms_norm, KvCache, RoPeTable}
 //
 // Nothing above is reimplemented here. The only new code is the measurement
