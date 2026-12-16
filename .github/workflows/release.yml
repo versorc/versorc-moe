@@ -38,22 +38,49 @@ jobs:
           tar -czf "dist/versorc-moe-${TAG_NAME}-linux-x86_64.tar.gz" -C dist/pkg .
           rm -rf dist/pkg
 
-      - name: Build manylinux versorc-moe Python wheel with Maturin
+      - name: Build manylinux abi3 versorc-moe Python wheel with Maturin
         uses: PyO3/maturin-action@v1
         with:
           target: x86_64
-          args: --release --locked -m crates/versorc-py/Cargo.toml --out dist
+          args: --release --locked -m crates/versorc-py/Cargo.toml --out dist-wheels
           manylinux: auto
 
-      - name: Generate SHA256 checksums
+      - name: Copy wheels to release bundle and generate SHA256 checksums
         run: |
+          cp dist-wheels/*.whl dist/
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload release assets
+      - name: Upload wheel artifact for PyPI publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: versorc-moe-wheels
+          path: dist-wheels/*.whl
+
+      - name: Upload GitHub Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           generate_release_notes: true
+
+  publish-pypi:
+    name: Publish versorc-moe wheel to PyPI (Trusted Publishing)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built wheels
+        uses: actions/download-artifact@v4
+        with:
+          name: versorc-moe-wheels
+          path: dist-wheels
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
+          skip-existing: true

@@ -1209,7 +1209,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "versorc-arx-hash"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "versorc-core",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "versorc-audit"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
@@ -1230,10 +1230,10 @@ dependencies = [
  "toktrie",
  "versorc-arx-hash",
  "versorc-bridge-ffi",
- "versorc-cli",
  "versorc-compiler",
  "versorc-core",
  "versorc-math",
+ "versorc-moe",
  "versorc-runtime",
  "versorc-sys",
  "versorc-tiering",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "versorc-bridge-ffi"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "versorc-core",
@@ -1249,8 +1249,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "versorc-cli"
-version = "0.0.1"
+name = "versorc-compiler"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "rand 0.8.8",
+ "rand_chacha",
+ "rayon",
+ "versorc-arx-hash",
+ "versorc-core",
+ "versorc-math",
+]
+
+[[package]]
+name = "versorc-core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "rand 0.8.8",
+ "rand_chacha",
+ "rayon",
+ "serde",
+ "versorc-math",
+]
+
+[[package]]
+name = "versorc-math"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "934522daf89ee11523f394b4b18280c19832847d16505190ef74c59ae86751b5"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
+name = "versorc-moe"
+version = "0.1.0"
 dependencies = [
  "libc",
  "minijinja",
@@ -1266,53 +1302,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "versorc-compiler"
-version = "0.0.1"
-dependencies = [
- "bytemuck",
- "libc",
- "rand 0.8.8",
- "rand_chacha",
- "rayon",
- "versorc-arx-hash",
- "versorc-core",
- "versorc-math",
-]
-
-[[package]]
-name = "versorc-core"
-version = "0.0.1"
-dependencies = [
- "bytemuck",
- "libc",
- "rand 0.8.8",
- "rand_chacha",
- "rayon",
- "serde",
- "versorc-math",
-]
-
-[[package]]
-name = "versorc-math"
-version = "0.2.1"
-source = "git+https://github.com/versorc/versorc-math.git?tag=v0.2.1#f3e9bf4ee018dac2416568c4c158862427b54f01"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "versorc-py"
 version = "0.1.0"
 dependencies = [
  "pyo3",
- "versorc-cli",
  "versorc-core",
+ "versorc-moe",
  "versorc-runtime",
 ]
 
 [[package]]
 name = "versorc-runtime"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "libc",
@@ -1328,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "versorc-sys"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "sysinfo",
@@ -1336,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "versorc-tiering"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "aligned-vec",
  "ash",

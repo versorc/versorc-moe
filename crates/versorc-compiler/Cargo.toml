@@ -1,6 +1,6 @@
 [package]
 name = "versorc-compiler"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
@@ -16,8 +16,8 @@ moe = []
 
 [dependencies]
 bytemuck = { version = "1.18", features = ["derive"] }
-versorc-core = { path = "../versorc-core", version = "0.0.1" }
-versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.0.1" }
+versorc-core = { path = "../versorc-core", version = "0.1.0" }
+versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.1.0" }
 versorc-math = { workspace = true }
 libc = "0.2"
 rand = "0.8"

@@ -1,6 +1,6 @@
 [package]
 name = "versorc-tiering"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
@@ -28,5 +28,5 @@ io-uring = "0.7.15"
 [dev-dependencies]
 proptest = "1.5"
 tempfile = "3.27"
-versorc-core = { path = "../versorc-core" }
+versorc-core = { path = "../versorc-core", version = "0.1.0" }
 versorc-math = { workspace = true }

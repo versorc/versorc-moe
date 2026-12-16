@@ -17,7 +17,7 @@ crate-type = ["cdylib", "rlib"]
 moe = ["versorc-runtime/moe", "versorc-cli/moe"]
 
 [dependencies]
-pyo3 = { version = "0.26", features = ["extension-module"] }
-versorc-runtime = { path = "../versorc-runtime" }
-versorc-core = { path = "../versorc-core" }
-versorc-cli = { path = "../versorc-cli" }
+pyo3 = { version = "0.26", features = ["extension-module", "abi3-py39"] }
+versorc-runtime = { path = "../versorc-runtime", version = "0.1.0" }
+versorc-core = { path = "../versorc-core", version = "0.1.0" }
+versorc-cli = { package = "versorc-moe", path = "../versorc-cli", version = "0.1.0" }

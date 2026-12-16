@@ -1,6 +1,6 @@
 [package]
-name = "versorc-cli"
-version = "0.0.1"
+name = "versorc-moe"
+version = "0.1.0"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
@@ -17,12 +17,12 @@ default = ["moe"]
 moe = ["versorc-runtime/moe"]
 
 [dependencies]
-versorc-core = { path = "../versorc-core", version = "0.0.1" }
-versorc-compiler = { path = "../versorc-compiler", version = "0.0.1" }
-versorc-runtime = { path = "../versorc-runtime", version = "0.0.1" }
-versorc-tiering = { path = "../versorc-tiering", version = "0.0.1" }
-versorc-bridge-ffi = { path = "../versorc-bridge-ffi", version = "0.0.1" }
-versorc-sys = { path = "../versorc-sys", version = "0.0.1" }
+versorc-core = { path = "../versorc-core", version = "0.1.0" }
+versorc-compiler = { path = "../versorc-compiler", version = "0.1.0" }
+versorc-runtime = { path = "../versorc-runtime", version = "0.1.0" }
+versorc-tiering = { path = "../versorc-tiering", version = "0.1.0" }
+versorc-bridge-ffi = { path = "../versorc-bridge-ffi", version = "0.1.0" }
+versorc-sys = { path = "../versorc-sys", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 minijinja = { workspace = true }

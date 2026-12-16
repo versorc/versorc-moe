@@ -1,6 +1,6 @@
 [package]
 name = "versorc-core"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 authors = ["Versorc Contributors"]
 description = "VersorC Core: Zero-copy GGUF & .vrc mmap reader, Dual INT4 micro-kernels (Format A .vrc LUT & Format B BlockQ4K), AVX2/FMA SIMD HAL, and 64B-aligned elastic VMM."

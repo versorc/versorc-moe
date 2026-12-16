@@ -1,6 +1,6 @@
 [package]
 name = "versorc-runtime"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 authors = ["Versorc Contributors"]
 license = "Apache-2.0"
@@ -20,8 +20,8 @@ experimental_sparsity = []
 experimental_collapse = []
 
 [dependencies]
-versorc-core = { path = "../versorc-core", version = "0.0.1" }
-versorc-tiering = { path = "../versorc-tiering", version = "0.0.1" }
+versorc-core = { path = "../versorc-core", version = "0.1.0" }
+versorc-tiering = { path = "../versorc-tiering", version = "0.1.0" }
 parking_lot = "0.12"
 bytemuck = { version = "1.18", features = ["derive"] }
 versorc-math = { workspace = true }
