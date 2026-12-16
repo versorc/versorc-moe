@@ -9,11 +9,11 @@
 [![Bindings: C-ABI | PyO3](https://img.shields.io/badge/Bindings-C--ABI%20%7C%20PyO3-yellow.svg)](crates/versorc-bridge-ffi)
 [![Hugging Face: VersorC](https://img.shields.io/badge/Hugging%20Face-VersorC%20.vrc%20Models-ffd21e.svg)](https://huggingface.co/VersorC)
 
-**VersorC MoE** is a pure-Rust, vendor-neutral **Vulkan 1.3** inference engine built for **Mixture-of-Experts (MoE)** models on consumer and workstation hardware. It combines **geometric-algebra weight and KV-cache compression** ([`versorc-math`](https://github.com/versorc/versorc-math)) with **four-tier heterogeneous memory stratification** (Discrete GPU VRAM + Integrated GPU UMA & Zero-Copy GTT + Host DDR5 Staging + Linux `io_uring` NVMe SSD), an ahead-of-time streaming `.gguf` → `.vrc v6` compiler, a 64-byte cache-aligned terminal UI, and a multi-protocol HTTP server for coding harnesses and Python workflows.
+**VersorC MoE** is a pure-Rust inference engine designed for **Mixture-of-Experts (MoE)** models on consumer and workstation hardware. Built on portable **Vulkan 1.3** compute, it pairs **geometric-algebra weight and KV-cache compression** ([`versorc-math`](https://github.com/versorc/versorc-math)) with **four-tier heterogeneous memory stratification** (discrete GPU VRAM, integrated GPU UMA & zero-copy GTT, host DDR5 staging, and Linux `io_uring` NVMe) so large sparse models run smoothly across everyday GPU setups.
 
-**Run a 30.5B MoE model (`Qwen3-30B-A3B`) at `29.3–31.1 tok/s` decode and `163.2 tok/s` prefill on a 6 GB laptop GPU + 16 GB RAM**—with `0` major page faults, `1.36 GB` host RSS, and valid JSON tool calls in `1.16 s`.
+It ships as a single self-contained binary with an ahead-of-time streaming `.gguf` → `.vrc v6` compiler, a 64-byte cache-aligned terminal UI, native Python bindings (`versorc-moe`), and a multi-protocol HTTP server for coding agents (`Hermes`, `Claude Code`, `OpenCode`, `Cline`, `Aider`, `Continue`).
 
-Zero CUDA dependencies. Zero Python runtime dependencies.
+**Run a 30.5B MoE model (`Qwen3-30B-A3B`) at `29.3–31.6 tok/s` decode and `163.2 tok/s` prefill on a 6 GB laptop GPU + 16 GB RAM**—with `0` major page faults, `1.36 GB` host RSS, and valid JSON tool calls in `1.16 s`.
 
 ---
 
