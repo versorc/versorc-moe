@@ -25,7 +25,7 @@ versorc-math = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 libc = "0.2"
-rand = "0.8"
+rand = "0.10"
 rand_chacha = "0.3"
 tempfile = "3.27"
 chrono = "0.4"

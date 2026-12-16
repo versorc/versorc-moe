@@ -20,6 +20,6 @@ versorc-core = { path = "../versorc-core", version = "0.1.0" }
 versorc-arx-hash = { path = "../versorc-arx-hash", version = "0.1.0" }
 versorc-math = { workspace = true }
 libc = "0.2"
-rand = "0.8"
+rand = "0.10"
 rand_chacha = "0.3"
 rayon = "1.10"
