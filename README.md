@@ -2,9 +2,11 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![CI](https://github.com/versorc/versorc-moe/actions/workflows/ci.yml/badge.svg)](https://github.com/versorc/versorc-moe/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/versorc/versorc-moe?color=brightgreen)](https://github.com/versorc/versorc-moe/releases/tag/v0.1.0)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25263134.svg)](https://doi.org/10.5281/zenodo.25263134)
 [![Rust: 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![Compute: Vulkan 1.3 | AVX2](https://img.shields.io/badge/Compute-Vulkan%201.3%20%7C%20AVX2-red.svg)](crates/versorc-tiering)
-[![Math: versorc-math](https://img.shields.io/badge/Math-versorc--math%20v0.2.1-purple.svg)](https://github.com/versorc/versorc-math)
+[![Math: versorc-math](https://img.shields.io/badge/Math-versorc--math%20v0.2.1-purple.svg)](https://crates.io/crates/versorc-math)
 [![API: OpenAI | Anthropic | Ollama](https://img.shields.io/badge/API-OpenAI%20%7C%20Anthropic%20%7C%20Ollama-green.svg)](crates/versorc-cli)
 [![Bindings: C-ABI | PyO3](https://img.shields.io/badge/Bindings-C--ABI%20%7C%20PyO3-yellow.svg)](crates/versorc-bridge-ffi)
 [![Hugging Face: VersorC](https://img.shields.io/badge/Hugging%20Face-VersorC%20.vrc%20Models-ffd21e.svg)](https://huggingface.co/VersorC)
