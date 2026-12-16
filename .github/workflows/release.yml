@@ -38,15 +38,12 @@ jobs:
           tar -czf "dist/versorc-moe-${TAG_NAME}-linux-x86_64.tar.gz" -C dist/pkg .
           rm -rf dist/pkg
 
-      - name: Set up Python and build versorc-py wheel
-        uses: actions/setup-python@v5
+      - name: Build manylinux versorc-moe Python wheel with Maturin
+        uses: PyO3/maturin-action@v1
         with:
-          python-version: "3.12"
-
-      - name: Build Python wheel with Maturin
-        run: |
-          python3 -m pip install --upgrade pip maturin
-          maturin build --release --locked -m crates/versorc-py/Cargo.toml --out dist
+          target: x86_64
+          args: --release --locked -m crates/versorc-py/Cargo.toml --out dist
+          manylinux: auto
 
       - name: Generate SHA256 checksums
         run: |

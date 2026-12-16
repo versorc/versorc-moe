@@ -6655,7 +6655,10 @@ mod tests {
         };
 
         let temp_dir = std::env::temp_dir();
-        let vrc_path = temp_dir.join("test_vram_full_model_clifford3_parity.vrc");
+        let vrc_path = temp_dir.join(format!(
+            "test_vram_full_model_clifford3_parity_{}.vrc",
+            std::process::id()
+        ));
 
         let header = VrcAutonomousHeader {
             magic: VRC_MAGIC_V6,

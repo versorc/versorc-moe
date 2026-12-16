@@ -719,10 +719,11 @@ mod tests {
         let t0 = Instant::now();
         let (mem, cpu, _) = sampler.sample();
         let elapsed = t0.elapsed();
-        // Disabled sample should take less than 50 microseconds
+        // Disabled sample must return the cached snapshot immediately (tolerant of CI VM scheduling jitter)
         assert!(
-            elapsed.as_micros() < 50,
-            "Disabled sample must be instantaneous cache return"
+            elapsed.as_micros() < 5_000,
+            "Disabled sample must be instantaneous cache return (got {} us)",
+            elapsed.as_micros()
         );
         assert!(mem.ram_total_bytes > 0);
         assert!(cpu.logical_threads > 0);

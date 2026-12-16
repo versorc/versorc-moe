@@ -1,6 +1,6 @@
 [package]
 name = "versorc-py"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 description = "VersorC Python Bridge: PyO3 native bindings for the VersorC MoE runtime."
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [lib]
-name = "versorc_py"
+name = "versorc_moe"
 crate-type = ["cdylib", "rlib"]
 
 [features]

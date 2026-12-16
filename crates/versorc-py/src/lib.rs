@@ -1,5 +1,5 @@
 // ============================================================================
-// versorc_py — PyO3 bindings for the VersorC Dense INT4 & MoE v6 runtimes.
+// versorc_moe — PyO3 Python bindings for the VersorC MoE & Dense v6 runtimes.
 //
 // Exposes `VrcEngine` over the same code paths the CLI uses:
 // `versorc_cli::serve::load_configured_backend_with_dram_and_ctx` performs
@@ -30,7 +30,7 @@ use versorc_runtime::DeviceTarget;
 /// failing test is a real regression and not sampling noise.
 const DETERMINISTIC_RNG: f32 = 0.42;
 
-#[pyclass(module = "versorc_py")]
+#[pyclass(module = "versorc_moe")]
 pub struct VrcEngine {
     backend: InferenceBackend,
     tokenizer: VersorCTokenizer,
@@ -327,7 +327,7 @@ impl VrcEngine {
 }
 
 #[pymodule]
-fn versorc_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn versorc_moe(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<VrcEngine>()?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("SUPPORTED_DEVICES", vec!["cpu", "igpu", "dgpu", "auto"])?;

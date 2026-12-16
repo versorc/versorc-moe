@@ -3,9 +3,9 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "versorc-py"
-version = "0.0.1"
-description = "Native PyO3 bindings for the VersorC multi-tier Vulkan 1.3 MoE inference engine."
+name = "versorc-moe"
+version = "0.1.0"
+description = "Native PyO3 bindings for the VersorC MoE multi-tier Vulkan 1.3 inference engine."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.9"
@@ -22,6 +22,6 @@ classifiers = [
 
 [tool.maturin]
 manifest-path = "Cargo.toml"
-module-name = "versorc_py"
+module-name = "versorc_moe"
 features = ["moe"]
 bindings = "pyo3"

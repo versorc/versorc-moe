@@ -3,7 +3,7 @@
 Run from the repo root after building the extension module:
 
     cargo build --release -p versorc-py
-    mkdir -p build/py && cp target/release/libversorc_py.so build/py/versorc_py.so
+    mkdir -p build/py && cp target/release/libversorc_moe.so build/py/versorc_moe.so
     PYTHONPATH=build/py python3 crates/versorc-py/tests/test_py_binding.py
 """
 import os
@@ -16,14 +16,14 @@ DEVICE = os.environ.get("VERSORC_DEVICE", "cpu")
 
 
 def main() -> int:
-    import versorc_py
+    import versorc_moe
 
-    print(f"versorc_py {versorc_py.__version__} | devices={versorc_py.SUPPORTED_DEVICES}")
+    print(f"versorc_moe {versorc_moe.__version__} | devices={versorc_moe.SUPPORTED_DEVICES}")
     if not os.path.exists(MODEL):
         print(f"FAIL: model not found: {MODEL}")
         return 1
 
-    engine = versorc_py.VrcEngine(MODEL, device=DEVICE)
+    engine = versorc_moe.VrcEngine(MODEL, device=DEVICE)
     print(f"loaded: {engine!r}")
 
     text = engine.generate("def add(a, b):", max_tokens=24, temperature=0.7)
@@ -56,7 +56,7 @@ def main() -> int:
     assert metrics["vocab_size"] > 100_000, "tokenizer not loaded"
 
     # error paths must raise, not silently succeed
-    for bad in (lambda: versorc_py.VrcEngine("/nonexistent.vrc"),
+    for bad in (lambda: versorc_moe.VrcEngine("/nonexistent.vrc"),
                 lambda: engine.generate("   "),
                 lambda: engine.chat([])):
         try:

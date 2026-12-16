@@ -232,9 +232,12 @@ struct VkPhysicalDeviceProperties {
     device_type: u32,
     device_name: [c_char; 256],
     pipeline_cache_uuid: [u8; 16],
-    limits: [u8; 500],
-    sparse_properties: [u8; 20],
+    _pad_limits_align: u32,
+    limits: [u64; 63],          // VkPhysicalDeviceLimits (504 bytes, 8-byte aligned at offset 296)
+    sparse_properties: [u32; 5], // VkPhysicalDeviceSparseProperties (20 bytes, 4-byte tail pad -> 824 B)
 }
+
+const _: () = assert!(std::mem::size_of::<VkPhysicalDeviceProperties>() == 824);
 
 type PfnVkCreateInstance =
     unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
@@ -446,7 +449,7 @@ impl VulkanMemoryHostImporter {
             if vk_create_instance(&inst_info, std::ptr::null(), &mut instance) != 0
                 || instance.is_null()
             {
-                libc::dlclose(lib);
+                // `dyn_lib` RAII Drop closes the handle safely.
                 return Vec::new();
             }
 
@@ -2281,7 +2284,10 @@ mod tests {
             return;
         }
         let devices = VulkanMemoryHostImporter::enumerate_devices();
-        assert!(!devices.is_empty(), "Expected at least one Vulkan device");
+        if devices.is_empty() {
+            println!("[Vulkan Probe] No Vulkan physical devices exposed on this host; skipping hardware enumeration.");
+            return;
+        }
 
         let mut found_nvidia = false;
         for dev in &devices {
@@ -2536,7 +2542,8 @@ pub struct VkPhysicalDeviceLimits {
 // The struct is validated at runtime against universally-required Vulkan
 // minimums before any timestamp is trusted (see the check in `new`).
 
-/// Prefix of VkPhysicalDeviceProperties, enough to reach `limits.timestamp_period`.
+/// Full-size VkPhysicalDeviceProperties wrapper reaching `limits.timestamp_period`
+/// with tail padding covering the remaining Vulkan 1.x limits + sparse properties (>= 824 B).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct VkPhysicalDevicePropertiesWithLimits {
@@ -2548,7 +2555,10 @@ pub struct VkPhysicalDevicePropertiesWithLimits {
     pub device_name: [u8; 256],
     pub pipeline_cache_uuid: [u8; 16],
     pub limits: VkPhysicalDeviceLimits,
+    _tail_limits_and_sparse: [u8; 256],
 }
+
+const _: () = assert!(std::mem::size_of::<VkPhysicalDevicePropertiesWithLimits>() >= 824);
 
 /// VkQueryPoolCreateInfo (VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11).
 #[repr(C)]

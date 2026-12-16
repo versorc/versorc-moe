@@ -95,14 +95,14 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### Python — In-Process Native Bindings (`versorc-py` via Maturin/PyO3)
+### Python — In-Process Native Bindings (`versorc-moe` via Maturin/PyO3)
 ```bash
 cd crates/versorc-py && pip install maturin && maturin develop --release
 ```
 ```python
-import versorc_py
+import versorc_moe
 
-engine = versorc_py.VrcEngine(
+engine = versorc_moe.VrcEngine(
     "models/qwen3-30b-a3b-mixed-c4-e8.vrc",
     device="auto",   # Multi-tier Vulkan 1.3 (dGPU VRAM + iGPU UMA/GTT + DDR5 + NVMe)
     ctx_size=4096,   # or 65536 (auto-selects TurboQuant64 KV cache)
