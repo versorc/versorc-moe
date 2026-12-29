@@ -2,66 +2,29 @@
 // VERSORC-CORE: INCOHERENCE PROCESSING VIA RANDOMIZED HADAMARD TRANSFORM (IP-RHT)
 // License: Apache-2.0
 //
-// Fast Walsh-Hadamard Transform in O(N log N) with Rademacher sign scramblers
-// S in {-1, +1}^N. Orthogonally smears activation and weight outliers into an
-// isotropic Gaussian distribution, enabling optimal sub-byte & lattice quantization.
-//
-// Mathematical Invariant:
-// R = (1 / sqrt(N)) * H_N * S
-// R^T * R = I (Strict Orthonormal Isometry)
-// <R(u), R(v)> == <u, v>
+// Delegates FWHT and Rademacher sign scrambling directly to
+// `versorc_math::versor::DyadicWalshVersor` so CPU, AOT compiler, and GPU
+// shaders share one exact sign and rotation contract.
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Deterministic Rademacher sign generator and Randomized Hadamard Transformer.
+/// Deterministic Rademacher sign generator and Randomized Hadamard Transformer
+/// backed by `versorc_math::versor::DyadicWalshVersor`.
 #[derive(Debug, Clone)]
 pub struct IpRht {
+    versor: versorc_math::versor::DyadicWalshVersor,
     dim: usize,
-    block_size: usize,
-    rademacher_signs: Vec<f32>,
-    norm_factor: f32,
 }
 
 impl IpRht {
     /// Creates an IP-RHT operator for dimension `dim`.
-    /// If `dim` is a power of 2, operates globally. If not, operates in block-diagonal
-    /// Walsh-Hadamard blocks (e.g. 128-dim blocks for Qwen 896/5120), preserving exact isometry.
+    /// Delegates block selection, seeding, and sign generation to `DyadicWalshVersor`.
     pub fn new(dim: usize, seed: u64) -> Self {
-        let block_size = if dim.is_power_of_two() {
-            dim
-        } else {
-            let mut b = 256;
-            while b >= 64 {
-                if dim.is_multiple_of(b) {
-                    break;
-                }
-                b /= 2;
-            }
-            assert!(
-                b >= 64 && dim.is_multiple_of(b),
-                "Dimension {} must be divisible by at least 64",
-                dim
-            );
-            b
-        };
-
-        let mut signs = Vec::with_capacity(dim);
-        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-        for _ in 0..dim {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let bit = (state >> 33) & 1;
-            signs.push(if bit == 0 { 1.0f32 } else { -1.0f32 });
-        }
-
-        let norm_factor = 1.0 / (block_size as f32).sqrt();
-
         Self {
+            versor: versorc_math::versor::DyadicWalshVersor::new(dim, seed),
             dim,
-            block_size,
-            rademacher_signs: signs,
-            norm_factor,
         }
     }
 
@@ -71,40 +34,15 @@ impl IpRht {
     }
 
     /// In-place Fast Walsh-Hadamard Transform (FWHT) in O(N log N).
-    /// Operates purely via additions and subtractions (0 floating-point multiplications).
+    #[inline(always)]
     pub fn fwht_in_place(data: &mut [f32]) {
-        let n = data.len();
-        assert!(n.is_power_of_two(), "Slice length must be a power of 2");
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            if is_x86_feature_detected!("avx2") && n >= 8 {
-                unsafe {
-                    Self::fwht_avx2(data);
-                    return;
-                }
-            }
-        }
-
-        Self::fwht_scalar(data);
+        versorc_math::versor::DyadicWalshVersor::fwht_in_place(data);
     }
 
     /// Scalar reference FWHT.
-    #[inline]
+    #[inline(always)]
     pub fn fwht_scalar(data: &mut [f32]) {
-        let n = data.len();
-        let mut h = 1;
-        while h < n {
-            for i in (0..n).step_by(h * 2) {
-                for j in i..i + h {
-                    let u = data[j];
-                    let v = data[j + h];
-                    data[j] = u + v;
-                    data[j + h] = u - v;
-                }
-            }
-            h *= 2;
-        }
+        versorc_math::versor::DyadicWalshVersor::fwht_scalar(data);
     }
 
     /// AVX2-accelerated FWHT utilizing 8-lane SIMD for butterfly stages h >= 8.
@@ -118,7 +56,6 @@ impl IpRht {
         let n = data.len();
         let mut h = 1;
 
-        // Stages with butterfly stride h < 8: scalar loop
         while h < 8 && h < n {
             for i in (0..n).step_by(h * 2) {
                 for j in i..i + h {
@@ -131,7 +68,6 @@ impl IpRht {
             h *= 2;
         }
 
-        // Stages with butterfly stride h >= 8: 8-way AVX2 SIMD
         while h < n {
             for i in (0..n).step_by(h * 2) {
                 let mut j = i;
@@ -164,48 +100,19 @@ impl IpRht {
     }
 
     /// Applies forward IP-RHT: y = (1 / sqrt(B)) * H_B * (S . x).
-    /// Isometrically smears outliers across all N coordinates.
     pub fn forward(&self, input: &[f32], output: &mut [f32]) {
         assert_eq!(input.len(), self.dim);
         assert_eq!(output.len(), self.dim);
-
-        // 1. Pointwise multiplication by Rademacher signs S
-        for i in 0..self.dim {
-            output[i] = input[i] * self.rademacher_signs[i];
-        }
-
-        // 2. Fast Walsh-Hadamard Transform in-place per block
-        for chunk in output.chunks_exact_mut(self.block_size) {
-            Self::fwht_in_place(chunk);
-            for v in chunk.iter_mut() {
-                *v *= self.norm_factor;
-            }
-        }
+        output.copy_from_slice(input);
+        self.versor.apply_in_place(output);
     }
 
     /// Applies inverse IP-RHT: x = S . ((1 / sqrt(B)) * H_B * y).
-    /// Exactly recovers original coordinates up to machine precision.
     pub fn inverse(&self, input: &[f32], output: &mut [f32]) {
         assert_eq!(input.len(), self.dim);
         assert_eq!(output.len(), self.dim);
-
         output.copy_from_slice(input);
-
-        // 1. Fast Walsh-Hadamard Transform in-place per block (H = H^T)
-        for chunk in output.chunks_exact_mut(self.block_size) {
-            Self::fwht_in_place(chunk);
-            for v in chunk.iter_mut() {
-                *v *= self.norm_factor;
-            }
-        }
-
-        // 2. Apply Rademacher signs S
-        for (slot, &sign) in output[..self.dim]
-            .iter_mut()
-            .zip(&self.rademacher_signs[..self.dim])
-        {
-            *slot *= sign;
-        }
+        self.versor.invert_in_place(output);
     }
 }
 

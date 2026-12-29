@@ -92,7 +92,6 @@ unsafe impl Sync for VulkanDensePrimitivesPipeline {}
 impl VulkanDensePrimitivesPipeline {
     /// Creates pipelines for all dense transformer primitives on the specified GPU device.
     pub fn create(device: Arc<GpuDeviceContext>) -> Result<Self, String> {
-        let entry_name = c"main";
 
         // 1. Descriptor Pool (enough for RMSNorm, RoPE, and SiLU-Mul)
         let pool_sizes = [vk::DescriptorPoolSize::default()
@@ -148,30 +147,13 @@ impl VulkanDensePrimitivesPipeline {
                 .map_err(|e| format!("Failed to create rmsnorm pipeline layout: {}", e))?
         };
 
-        let rms_spv = ash::util::read_spv(&mut std::io::Cursor::new(RMSNORM_SPV))
-            .map_err(|e| format!("Failed to parse rmsnorm SPIR-V: {}", e))?;
-        let rms_sm_info = vk::ShaderModuleCreateInfo::default().code(&rms_spv);
-        let rms_shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&rms_sm_info, None)
-                .map_err(|e| format!("Failed to create rmsnorm shader module: {}", e))?
-        };
-        let rms_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(rms_shader_module)
-            .name(entry_name);
-        let rms_pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(rms_stage)
-            .layout(rmsnorm_pipe_layout);
-        let rmsnorm_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[rms_pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines for rmsnorm failed: {}", e))?;
-            device.device.destroy_shader_module(rms_shader_module, None);
-            pipes[0]
-        };
+        let rmsnorm_pipeline = device.create_compute_pipeline_with_contract(
+            RMSNORM_SPV,
+            rmsnorm_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Wave32Or64,
+            "rmsnorm",
+        )?;
 
         // 3. RoPE Descriptor Set Layout (1 storage buffer: in_out)
         let rope_bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -202,32 +184,13 @@ impl VulkanDensePrimitivesPipeline {
                 .map_err(|e| format!("Failed to create rope pipeline layout: {}", e))?
         };
 
-        let rope_spv = ash::util::read_spv(&mut std::io::Cursor::new(ROPE_SPV))
-            .map_err(|e| format!("Failed to parse rope SPIR-V: {}", e))?;
-        let rope_sm_info = vk::ShaderModuleCreateInfo::default().code(&rope_spv);
-        let rope_shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&rope_sm_info, None)
-                .map_err(|e| format!("Failed to create rope shader module: {}", e))?
-        };
-        let rope_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(rope_shader_module)
-            .name(entry_name);
-        let rope_pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(rope_stage)
-            .layout(rope_pipe_layout);
-        let rope_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[rope_pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines for rope failed: {}", e))?;
-            device
-                .device
-                .destroy_shader_module(rope_shader_module, None);
-            pipes[0]
-        };
+        let rope_pipeline = device.create_compute_pipeline_with_contract(
+            ROPE_SPV,
+            rope_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Any,
+            "rope",
+        )?;
 
         // 4. SiLU-Mul Descriptor Set Layout (3 storage buffers: gate, up, act)
         let silu_bindings = [
@@ -270,32 +233,13 @@ impl VulkanDensePrimitivesPipeline {
                 .map_err(|e| format!("Failed to create silu_mul pipeline layout: {}", e))?
         };
 
-        let silu_spv = ash::util::read_spv(&mut std::io::Cursor::new(SILU_MUL_SPV))
-            .map_err(|e| format!("Failed to parse silu_mul SPIR-V: {}", e))?;
-        let silu_sm_info = vk::ShaderModuleCreateInfo::default().code(&silu_spv);
-        let silu_shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&silu_sm_info, None)
-                .map_err(|e| format!("Failed to create silu_mul shader module: {}", e))?
-        };
-        let silu_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(silu_shader_module)
-            .name(entry_name);
-        let silu_pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(silu_stage)
-            .layout(silu_mul_pipe_layout);
-        let silu_mul_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[silu_pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines for silu_mul failed: {}", e))?;
-            device
-                .device
-                .destroy_shader_module(silu_shader_module, None);
-            pipes[0]
-        };
+        let silu_mul_pipeline = device.create_compute_pipeline_with_contract(
+            SILU_MUL_SPV,
+            silu_mul_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Any,
+            "silu_mul",
+        )?;
 
         // 5. Allocate Descriptor Sets
         let set_layouts = [rmsnorm_desc_layout, rope_desc_layout, silu_mul_desc_layout];

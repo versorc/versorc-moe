@@ -69,6 +69,7 @@ pub struct ResolvedRemoteSource {
     pub url: String,
     pub filename: String,
     pub vrc_stem: String,
+    pub hf_repo_and_path: Option<(String, String)>,
 }
 
 pub fn print_curated_registry() {
@@ -133,6 +134,7 @@ pub fn parse_remote_spec(spec: &str) -> Result<ResolvedRemoteSource, String> {
                 url,
                 filename: m.filename.to_string(),
                 vrc_stem: m.vrc_stem.to_string(),
+                hf_repo_and_path: Some((m.repo_id.to_string(), m.filename.to_string())),
             });
         }
     }
@@ -177,6 +179,7 @@ pub fn parse_remote_spec(spec: &str) -> Result<ResolvedRemoteSource, String> {
             url,
             vrc_stem: sanitize_stem(&filename),
             filename,
+            hf_repo_and_path: Some((repo_id.to_string(), file_path.to_string())),
         });
     }
 
@@ -194,6 +197,7 @@ pub fn parse_remote_spec(spec: &str) -> Result<ResolvedRemoteSource, String> {
             url: trimmed.to_string(),
             vrc_stem: sanitize_stem(&filename),
             filename,
+            hf_repo_and_path: None,
         });
     }
 
@@ -203,7 +207,172 @@ pub fn parse_remote_spec(spec: &str) -> Result<ResolvedRemoteSource, String> {
     ))
 }
 
-fn download_with_resume(url: &str, dest_path: &Path) -> Result<(), String> {
+fn sidecar_sha256_path(file_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.sha256", file_path.display()))
+}
+
+fn file_mtime_nanos(path: &Path) -> u128 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn fetch_hf_lfs_metadata(repo_id: &str, file_path: &str) -> Result<Option<(u64, String)>, String> {
+    let api_url = format!(
+        "https://huggingface.co/api/models/{}/tree/main?recursive=true",
+        repo_id
+    );
+    let hf_token = std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    let mut curl = Command::new("curl");
+    curl.args(["-fsSL", "--max-time", "20"]);
+    if let Some(ref tok) = hf_token {
+        curl.args(["-H", &format!("Authorization: Bearer {}", tok.trim())]);
+    }
+    curl.arg(&api_url);
+    let out = curl
+        .output()
+        .map_err(|e| format!("Failed to query HuggingFace LFS metadata via curl: {}", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "HuggingFace LFS metadata query failed for '{}' (HTTP/curl status {})",
+            repo_id,
+            out.status.code().unwrap_or(1)
+        ));
+    }
+    let entries: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Failed to parse HuggingFace tree JSON: {}", e))?;
+    let Some(arr) = entries.as_array() else {
+        return Ok(None);
+    };
+    for item in arr {
+        if item.get("path").and_then(|p| p.as_str()) == Some(file_path) {
+            if let Some(lfs) = item.get("lfs") {
+                if let (Some(sz), Some(oid)) = (
+                    lfs.get("size").and_then(|s| s.as_u64()),
+                    lfs.get("oid").and_then(|o| o.as_str()),
+                ) {
+                    if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Ok(Some((sz, oid.to_ascii_lowercase())));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    if let Ok(out) = Command::new("sha256sum").arg(path).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(hex) = text.split_whitespace().next() {
+                if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(hex.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("shasum").args(["-a", "256"]).arg(path).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(hex) = text.split_whitespace().next() {
+                if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(hex.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Unable to compute SHA-256 for '{}' (neither sha256sum nor shasum succeeded)",
+        path.display()
+    ))
+}
+
+fn write_sha256_sidecar(file_path: &Path, expected_oid: &str, size: u64) -> Result<(), String> {
+    let mtime_ns = file_mtime_nanos(file_path);
+    let sidecar = sidecar_sha256_path(file_path);
+    let tmp = PathBuf::from(format!("{}.tmp", sidecar.display()));
+    let content = format!("{}  {}  {}\n", expected_oid.to_ascii_lowercase(), size, mtime_ns);
+    fs::write(&tmp, content)
+        .map_err(|e| format!("Failed to write SHA-256 sidecar {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, &sidecar)
+        .map_err(|e| format!("Failed to finalize SHA-256 sidecar {}: {}", sidecar.display(), e))
+}
+
+fn sidecar_matches_file(file_path: &Path, expected_oid: &str, expected_size: u64) -> bool {
+    let sidecar = sidecar_sha256_path(file_path);
+    let Ok(raw) = fs::read_to_string(&sidecar) else {
+        return false;
+    };
+    let mut parts = raw.split_whitespace();
+    let (Some(oid), Some(sz_s), Some(mt_s)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let actual_size = fs::metadata(file_path).map(|m| m.len()).unwrap_or(0);
+    let actual_mtime = file_mtime_nanos(file_path);
+    oid.eq_ignore_ascii_case(expected_oid)
+        && sz_s.parse::<u64>().ok() == Some(expected_size)
+        && actual_size == expected_size
+        && mt_s.parse::<u128>().ok() == Some(actual_mtime)
+}
+
+fn verify_file_integrity(
+    file_path: &Path,
+    expected_lfs: Option<(u64, &str)>,
+    force_rehash: bool,
+) -> Result<(), String> {
+    if let Some((expected_size, expected_oid)) = expected_lfs {
+        let actual_size = fs::metadata(file_path)
+            .map_err(|e| format!("Failed to stat {}: {}", file_path.display(), e))?
+            .len();
+        if actual_size != expected_size {
+            return Err(format!(
+                "Size mismatch for '{}': expected {} bytes, got {} bytes",
+                file_path.display(),
+                expected_size,
+                actual_size
+            ));
+        }
+        if !force_rehash && sidecar_matches_file(file_path, expected_oid, expected_size) {
+            return Ok(());
+        }
+        println!("\x1b[36m[HUB] Verifying SHA-256 ({})...\x1b[0m", expected_oid);
+        let actual_oid = compute_file_sha256(file_path)?;
+        if actual_oid != expected_oid.to_ascii_lowercase() {
+            return Err(format!(
+                "SHA-256 mismatch for '{}': expected {}, got {}",
+                file_path.display(),
+                expected_oid,
+                actual_oid
+            ));
+        }
+        write_sha256_sidecar(file_path, expected_oid, expected_size)?;
+    }
+
+    if file_path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("vrc"))
+        || file_path.to_string_lossy().ends_with(".vrc.part")
+    {
+        // Validate VRC6 header bounds strictly before trusting any container.
+        crate::core::vrc::VrcAutonomousModel::open(file_path)
+            .map_err(|e| format!("VRC6 structural verification failed for '{}': {}", file_path.display(), e))?;
+    }
+    Ok(())
+}
+
+fn download_with_resume(
+    url: &str,
+    dest_path: &Path,
+    expected_lfs: Option<(u64, &str)>,
+) -> Result<(), String> {
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create model directory {}: {}", parent.display(), e))?;
@@ -262,6 +431,13 @@ fn download_with_resume(url: &str, dest_path: &Path) -> Result<(), String> {
     };
 
     if downloaded {
+        verify_file_integrity(&part_path, expected_lfs, true).inspect_err(|_| {
+            // Keep corrupted partial file out of the final store path.
+            eprintln!(
+                "\x1b[31m[HUB] Integrity check failed on '{}'; refusing to finalize.\x1b[0m",
+                part_path.display()
+            );
+        })?;
         fs::rename(&part_path, dest_path).map_err(|e| {
             format!(
                 "Failed to finalize downloaded model {}: {}",
@@ -269,6 +445,11 @@ fn download_with_resume(url: &str, dest_path: &Path) -> Result<(), String> {
                 e
             )
         })?;
+        if let Some((expected_size, expected_oid)) = expected_lfs {
+            // Refresh sidecar mtime/metadata at final path.
+            let _ = fs::remove_file(sidecar_sha256_path(&part_path));
+            let _ = write_sha256_sidecar(dest_path, expected_oid, expected_size);
+        }
     }
     Ok(())
 }
@@ -313,6 +494,26 @@ pub fn pull_and_prepare(
     force: bool,
     extra_compile_args: &[String],
 ) -> Result<PathBuf, String> {
+    pull_and_prepare_with_verify(
+        spec,
+        dest_dir_override,
+        no_compile,
+        prune_gguf,
+        force,
+        false,
+        extra_compile_args,
+    )
+}
+
+pub fn pull_and_prepare_with_verify(
+    spec: &str,
+    dest_dir_override: Option<&Path>,
+    no_compile: bool,
+    prune_gguf: bool,
+    force: bool,
+    verify: bool,
+    extra_compile_args: &[String],
+) -> Result<PathBuf, String> {
     let remote = parse_remote_spec(spec)?;
     let store_dir = dest_dir_override
         .map(PathBuf::from)
@@ -323,8 +524,8 @@ pub fn pull_and_prepare(
     let is_direct_vrc = remote.filename.to_ascii_lowercase().ends_with(".vrc");
     let target_vrc = store_dir.join(format!("{}.vrc", remote.vrc_stem));
 
-    // Reuse an existing local `.vrc` unless `--force` is specified.
-    if !force && !no_compile {
+    // Reuse an existing local `.vrc` unless `--force`, `--verify`, or `--no-compile` is specified.
+    if !force && !verify && !no_compile {
         if target_vrc.is_file() {
             println!(
                 "\x1b[32m[HUB] Model already ready: {}\x1b[0m",
@@ -342,14 +543,78 @@ pub fn pull_and_prepare(
         }
     }
 
+    let expected_lfs = if let Some((ref repo_id, ref file_path)) = remote.hf_repo_and_path {
+        match fetch_hf_lfs_metadata(repo_id, file_path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                eprintln!("\x1b[33m[HUB WARN] {} — proceeding with local container check only.\x1b[0m", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let raw_dest = store_dir.join(&remote.filename);
+    if !force && verify && !raw_dest.is_file() {
+        if target_vrc.is_file() {
+            verify_file_integrity(
+                &target_vrc,
+                if is_direct_vrc {
+                    expected_lfs.as_ref().map(|(s, o)| (*s, o.as_str()))
+                } else {
+                    None
+                },
+                true,
+            )?;
+            println!(
+                "\x1b[32m[HUB] Verified local container: {}\x1b[0m",
+                target_vrc.display()
+            );
+            return Ok(target_vrc);
+        }
+        if let Some((path, ModelFormat::Vrc)) = find_local_model(&remote.vrc_stem) {
+            verify_file_integrity(
+                &path,
+                if is_direct_vrc {
+                    expected_lfs.as_ref().map(|(s, o)| (*s, o.as_str()))
+                } else {
+                    None
+                },
+                true,
+            )?;
+            println!(
+                "\x1b[32m[HUB] Verified existing local container: {}\x1b[0m",
+                path.display()
+            );
+            return Ok(path);
+        }
+    }
+
     if force || !raw_dest.is_file() {
-        download_with_resume(&remote.url, &raw_dest)?;
+        download_with_resume(
+            &remote.url,
+            &raw_dest,
+            expected_lfs.as_ref().map(|(s, o)| (*s, o.as_str())),
+        )?;
     } else {
         println!(
             "\x1b[32m[HUB] Using cached download: {}\x1b[0m",
             raw_dest.display()
         );
+        if verify || expected_lfs.is_some() {
+            verify_file_integrity(
+                &raw_dest,
+                expected_lfs.as_ref().map(|(s, o)| (*s, o.as_str())),
+                verify,
+            )?;
+        }
+        if verify {
+            println!(
+                "\x1b[32m[HUB] Integrity verification passed: {}\x1b[0m",
+                raw_dest.display()
+            );
+        }
     }
 
     if is_direct_vrc || no_compile {
@@ -393,6 +658,7 @@ pub fn handle_pull(args: &[String]) -> Result<(), String> {
     let mut no_compile = false;
     let mut prune_gguf = false;
     let mut force = false;
+    let mut verify = false;
     let mut extra_compile_args: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -418,6 +684,10 @@ pub fn handle_pull(args: &[String]) -> Result<(), String> {
                 force = true;
                 i += 1;
             }
+            "--verify" => {
+                verify = true;
+                i += 1;
+            }
             "--codec" | "--cold-codec" | "--cold-from-layer" | "--versor-seed" | "--vram-budget" => {
                 extra_compile_args.push(args[i].clone());
                 if let Some(v) = args.get(i + 1) {
@@ -439,15 +709,16 @@ pub fn handle_pull(args: &[String]) -> Result<(), String> {
     }
 
     let target = spec.ok_or_else(|| {
-        "Usage: versorc-moe pull <alias|hf:owner/repo/file.gguf|https://...> [--no-compile] [--prune-gguf] [--dir <path>]\nRun 'versorc-moe pull --list' to see curated aliases.".to_string()
+        "Usage: versorc-moe pull <alias|hf:owner/repo/file.gguf|https://...> [--verify] [--force] [--no-compile] [--prune-gguf] [--dir <path>]\nRun 'versorc-moe pull --list' to see curated aliases.".to_string()
     })?;
 
-    let final_path = pull_and_prepare(
+    let final_path = pull_and_prepare_with_verify(
         target,
         dest_dir.as_deref(),
         no_compile,
         prune_gguf,
         force,
+        verify,
         &extra_compile_args,
     )?;
     println!(

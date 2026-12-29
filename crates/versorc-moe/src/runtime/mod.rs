@@ -13,6 +13,7 @@ pub mod attention;
 #[cfg(feature = "moe")]
 pub mod deepseek;
 pub mod engine;
+pub mod events;
 pub mod expert_placement;
 pub mod expert_tier;
 /// Native MoE execution from a GGUF mmap (behind `moe`).
@@ -32,6 +33,7 @@ pub mod grammar;
 pub mod kv_cache;
 pub mod mamba;
 pub mod sampler;
+pub mod stream;
 pub mod tokenizer;
 pub mod transformer;
 
@@ -41,6 +43,10 @@ pub use architecture::{
 pub use attention::{GqaAttentionLayer, GqaConfig, RoPeTable};
 pub use engine::{
     unpack_int4_row, DeviceTarget, LayerTimingBreakdown, VrcRuntimeEngine, VrcRuntimeLayer,
+};
+pub use events::{EngineEvent, EngineEventSink};
+pub use stream::{
+    compute_effective_max_gen, FinishReason, InferenceTimings, StreamEvent, ThinkStreamParser,
 };
 pub use expert_tier::{ExpertMetadata, ExpertRegistry, ExpertTier};
 pub use grammar::{GrammarConstraint, GrammarEngine};

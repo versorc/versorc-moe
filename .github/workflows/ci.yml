@@ -65,22 +65,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y spirv-tools
 
-      - name: Validate SPIR-V shaders (Vulkan 1.3)
-        run: |
-          shopt -s nullglob
-          for dir in crates/versorc-moe/shaders; do
-            spvs=("$dir"/*.spv)
-            comps=("$dir"/*.comp)
-            test "${#spvs[@]}" -ge "${#comps[@]}"
-            test "${#spvs[@]}" -gt 0
-            for comp in "${comps[@]}"; do
-              spv="${comp%.comp}.spv"
-              test -f "$spv"
-            done
-            for spv in "${spvs[@]}"; do
-              spirv-val --target-env vulkan1.3 "$spv"
-            done
-          done
+      - name: Validate shader manifest, SPIR-V (Vulkan 1.3), and pipeline factory invariant
+        run: ./scripts/verify_shaders.sh
 
       - name: Validate C-ABI shared memory header
         run: cc -fsyntax-only -Wall -Wextra -x c tools/versorc_client.h
@@ -118,3 +104,31 @@ jobs:
           cargo build --locked --release -p versorc-bridge-ffi -p versorc-py
           cargo test --locked -p versorc-bridge-ffi --test c_abi_dlopen --release -- --ignored --nocapture
           python3 crates/versorc-py/tests/test_py_smoke.py
+
+  vulkan-lavapipe-parity:
+    name: Headless Vulkan Parity (Mesa Lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & Mesa Lavapipe
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Mesa Vulkan software ICD (Lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run GPU-vs-CPU parity tests on Mesa Lavapipe
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VERSORC_ALLOW_SW_VULKAN: "1"
+          VERSORC_TRACE_PIPELINES: "1"
+        run: |
+          vulkaninfo --summary || true
+          cargo test --locked -p versorc-moe --release --lib test_vulkan_real_devices_and_wave_sizes -- --nocapture
+          cargo test --locked -p versorc-moe --release --lib test_vram_full_model_pipeline_clifford3_vs_cpu_parity -- --nocapture

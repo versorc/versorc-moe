@@ -3017,7 +3017,7 @@ pub fn run_interactive_tui(args: &[String]) {
                                 break;
                             }
 
-                            if !backend.is_moe() && generated_text.contains("</tool_call>") {
+                            if generated_text.contains("</tool_call>") {
                                 break;
                             }
                         }
@@ -3067,54 +3067,49 @@ pub fn run_interactive_tui(args: &[String]) {
                             &silicon_hud,
                         );
 
-                        if !backend.is_moe() {
-                            if let Some((tool_name, tool_args)) =
-                                NativeToolRegistry::extract_tool_call(&generated_text)
-                            {
-                                chat_log.push((
-                                    213,
-                                    format!("[Tool Call] {}({})", tool_name, tool_args),
-                                ));
-                                status_msg =
-                                    format!("Executing In-Process Tool: {}...", tool_name);
-                                render_workspace(
-                                    &mut term,
-                                    &chat_log,
-                                    &input_buf,
-                                    &status_msg,
-                                    dop_buffer.words.len(),
-                                    dop_buffer.curr_turn,
-                                    last_temp,
-                                    last_headroom,
-                                    last_perf,
-                                    &model_filename,
-                                    &gpu_name,
-                                    &latest_telem,
-                                    &latest_mem,
-                                    &latest_cpu,
-                                    &latest_engines,
-                                    hw_sampler.is_enabled(),
-                                    &mut scroll_offset,
-                                    wide_mode,
-                                    &silicon_hud,
-                                );
+                        if let Some((tool_name, tool_args)) =
+                            NativeToolRegistry::extract_tool_call(&generated_text)
+                        {
+                            chat_log.push((
+                                213,
+                                format!("[Tool Call] {}({})", tool_name, tool_args),
+                            ));
+                            status_msg = format!("Executing In-Process Tool: {}...", tool_name);
+                            render_workspace(
+                                &mut term,
+                                &chat_log,
+                                &input_buf,
+                                &status_msg,
+                                dop_buffer.words.len(),
+                                dop_buffer.curr_turn,
+                                last_temp,
+                                last_headroom,
+                                last_perf,
+                                &model_filename,
+                                &gpu_name,
+                                &latest_telem,
+                                &latest_mem,
+                                &latest_cpu,
+                                &latest_engines,
+                                hw_sampler.is_enabled(),
+                                &mut scroll_offset,
+                                wide_mode,
+                                &silicon_hud,
+                            );
 
-                                let tool_output =
-                                    NativeToolRegistry::execute_tool(&tool_name, &tool_args);
-                                chat_log.push((244, format!("Result: {}", tool_output.trim())));
+                            let tool_output =
+                                NativeToolRegistry::execute_tool(&tool_name, &tool_args);
+                            chat_log.push((244, format!("Result: {}", tool_output.trim())));
 
-                                let tool_resp_str = format!(
-                                    "<|im_end|>\n<|im_start|>tool\n{}\n<|im_end|>\n<|im_start|>assistant\n",
-                                    tool_output
-                                );
-                                let tool_resp_tokens = tokenizer.encode(&tool_resp_str);
-                                dop_buffer
-                                    .push_tokens(&tool_resp_tokens, DopTokenWord::FLAG_TOOL_RESULT);
-                            } else {
-                                turn_completed = true;
-                            }
+                            let tool_resp_str = format!(
+                                "<|im_end|>\n<|im_start|>tool\n{}\n<|im_end|>\n<|im_start|>assistant\n",
+                                tool_output
+                            );
+                            let tool_resp_tokens = tokenizer.encode(&tool_resp_str);
+                            dop_buffer
+                                .push_tokens(&tool_resp_tokens, DopTokenWord::FLAG_TOOL_RESULT);
                         } else {
-                            if !dialect.is_base() {
+                            if backend.is_moe() && !dialect.is_base() {
                                 if let Some(eos) = tokenizer.eos_id {
                                     if dop_buffer.as_token_slice().last() != Some(&eos) {
                                         dop_buffer.push_token(eos, DopTokenWord::FLAG_ASSISTANT);

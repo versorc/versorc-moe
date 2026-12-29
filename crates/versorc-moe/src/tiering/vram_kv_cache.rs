@@ -97,7 +97,6 @@ impl VramKvCacheAttentionPipeline {
         nkv: usize,
         head_dim: usize,
     ) -> Result<Self, String> {
-        let entry_name = c"main";
         let kv_dim = nkv * head_dim;
 
         // Total memory: n_layers * 2 * max_seq_len * kv_dim * sizeof(f32)
@@ -163,32 +162,13 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("Failed to create store pipeline layout: {}", e))?
         };
 
-        let store_spv = ash::util::read_spv(&mut std::io::Cursor::new(KV_CACHE_STORE_SPV))
-            .map_err(|e| format!("Failed to parse store SPIR-V: {}", e))?;
-        let store_sm_info = vk::ShaderModuleCreateInfo::default().code(&store_spv);
-        let store_shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&store_sm_info, None)
-                .map_err(|e| format!("Failed to create store shader module: {}", e))?
-        };
-        let store_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(store_shader_module)
-            .name(entry_name);
-        let store_pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(store_stage)
-            .layout(store_pipe_layout);
-        let store_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[store_pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines for store failed: {}", e))?;
-            device
-                .device
-                .destroy_shader_module(store_shader_module, None);
-            pipes[0]
-        };
+        let store_pipeline = device.create_compute_pipeline_with_contract(
+            KV_CACHE_STORE_SPV,
+            store_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Any,
+            "kv_cache_store",
+        )?;
 
         // 4. SDPA Pipeline Layout (bindings: 0=InQ, 1=KvCache, 2=OutCtx)
         let sdpa_bindings = [
@@ -231,32 +211,13 @@ impl VramKvCacheAttentionPipeline {
                 .map_err(|e| format!("Failed to create sdpa pipeline layout: {}", e))?
         };
 
-        let sdpa_spv = ash::util::read_spv(&mut std::io::Cursor::new(ATTENTION_SDPA_SPV))
-            .map_err(|e| format!("Failed to parse sdpa SPIR-V: {}", e))?;
-        let sdpa_sm_info = vk::ShaderModuleCreateInfo::default().code(&sdpa_spv);
-        let sdpa_shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&sdpa_sm_info, None)
-                .map_err(|e| format!("Failed to create sdpa shader module: {}", e))?
-        };
-        let sdpa_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(sdpa_shader_module)
-            .name(entry_name);
-        let sdpa_pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(sdpa_stage)
-            .layout(sdpa_pipe_layout);
-        let sdpa_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[sdpa_pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines for sdpa failed: {}", e))?;
-            device
-                .device
-                .destroy_shader_module(sdpa_shader_module, None);
-            pipes[0]
-        };
+        let sdpa_pipeline = device.create_compute_pipeline_with_contract(
+            ATTENTION_SDPA_SPV,
+            sdpa_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Wave32Or64,
+            "attention_sdpa",
+        )?;
 
         // 5. Allocate Descriptor Sets
         let set_layouts = [store_desc_layout, sdpa_desc_layout];

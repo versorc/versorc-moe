@@ -39,6 +39,35 @@ pub const VRC_FLAG_AUTONOMOUS_CLIFFORD3_G64: u32 = 1 << 11;
 pub const VRC_FLAG_AUTONOMOUS_CLIFFORD4_DP4A: u32 = 1 << 12;
 pub const VRC_FLAG_AUTONOMOUS_E8_DP4A: u32 = 1 << 13;
 pub const VRC_FLAG_AUTONOMOUS_QK_NORM_PER_HEAD: u32 = 1 << 14;
+/// Indicates bytes `56..64` hold a real truncated BLAKE3 digest over the file (with `56..64` zeroed).
+pub const VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX: u32 = 1 << 15;
+
+/// Computes the 64-bit little-endian truncated BLAKE3 digest of a `.vrc v6` file
+/// with header bytes `56..64` (`header_blake3_prefix`) treated as zero.
+pub fn compute_vrc_file_blake3_prefix(path: &Path) -> Result<u64, VrcError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if offset < 64 && offset + n > 56 {
+            let z_start = 56usize.saturating_sub(offset);
+            let z_end = 64usize.saturating_sub(offset).min(n);
+            buf[z_start..z_end].fill(0);
+        }
+        hasher.update(&buf[..n]);
+        offset += n;
+    }
+    let digest = hasher.finalize();
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&digest.as_bytes()[..8]);
+    Ok(u64::from_le_bytes(prefix))
+}
 
 /// Canonical default Dyadic Walsh-Hadamard Versor seed for Clifford-rotated containers.
 pub const VRC_CLIFFORD3_DEFAULT_SEED: u64 = 0x5645_5253_4F52_4331;
@@ -680,7 +709,7 @@ pub struct VrcAutonomousModel {
 impl VrcAutonomousModel {
     /// Opens and memory-maps an autonomous .vrc v6 file using RAII `MmapRegion`.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, VrcError> {
-        let region = crate::core::vmm::MmapRegion::open_readonly(path, false)?;
+        let region = crate::core::vmm::MmapRegion::open_readonly(&path, false)?;
         let file_size = region.len();
 
         if file_size < std::mem::size_of::<VrcAutonomousHeader>() {
@@ -701,12 +730,48 @@ impl VrcAutonomousModel {
             return Err(VrcError::UnsupportedVersion(header.version));
         }
 
-        // Validate that mapped file size satisfies total_file_bytes specified in container header
-        if header.total_file_bytes > 0 && (file_size as u64) < header.total_file_bytes {
-            return Err(VrcError::FileTooSmall {
-                size: file_size,
-                min_required: header.total_file_bytes as usize,
-            });
+        // Validate exact container length when total_file_bytes is recorded.
+        if header.total_file_bytes > 0 {
+            if (file_size as u64) < header.total_file_bytes {
+                return Err(VrcError::FileTooSmall {
+                    size: file_size,
+                    min_required: header.total_file_bytes as usize,
+                });
+            }
+            if (file_size as u64) != header.total_file_bytes {
+                return Err(VrcError::BoundsViolation(
+                    "File size does not match header.total_file_bytes (unexpected trailing bytes)",
+                ));
+            }
+        }
+
+        // Enforce strict monotonic non-overlapping section ordering.
+        if header.tokenizer_offset < 128
+            || header.global_tensors_offset <= header.tokenizer_offset
+            || header.layer_table_offset <= header.global_tensors_offset
+        {
+            return Err(VrcError::BoundsViolation(
+                "Section offsets are out of order or overlap",
+            ));
+        }
+        if header.flags & VRC_FLAG_AUTONOMOUS_MOE != 0
+            && header.moe_strata_offset <= header.layer_table_offset
+        {
+            return Err(VrcError::BoundsViolation(
+                "MoE strata offset overlaps dense layer table",
+            ));
+        }
+
+        // Validate real BLAKE3 file prefix when present (legacy VRC6AUTO containers remain valid).
+        if header.flags & VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX != 0 {
+            let actual_prefix = compute_vrc_file_blake3_prefix(path.as_ref())?;
+            if actual_prefix != header.header_blake3_prefix {
+                return Err(VrcError::ChecksumMismatch {
+                    context: "VRC6 header_blake3_prefix".to_string(),
+                    expected: format!("0x{:016x}", header.header_blake3_prefix),
+                    actual: format!("0x{:016x}", actual_prefix),
+                });
+            }
         }
 
         // Validate 64-byte alignment of sections
@@ -786,6 +851,24 @@ impl VrcAutonomousModel {
                 let lh: VrcMoeLayerHeader = region
                     .read_unaligned(lh_off)
                     .ok_or(VrcError::BoundsViolation("MoE layer header exceeds file"))?;
+                if lh.router_bytes > 0
+                    && (lh.router_offset as usize)
+                        .checked_add(lh.router_bytes as usize)
+                        .is_none_or(|end| end > file_size)
+                {
+                    return Err(VrcError::BoundsViolation(
+                        "MoE router tensor exceeds file boundaries",
+                    ));
+                }
+                if lh.shexp_bytes > 0
+                    && (lh.shexp_offset as usize)
+                        .checked_add(lh.shexp_bytes as usize)
+                        .is_none_or(|end| end > file_size)
+                {
+                    return Err(VrcError::BoundsViolation(
+                        "MoE shared expert payload exceeds file boundaries",
+                    ));
+                }
                 let n_exp = lh.n_experts as usize;
                 let mut entries = Vec::with_capacity(n_exp);
                 for e in 0..n_exp {
@@ -795,6 +878,22 @@ impl VrcAutonomousModel {
                     let entry: VrcExpertEntry = region
                         .read_unaligned(e_off)
                         .ok_or(VrcError::BoundsViolation("Expert entry exceeds file"))?;
+                    let payload_end = (entry.cold_payload_offset as usize)
+                        .checked_add(entry.cold_payload_bytes as usize)
+                        .ok_or(VrcError::BoundsViolation("Expert payload offset overflow"))?;
+                    if payload_end > file_size {
+                        return Err(VrcError::BoundsViolation(
+                            "Expert payload exceeds file boundaries",
+                        ));
+                    }
+                    let mat_sum = (entry.gate_bytes as u64)
+                        .saturating_add(entry.up_bytes as u64)
+                        .saturating_add(entry.down_bytes as u64);
+                    if mat_sum > entry.cold_payload_bytes as u64 {
+                        return Err(VrcError::BoundsViolation(
+                            "Expert gate/up/down sizes exceed cold_payload_bytes",
+                        ));
+                    }
                     entries.push(entry);
                 }
                 moe_layer_headers.push(lh);
@@ -1029,6 +1128,26 @@ impl VrcAutonomousModel {
             .slice_bytes(entry.cold_payload_offset as usize, entry.cold_payload_bytes as usize)
     }
 
+    /// Validates an expert's stored IEEE CRC32 against its mapped payload bytes.
+    /// Designed to run right during VRAM/UMA/DRAM upload so pages are already hot in L1/L2 cache.
+    pub fn verify_expert_crc32(&self, l: usize, e: usize) -> Result<(), VrcError> {
+        let entry = self
+            .moe_expert_entry(l, e)
+            .ok_or(VrcError::BoundsViolation("Expert entry missing for CRC32 check"))?;
+        let bytes = self
+            .moe_expert_bytes(l, e)
+            .ok_or(VrcError::BoundsViolation("Expert payload missing for CRC32 check"))?;
+        let actual = super::compute_crc32(bytes);
+        if actual != entry.crc32 {
+            return Err(VrcError::ChecksumMismatch {
+                context: format!("expert L{} E{} crc32", l, e),
+                expected: format!("0x{:08x}", entry.crc32),
+                actual: format!("0x{:08x}", actual),
+            });
+        }
+        Ok(())
+    }
+
     pub fn moe_shexp_bytes(&self, l: usize) -> Option<&[u8]> {
         let lh = self.moe_layer_header(l)?;
         if lh.shexp_bytes == 0 {
@@ -1103,11 +1222,12 @@ impl VrcAutonomousWriter {
         dense_layers: &[VrcAutonomousDenseLayerPayload],
         moe_layers: Option<&[VrcMoeLayerPayload]>,
     ) -> Result<(), VrcError> {
+        let path_ref = path.as_ref();
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(path)?;
+            .open(path_ref)?;
         let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, file);
 
         // Section 0: Main Header (128 bytes)
@@ -1310,7 +1430,8 @@ impl VrcAutonomousWriter {
         }
 
         header.total_file_bytes = current_offset as u64;
-        header.header_blake3_prefix = 0x5652_4336_4155_544F; // "VRC6AUTO"
+        header.flags |= VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX;
+        header.header_blake3_prefix = 0;
 
         // --- Write File Contents sequentially ---
         // 1. Header (128B)
@@ -1421,6 +1542,12 @@ impl VrcAutonomousWriter {
         }
 
         writer.flush()?;
+        drop(writer);
+        let blake3_prefix = compute_vrc_file_blake3_prefix(path_ref)?;
+        let mut patch_file = OpenOptions::new().write(true).open(path_ref)?;
+        patch_file.seek(SeekFrom::Start(56))?;
+        patch_file.write_all(&blake3_prefix.to_le_bytes())?;
+        patch_file.flush()?;
         Ok(())
     }
 
@@ -1450,11 +1577,12 @@ impl VrcAutonomousWriter {
         P: AsRef<Path>,
         F: FnMut(usize) -> Result<VrcMoeLayerPayload, String>,
     {
+        let path_ref = path.as_ref();
         let file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(path)?;
+            .open(path_ref)?;
         let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, file);
 
         // Section 0: Main Header (128 bytes)
@@ -1749,7 +1877,8 @@ impl VrcAutonomousWriter {
         }
 
         header.total_file_bytes = current_offset as u64;
-        header.header_blake3_prefix = 0x5652_4336_4155_544F; // "VRC6AUTO"
+        header.flags |= VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX;
+        header.header_blake3_prefix = 0;
 
         writer.flush()?;
         let mut file = writer.into_inner().map_err(|e| VrcError::Io(e.into_error()))?;
@@ -1760,6 +1889,12 @@ impl VrcAutonomousWriter {
             file.write_all(bytemuck::cast_slice(&moe_headers))?;
         }
         file.flush()?;
+        drop(file);
+        let blake3_prefix = compute_vrc_file_blake3_prefix(path_ref)?;
+        let mut patch_file = OpenOptions::new().write(true).open(path_ref)?;
+        patch_file.seek(SeekFrom::Start(56))?;
+        patch_file.write_all(&blake3_prefix.to_le_bytes())?;
+        patch_file.flush()?;
         Ok(())
     }
 }
@@ -1958,7 +2093,10 @@ mod tests {
         );
 
         // Verify misaligned attn_norm_offset (not 4-byte aligned for f32) safely returns None instead of UB
+        // on a legacy container without the BLAKE3 digest flag.
         let mut misaligned_bytes = std::fs::read(&file_path).expect("read raw");
+        let flags_no_b3 = model.header.flags & !VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX;
+        misaligned_bytes[8..12].copy_from_slice(&flags_no_b3.to_le_bytes());
         let layer_table_off = model.header.layer_table_offset as usize;
         // VrcLayerDenseDescriptor: attn_norm_offset is at bytes 0..8
         let bad_norm_off: u64 = (layer_table_off as u64) + 1;
@@ -2125,7 +2263,38 @@ mod tests {
 
         let model = VrcAutonomousModel::open(&stream_path).expect("open streamed v6");
         assert_eq!(model.header.total_file_bytes as usize, b2.len());
+        assert_ne!(
+            model.header.flags & VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX,
+            0,
+            "new VRC6 files must set VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX"
+        );
         assert_eq!(model.moe_expert_bytes(1, 1).unwrap().len(), q_bytes * 3);
+        model
+            .verify_expert_crc32(1, 1)
+            .expect("valid expert CRC32 must pass");
+
+        // Trailing bytes must be rejected strictly.
+        let mut with_tail = b2.clone();
+        with_tail.push(0xAA);
+        std::fs::write(&batch_path, &with_tail).unwrap();
+        assert!(VrcAutonomousModel::open(&batch_path).is_err());
+
+        // Flipping 1 byte inside an expert payload must fail both BLAKE3 prefix check and CRC32 check.
+        let mut corrupted = b2.clone();
+        let entry = model.moe_expert_entry(0, 0).unwrap();
+        corrupted[entry.cold_payload_offset as usize] ^= 0x01;
+        std::fs::write(&batch_path, &corrupted).unwrap();
+        assert!(VrcAutonomousModel::open(&batch_path).is_err());
+
+        // Simulate legacy container without BLAKE3 flag: open succeeds, CRC32 catches bit flip.
+        let mut legacy_corrupted = corrupted;
+        let orig_flags = u32::from_le_bytes(legacy_corrupted[8..12].try_into().unwrap());
+        let legacy_flags = orig_flags & !VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX;
+        legacy_corrupted[8..12].copy_from_slice(&legacy_flags.to_le_bytes());
+        std::fs::write(&batch_path, &legacy_corrupted).unwrap();
+        let legacy_model =
+            VrcAutonomousModel::open(&batch_path).expect("legacy container without BLAKE3 flag opens");
+        assert!(legacy_model.verify_expert_crc32(0, 0).is_err());
 
         let _ = std::fs::remove_file(batch_path);
         let _ = std::fs::remove_file(stream_path);

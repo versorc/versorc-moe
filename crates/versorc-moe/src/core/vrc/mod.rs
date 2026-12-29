@@ -243,6 +243,7 @@ pub enum VrcError {
     InvalidAlignment { offset: u64, expected: usize },
     MmapFailed(i32),
     BoundsViolation(&'static str),
+    ChecksumMismatch { context: String, expected: String, actual: String },
 }
 
 impl std::fmt::Display for VrcError {
@@ -263,6 +264,15 @@ impl std::fmt::Display for VrcError {
             }
             VrcError::MmapFailed(code) => write!(f, "mmap failed with errno {}", code),
             VrcError::BoundsViolation(msg) => write!(f, "Bounds violation: {}", msg),
+            VrcError::ChecksumMismatch {
+                context,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "Integrity mismatch ({}): expected {}, got {}",
+                context, expected, actual
+            ),
         }
     }
 }

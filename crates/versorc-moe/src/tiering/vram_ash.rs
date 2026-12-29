@@ -328,13 +328,119 @@ impl Drop for VulkanInstanceHolder {
     }
 }
 
+/// Hardware subgroup capabilities queried from Vulkan (`VkPhysicalDeviceSubgroupProperties`
+/// and Vulkan 1.3 `subgroupSizeControl` / `computeFullSubgroups`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupContractCaps {
+    pub default_size: u32,
+    pub min_size: u32,
+    pub max_size: u32,
+    pub supports_size_control: bool,
+    pub supports_full_subgroups: bool,
+}
+
+impl SubgroupContractCaps {
+    /// Selects the preferred hardware subgroup width (32 or 64) for shaders accepting
+    /// either width. Strictly rejects devices that cannot guarantee at least 32 lanes.
+    pub fn preferred_wave_size(self, vendor_id: u32) -> Result<u32, String> {
+        let supports = |sz: u32| self.min_size <= sz && sz <= self.max_size;
+        if vendor_id == 0x1002 && self.default_size == 64 && supports(64) {
+            return Ok(64);
+        }
+        if supports(32) && (self.supports_size_control || self.default_size == 32) {
+            return Ok(32);
+        }
+        if supports(64) && (self.supports_size_control || self.default_size == 64) {
+            return Ok(64);
+        }
+        Err(format!(
+            "Unsupported Vulkan subgroup contract (vendor=0x{:04X}, default={}, range=[{}, {}], size_control={}, full_subgroups={})",
+            vendor_id,
+            self.default_size,
+            self.min_size,
+            self.max_size,
+            self.supports_size_control,
+            self.supports_full_subgroups
+        ))
+    }
+}
+
+/// Subgroup-width contract declared by a compute shader at pipeline creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubgroupRequirement {
+    /// Shader makes no subgroup-width assumption.
+    Any,
+    /// Shader requires an exact subgroup width (e.g., 32).
+    Exact(u32),
+    /// Shader supports subgroup width 32 or 64 and must never execute on `< 32` lanes.
+    Wave32Or64,
+}
+
+/// Checks whether raw bytes start with a valid Vulkan pipeline cache header matching
+/// the exact physical device vendor, device ID, and driver `pipelineCacheUUID`.
+pub fn validate_pipeline_cache_header(
+    bytes: &[u8],
+    vendor_id: u32,
+    device_id: u32,
+    expected_uuid: [u8; vk::UUID_SIZE],
+) -> bool {
+    if bytes.len() < 32 {
+        return false;
+    }
+    let header_size = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let header_version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let file_vendor = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let file_device = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    header_size >= 32
+        && header_size <= bytes.len()
+        && header_version == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
+        && file_vendor == vendor_id
+        && file_device == device_id
+        && bytes[16..16 + vk::UUID_SIZE] == expected_uuid
+}
+
+fn shader_manifest_tag() -> String {
+    let hash = blake3::hash(include_str!("../../shaders/manifest.sha256").as_bytes());
+    hash.to_hex()[..16].to_string()
+}
+
+fn resolve_pipeline_cache_path(
+    vendor_id: u32,
+    device_id: u32,
+    driver_version: u32,
+) -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".cache"))
+        })?;
+    let dir = base.join("versorc").join("vk_pipelines");
+    let tag = shader_manifest_tag();
+    Some(dir.join(format!(
+        "{:04x}_{:04x}_{:08x}_{}.bin",
+        vendor_id, device_id, driver_version, tag
+    )))
+}
+
+fn trace_pipelines_enabled() -> bool {
+    std::env::var("VERSORC_TRACE_PIPELINES").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 /// Persistent Vulkan context for a specific physical GPU.
 pub struct GpuDeviceContext {
     pub instance_holder: Arc<VulkanInstanceHolder>,
     pub physical_device: vk::PhysicalDevice,
     pub device: ash::Device,
     pub device_name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub driver_version: u32,
+    pub pipeline_cache_uuid: [u8; vk::UUID_SIZE],
     pub device_type: vk::PhysicalDeviceType,
+    pub subgroup_caps: SubgroupContractCaps,
     pub compute_queue: vk::Queue,
     /// External synchronization lock required by Vulkan 1.3 for `vkQueueSubmit` / `vkDeviceWaitIdle`.
     pub queue_lock: parking_lot::Mutex<()>,
@@ -352,6 +458,9 @@ pub struct GpuDeviceContext {
     /// Number of valid bits in compute-queue hardware timestamps (`0` if unsupported).
     pub timestamp_valid_bits: u32,
     pub ext_memory_host: Option<ash::ext::external_memory_host::Device>,
+    pub pipeline_cache: vk::PipelineCache,
+    pub pipeline_cache_path: Option<std::path::PathBuf>,
+    pub pipeline_exec_props: Option<ash::khr::pipeline_executable_properties::Device>,
 }
 
 // SAFETY: `ash::Device` and `vk::PhysicalDevice` are thread-safe under Vulkan 1.3;
@@ -482,6 +591,221 @@ impl Drop for VkAllocGuard<'_> {
 }
 
 impl GpuDeviceContext {
+    /// Returns the verified preferred subgroup width (`32` or `64`) for this physical GPU.
+    pub fn preferred_wave_size(&self) -> Result<u32, String> {
+        self.subgroup_caps
+            .preferred_wave_size(self.vendor_id)
+            .map_err(|e| format!("GPU '{}': {}", self.device_name, e))
+    }
+
+    /// Resolves the `requiredSubgroupSize` to attach to a compute pipeline stage.
+    ///
+    /// Returns `Ok(Some(size))` when `subgroupSizeControl` is active and must pin the width,
+    /// `Ok(None)` when no pinning is required or the fixed default already satisfies the contract,
+    /// and `Err(...)` when the hardware cannot safely guarantee the shader's subgroup contract.
+    pub fn resolve_required_subgroup_size(
+        &self,
+        req: SubgroupRequirement,
+        debug_name: &str,
+    ) -> Result<Option<u32>, String> {
+        let caps = self.subgroup_caps;
+        match req {
+            SubgroupRequirement::Any => Ok(None),
+            SubgroupRequirement::Exact(target) => {
+                if caps.supports_size_control {
+                    if caps.min_size <= target && target <= caps.max_size {
+                        Ok(Some(target))
+                    } else {
+                        Err(format!(
+                            "Shader '{}' requires subgroup size {}, unsupported by '{}' (range=[{}, {}])",
+                            debug_name, target, self.device_name, caps.min_size, caps.max_size
+                        ))
+                    }
+                } else if caps.default_size == target {
+                    Ok(None)
+                } else {
+                    Err(format!(
+                        "Shader '{}' requires subgroup size {}, but '{}' has fixed default {} without subgroupSizeControl",
+                        debug_name, target, self.device_name, caps.default_size
+                    ))
+                }
+            }
+            SubgroupRequirement::Wave32Or64 => {
+                let chosen = caps.preferred_wave_size(self.vendor_id).map_err(|e| {
+                    format!(
+                        "Shader '{}' rejected on '{}': {}",
+                        debug_name, self.device_name, e
+                    )
+                })?;
+                if caps.supports_size_control {
+                    Ok(Some(chosen))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// Centralized Vulkan compute pipeline factory enforcing subgroup-width contracts across all
+    /// engine tiers so drivers cannot silently downshift `Wave32/64` shaders to `SIMD8`/`SIMD16`.
+    pub fn create_compute_pipeline_with_contract(
+        &self,
+        spv_bytes: &[u8],
+        pipeline_layout: vk::PipelineLayout,
+        spec_info: Option<&vk::SpecializationInfo<'_>>,
+        req: SubgroupRequirement,
+        debug_name: &str,
+    ) -> Result<vk::Pipeline, String> {
+        let pinned_size = self.resolve_required_subgroup_size(req, debug_name)?;
+        let spv_words = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))
+            .map_err(|e| format!("read_spv '{}': {}", debug_name, e))?;
+        let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
+        let shader_module = unsafe {
+            self.device
+                .create_shader_module(&sm_info, None)
+                .map_err(|e| format!("create_shader_module '{}': {}", debug_name, e))?
+        };
+
+        let entry_name = c"main";
+        let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(pinned_size.unwrap_or(0));
+        let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(entry_name);
+        if let Some(si) = spec_info {
+            stage_info = stage_info.specialization_info(si);
+        }
+        let trace_enabled = trace_pipelines_enabled();
+        if let Some(sz) = pinned_size {
+            stage_info = stage_info.push_next(&mut req_sg_info);
+            if self.subgroup_caps.supports_full_subgroups {
+                stage_info = stage_info
+                    .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            if trace_enabled {
+                eprintln!(
+                    "[VK PIPELINE] {} on '{}' | req={:?} | pinned=SIMD{} | full_subgroups={}",
+                    debug_name,
+                    self.device_name,
+                    req,
+                    sz,
+                    self.subgroup_caps.supports_full_subgroups
+                );
+            }
+        } else if trace_enabled {
+            eprintln!(
+                "[VK PIPELINE] {} on '{}' | req={:?} | default=SIMD{}",
+                debug_name, self.device_name, req, self.subgroup_caps.default_size
+            );
+        }
+
+        let mut pipe_flags = vk::PipelineCreateFlags::empty();
+        if trace_enabled && self.pipeline_exec_props.is_some() {
+            pipe_flags |= vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
+        }
+        let pipe_info = vk::ComputePipelineCreateInfo::default()
+            .flags(pipe_flags)
+            .stage(stage_info)
+            .layout(pipeline_layout);
+
+        let res = unsafe {
+            let pipes = self
+                .device
+                .create_compute_pipelines(self.pipeline_cache, &[pipe_info], None)
+                .map_err(|(_, e)| {
+                    format!(
+                        "create_compute_pipelines '{}' on '{}' (pinned_subgroup={:?}): {}",
+                        debug_name, self.device_name, pinned_size, e
+                    )
+                });
+            self.device.destroy_shader_module(shader_module, None);
+            pipes
+        }?;
+        let pipeline = res[0];
+        if trace_enabled {
+            self.log_pipeline_executable_stats(pipeline, debug_name);
+        }
+        Ok(pipeline)
+    }
+
+    fn log_pipeline_executable_stats(&self, pipeline: vk::Pipeline, debug_name: &str) {
+        let Some(ref exec_ext) = self.pipeline_exec_props else {
+            return;
+        };
+        let pipe_info = vk::PipelineInfoKHR::default().pipeline(pipeline);
+        let Ok(props_list) = (unsafe { exec_ext.get_pipeline_executable_properties(&pipe_info) })
+        else {
+            return;
+        };
+        for (idx, props) in props_list.iter().enumerate() {
+            let exec_name = unsafe { CStr::from_ptr(props.name.as_ptr()) }.to_string_lossy();
+            let exec_info = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(idx as u32);
+            let mut stats_summary = Vec::new();
+            if let Ok(stats) = unsafe { exec_ext.get_pipeline_executable_statistics(&exec_info) } {
+                for st in stats {
+                    let sname = unsafe { CStr::from_ptr(st.name.as_ptr()) }.to_string_lossy();
+                    let val_str = unsafe {
+                        match st.format {
+                            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                                format!("{}", st.value.b32 != 0)
+                            }
+                            vk::PipelineExecutableStatisticFormatKHR::INT64 => {
+                                format!("{}", st.value.i64)
+                            }
+                            vk::PipelineExecutableStatisticFormatKHR::UINT64 => {
+                                format!("{}", st.value.u64)
+                            }
+                            vk::PipelineExecutableStatisticFormatKHR::FLOAT64 => {
+                                format!("{:.2}", st.value.f64)
+                            }
+                            _ => "?".to_string(),
+                        }
+                    };
+                    stats_summary.push(format!("{}={}", sname, val_str));
+                }
+            }
+            eprintln!(
+                "[VK EXEC] {} [{}] subgroup={} | {}",
+                debug_name,
+                exec_name,
+                props.subgroup_size,
+                stats_summary.join(", ")
+            );
+        }
+    }
+
+    fn flush_pipeline_cache(&self) {
+        let Some(ref path) = self.pipeline_cache_path else {
+            return;
+        };
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        let Ok(data) = (unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }) else {
+            return;
+        };
+        if !validate_pipeline_cache_header(
+            &data,
+            self.vendor_id,
+            self.device_id,
+            self.pipeline_cache_uuid,
+        ) {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, &data).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     /// Submits a recorded command buffer to `compute_queue` under `queue_lock` and waits on `fence`.
     ///
     /// # Safety
@@ -879,6 +1203,7 @@ impl Drop for GpuDeviceContext {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.flush_pipeline_cache();
             // Note: In multi-vendor heterogeneous systems with dual ICDs (NVIDIA proprietary + Mesa RADV),
             // calling vkDestroyDevice on one ICD can collide with the loader's dispatch table.
             // Letting Vulkan instance destruction reclaim device contexts avoids multi-ICD dispatch collision.
@@ -1025,19 +1350,76 @@ impl DualGpuVulkanContext {
                 let ext_name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
                 ext_name.to_bytes() == b"VK_EXT_external_memory_host"
             });
+            let want_exec_props = trace_pipelines_enabled()
+                && available_exts.iter().any(|ext| {
+                    let ext_name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+                    ext_name.to_bytes() == b"VK_KHR_pipeline_executable_properties"
+                });
 
-            // Query Vulkan 1.3 core / VK_KHR_shader_integer_dot_product (hardware DP4A)
+            // Query Vulkan subgroup properties & size-control caps (core in Vulkan 1.3).
+            let supports_vk13 = props.api_version >= vk::make_api_version(0, 1, 3, 0);
+            let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut sg_ctrl_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+            if supports_vk13 {
+                props2 = props2.push_next(&mut sg_ctrl_props);
+            }
+            unsafe {
+                instance_holder
+                    .instance
+                    .get_physical_device_properties2(pdev, &mut props2);
+            }
+
+            // Query Vulkan 1.3 core features (HW DP4A + subgroupSizeControl + computeFullSubgroups)
+            // or fall back to VK_KHR_shader_integer_dot_product on Vulkan 1.2 drivers.
+            let mut queried_vk13_features = vk::PhysicalDeviceVulkan13Features::default();
             let mut queried_dot_features =
                 vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
-            let mut queried_features2 =
-                vk::PhysicalDeviceFeatures2::default().push_next(&mut queried_dot_features);
+            let mut queried_features2 = vk::PhysicalDeviceFeatures2::default();
+            if supports_vk13 {
+                queried_features2 = queried_features2.push_next(&mut queried_vk13_features);
+            } else {
+                queried_features2 = queried_features2.push_next(&mut queried_dot_features);
+            }
             unsafe {
                 instance_holder
                     .instance
                     .get_physical_device_features2(pdev, &mut queried_features2);
             }
-            let supports_integer_dot_product =
-                queried_dot_features.shader_integer_dot_product == vk::TRUE;
+
+            let (supports_integer_dot_product, supports_size_control, supports_full_subgroups) =
+                if supports_vk13 {
+                    (
+                        queried_vk13_features.shader_integer_dot_product == vk::TRUE,
+                        queried_vk13_features.subgroup_size_control == vk::TRUE,
+                        queried_vk13_features.compute_full_subgroups == vk::TRUE,
+                    )
+                } else {
+                    (
+                        queried_dot_features.shader_integer_dot_product == vk::TRUE,
+                        false,
+                        false,
+                    )
+                };
+
+            let default_sg = subgroup_props.subgroup_size.max(1);
+            let min_sg = if supports_vk13 && sg_ctrl_props.min_subgroup_size > 0 {
+                sg_ctrl_props.min_subgroup_size
+            } else {
+                default_sg
+            };
+            let max_sg = if supports_vk13 && sg_ctrl_props.max_subgroup_size > 0 {
+                sg_ctrl_props.max_subgroup_size
+            } else {
+                default_sg
+            };
+            let subgroup_caps = SubgroupContractCaps {
+                default_size: default_sg,
+                min_size: min_sg,
+                max_size: max_sg,
+                supports_size_control,
+                supports_full_subgroups,
+            };
 
             // Queue create info
             let priorities = [1.0f32];
@@ -1046,17 +1428,27 @@ impl DualGpuVulkanContext {
                 .queue_priorities(&priorities);
             let q_infos = [q_info];
 
-            // SEC-02: robust buffer access & timeline semaphores (+ HW DP4A when supported)
+            // SEC-02: robust buffer access & timeline semaphores (+ Vulkan 1.3 subgroup/DP4A features)
             let mut features12 =
                 vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                .shader_integer_dot_product(supports_integer_dot_product)
+                .subgroup_size_control(supports_size_control)
+                .compute_full_subgroups(supports_full_subgroups);
             let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
                 .shader_integer_dot_product(supports_integer_dot_product);
             let features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
 
+            let mut exec_props_features =
+                vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
+                    .pipeline_executable_info(true);
             let mut ext_names_raw: Vec<*const c_char> = Vec::new();
             if supports_ext_host {
                 ext_names_raw.push(c"VK_EXT_external_memory_host".as_ptr());
                 ext_names_raw.push(c"VK_KHR_external_memory".as_ptr());
+            }
+            if want_exec_props {
+                ext_names_raw.push(c"VK_KHR_pipeline_executable_properties".as_ptr());
             }
 
             let mut device_create_info = vk::DeviceCreateInfo::default()
@@ -1064,7 +1456,16 @@ impl DualGpuVulkanContext {
                 .enabled_features(&features)
                 .enabled_extension_names(&ext_names_raw)
                 .push_next(&mut features12);
-            if supports_integer_dot_product {
+            if want_exec_props {
+                device_create_info = device_create_info.push_next(&mut exec_props_features);
+            }
+            if supports_vk13
+                && (supports_integer_dot_product
+                    || supports_size_control
+                    || supports_full_subgroups)
+            {
+                device_create_info = device_create_info.push_next(&mut features13);
+            } else if !supports_vk13 && supports_integer_dot_product {
                 device_create_info = device_create_info.push_next(&mut dot_features);
             }
 
@@ -1094,12 +1495,67 @@ impl DualGpuVulkanContext {
                 None
             };
 
+            let pipeline_exec_props = if want_exec_props {
+                Some(ash::khr::pipeline_executable_properties::Device::new(
+                    &instance_holder.instance,
+                    &device,
+                ))
+            } else {
+                None
+            };
+
+            let pipeline_cache_path =
+                resolve_pipeline_cache_path(props.vendor_id, props.device_id, props.driver_version);
+            let initial_cache_bytes = pipeline_cache_path.as_ref().and_then(|p| {
+                let bytes = std::fs::read(p).ok()?;
+                if validate_pipeline_cache_header(
+                    &bytes,
+                    props.vendor_id,
+                    props.device_id,
+                    props.pipeline_cache_uuid,
+                ) {
+                    Some(bytes)
+                } else {
+                    None
+                }
+            });
+            let cache_hit_from_disk = initial_cache_bytes.is_some();
+            let cache_info = match initial_cache_bytes.as_deref() {
+                Some(data) => vk::PipelineCacheCreateInfo::default().initial_data(data),
+                None => vk::PipelineCacheCreateInfo::default(),
+            };
+            let pipeline_cache = unsafe {
+                match device.create_pipeline_cache(&cache_info, None) {
+                    Ok(c) => c,
+                    Err(_) if cache_hit_from_disk => device
+                        .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                        .unwrap_or(vk::PipelineCache::null()),
+                    Err(_) => vk::PipelineCache::null(),
+                }
+            };
+            if trace_pipelines_enabled() {
+                eprintln!(
+                    "[VK CACHE] '{}' | disk_hit={} | path={}",
+                    name,
+                    cache_hit_from_disk,
+                    pipeline_cache_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<disabled>".to_string())
+                );
+            }
+
             let ctx = Arc::new(GpuDeviceContext {
                 instance_holder: Arc::clone(&instance_holder),
                 physical_device: pdev,
                 device,
                 device_name: name,
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
+                driver_version: props.driver_version,
+                pipeline_cache_uuid: props.pipeline_cache_uuid,
                 device_type: props.device_type,
+                subgroup_caps,
                 compute_queue: queue,
                 queue_lock: parking_lot::Mutex::new(()),
                 compute_family_index: q_fam,
@@ -1114,8 +1570,13 @@ impl DualGpuVulkanContext {
                 timestamp_period_ns: props.limits.timestamp_period,
                 timestamp_valid_bits: queue_props[q_fam as usize].timestamp_valid_bits,
                 ext_memory_host,
+                pipeline_cache,
+                pipeline_cache_path,
+                pipeline_exec_props,
             });
 
+            let allow_sw_vulkan = std::env::var("VERSORC_ALLOW_SW_VULKAN")
+                .is_ok_and(|v| !v.is_empty() && v != "0");
             match props.device_type {
                 vk::PhysicalDeviceType::DISCRETE_GPU => {
                     if dgpu_opt.is_none() {
@@ -1123,6 +1584,11 @@ impl DualGpuVulkanContext {
                     }
                 }
                 vk::PhysicalDeviceType::INTEGRATED_GPU if igpu_opt.is_none() => {
+                    igpu_opt = Some(ctx);
+                }
+                vk::PhysicalDeviceType::CPU | vk::PhysicalDeviceType::VIRTUAL_GPU
+                    if allow_sw_vulkan && dgpu_opt.is_none() && igpu_opt.is_none() =>
+                {
                     igpu_opt = Some(ctx);
                 }
                 _ => {}
@@ -1694,5 +2160,94 @@ impl Drop for VramHotExpertArena {
             self.device.device.destroy_buffer(self.buffer, None);
             self.device.device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod subgroup_contract_tests {
+    use super::*;
+
+    #[test]
+    fn test_subgroup_contract_intel_amd_nvidia_and_rejection() {
+        // Intel ADL-N UHD (8086:46d1): range [8, 32] with subgroupSizeControl -> must choose 32, never 8/16.
+        let intel = SubgroupContractCaps {
+            default_size: 32,
+            min_size: 8,
+            max_size: 32,
+            supports_size_control: true,
+            supports_full_subgroups: true,
+        };
+        assert_eq!(intel.preferred_wave_size(0x8086).unwrap(), 32);
+
+        // Intel device reporting default=16 but supporting 32 via subgroupSizeControl must still pick 32.
+        let intel_def16 = SubgroupContractCaps {
+            default_size: 16,
+            ..intel
+        };
+        assert_eq!(intel_def16.preferred_wave_size(0x8086).unwrap(), 32);
+
+        // AMD Radeon Wave64 native device -> must keep 64.
+        let amd = SubgroupContractCaps {
+            default_size: 64,
+            min_size: 32,
+            max_size: 64,
+            supports_size_control: true,
+            supports_full_subgroups: true,
+        };
+        assert_eq!(amd.preferred_wave_size(0x1002).unwrap(), 64);
+
+        // NVIDIA fixed Warp32 without subgroupSizeControl -> must accept 32.
+        let nvidia = SubgroupContractCaps {
+            default_size: 32,
+            min_size: 32,
+            max_size: 32,
+            supports_size_control: false,
+            supports_full_subgroups: false,
+        };
+        assert_eq!(nvidia.preferred_wave_size(0x10DE).unwrap(), 32);
+
+        // Device restricted to SIMD8/SIMD16 only must fail cleanly so runtime falls back to CPU AVX2.
+        let narrow = SubgroupContractCaps {
+            default_size: 16,
+            min_size: 8,
+            max_size: 16,
+            supports_size_control: true,
+            supports_full_subgroups: true,
+        };
+        assert!(narrow.preferred_wave_size(0x8086).is_err());
+
+        // Fixed SIMD16 device without size control must fail cleanly.
+        let fixed16 = SubgroupContractCaps {
+            default_size: 16,
+            min_size: 16,
+            max_size: 16,
+            supports_size_control: false,
+            supports_full_subgroups: false,
+        };
+        assert!(fixed16.preferred_wave_size(0x8086).is_err());
+    }
+
+    #[test]
+    fn test_pipeline_cache_header_validation() {
+        let vendor = 0x10DEu32;
+        let device = 0x28A1u32;
+        let uuid = [0xABu8; vk::UUID_SIZE];
+        let mut hdr = vec![0u8; 48];
+        hdr[0..4].copy_from_slice(&32u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&(vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32).to_le_bytes());
+        hdr[8..12].copy_from_slice(&vendor.to_le_bytes());
+        hdr[12..16].copy_from_slice(&device.to_le_bytes());
+        hdr[16..16 + vk::UUID_SIZE].copy_from_slice(&uuid);
+
+        assert!(validate_pipeline_cache_header(&hdr, vendor, device, uuid));
+        assert!(!validate_pipeline_cache_header(&hdr[..24], vendor, device, uuid));
+        assert!(!validate_pipeline_cache_header(&hdr, 0x8086, device, uuid));
+        assert!(!validate_pipeline_cache_header(&hdr, vendor, 0x46D1, uuid));
+        let mut bad_uuid = uuid;
+        bad_uuid[0] ^= 1;
+        assert!(!validate_pipeline_cache_header(&hdr, vendor, device, bad_uuid));
+        let mut bad_ver = hdr.clone();
+        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!validate_pipeline_cache_header(&bad_ver, vendor, device, uuid));
     }
 }

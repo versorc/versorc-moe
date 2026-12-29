@@ -437,10 +437,17 @@ fn compact_tool_description(desc: &str) -> String {
 }
 
 /// Normalizes OpenAI `ToolDef` entries into standard `{"type": "function", "function": ...}` JSON objects.
-/// For large harness toolsets (`>= 4` tools), strips redundant nested parameter documentation prose
-/// while strictly preserving every tool, parameter name, type, enum, and `required` constraint.
+/// Full descriptions and parameter schemas are preserved by default so tool semantics are never
+/// silently stripped; pass `compact = true` only when explicitly requested or constrained by context.
 pub fn tools_to_jinja_values(tools: &[ToolDef]) -> Vec<serde_json::Value> {
-    let compact = tools.len() >= 4;
+    tools_to_jinja_values_with_options(tools, false)
+}
+
+/// Normalizes OpenAI `ToolDef` entries with optional schema prose compaction.
+pub fn tools_to_jinja_values_with_options(
+    tools: &[ToolDef],
+    compact: bool,
+) -> Vec<serde_json::Value> {
     tools
         .iter()
         .map(|t| {
@@ -845,10 +852,7 @@ fn parse_json_tool_payload(
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let parsed = serde_json::from_str::<serde_json::Value>(clean).or_else(|_| {
-        let sanitized = crate::agent::sanitize_llm_json(clean);
-        crate::agent::try_parse_llm_json(&sanitized).ok_or(())
-    });
+    let parsed = serde_json::from_str::<serde_json::Value>(clean);
     let Ok(val) = parsed else {
         return Vec::new();
     };
@@ -1241,15 +1245,23 @@ mod tests {
         ];
         let rendered =
             render_chat_prompt_minijinja(&tok, "granite-3.1-3b-clifford4-dp4a", &msgs, Some(&tools));
-        // Every tool name, parameter key, enum, and required array is strictly preserved
+        // Default rendering strictly preserves full tool names, descriptions, and parameter schemas.
         assert!(rendered.contains("\"tool_0\""));
         assert!(rendered.contains("\"tool_18\""));
         assert!(rendered.contains("\"required\":[\"path\"]"));
         assert!(rendered.contains("\"enum\":[\"read\",\"write\"]"));
-        // Redundant nested prose and 4-space pretty indentation are removed
-        assert!(!rendered.contains("A very long nested parameter explanation"));
-        assert!(!rendered.contains("Detailed manual:"));
+        assert!(rendered.contains("A very long nested parameter explanation"));
         assert!(!rendered.contains("[\n    {"));
+
+        // Opt-in compaction strips verbose nested prose while keeping structural schema fields intact.
+        let compacted =
+            serde_json::to_string(&tools_to_jinja_values_with_options(&tools, true)).unwrap();
+        assert!(compacted.contains("\"tool_0\""));
+        assert!(compacted.contains("\"tool_18\""));
+        assert!(compacted.contains("\"required\":[\"path\"]"));
+        assert!(compacted.contains("\"enum\":[\"read\",\"write\"]"));
+        assert!(!compacted.contains("A very long nested parameter explanation"));
+        assert!(!compacted.contains("Detailed manual:"));
     }
 
     #[test]

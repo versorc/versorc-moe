@@ -24,96 +24,26 @@ const _: () = assert!(
 
 impl E8LatticeCodebook {
     /// Initializes E8P codebook with canonical E8 half-integer roots scaled by 2 (coordinates in {+1, -1}).
-    /// Every 8D centroid has an even number of minus signs, satisfying E8 membership.
+    /// Delegates table construction directly to `versorc_math::lattice::E8LatticeCodebook`.
     pub fn new() -> Self {
-        let mut table = [0i8; E8_CODEBOOK_SIZE];
-
-        let mut idx = 0;
-        for c in 0..E8_NUM_CENTROIDS {
-            let mut parity = 0;
-            for d in 0..7 {
-                let sign = if ((c >> d) & 1) == 0 { 1i8 } else { -1i8 };
-                if sign == -1 {
-                    parity ^= 1;
-                }
-                table[idx] = sign;
-                idx += 1;
-            }
-            // 8th coordinate enforces even number of negative signs
-            table[idx] = if parity == 0 { 1i8 } else { -1i8 };
-            idx += 1;
+        let canonical = versorc_math::lattice::E8LatticeCodebook::new();
+        Self {
+            table: canonical.table,
         }
-
-        Self { table }
     }
 
     /// Projects an arbitrary continuous vector x in R^8 to the closest point in D8 lattice.
-    /// In D8, coordinates are integers and their sum is even.
+    /// Delegates directly to `versorc_math::lattice::E8Lattice::project_to_d8`.
+    #[inline(always)]
     pub fn project_to_d8(x: &[f32; E8_DIMENSION]) -> [i32; E8_DIMENSION] {
-        let mut f = [0i32; E8_DIMENSION];
-        let mut errors = [0.0f32; E8_DIMENSION];
-        let mut sum_f = 0i32;
-
-        for i in 0..E8_DIMENSION {
-            f[i] = x[i].round() as i32;
-            errors[i] = (x[i] - f[i] as f32).abs();
-            sum_f += f[i];
-        }
-
-        // If coordinate sum is odd, flip the coordinate with the largest rounding error
-        if sum_f % 2 != 0 {
-            let mut max_err_idx = 0;
-            let mut max_err = errors[0];
-            for (i, &err) in errors.iter().enumerate().skip(1) {
-                if err > max_err {
-                    max_err = err;
-                    max_err_idx = i;
-                }
-            }
-
-            if x[max_err_idx] >= f[max_err_idx] as f32 {
-                f[max_err_idx] += 1;
-            } else {
-                f[max_err_idx] -= 1;
-            }
-        }
-
-        f
+        versorc_math::lattice::E8Lattice::project_to_d8(x)
     }
 
     /// Fast Conway & Sloane Closest Vector Algorithm for E8:
-    /// E8 is the union of two D8 cosets: E8 = D8 U (D8 + 1/2 * 1)
+    /// Delegates directly to `versorc_math::lattice::E8Lattice::project_to_e8`.
+    #[inline(always)]
     pub fn project_to_e8(x: &[f32; E8_DIMENSION]) -> [f32; E8_DIMENSION] {
-        // 1. Candidate 1 in D8
-        let p1_int = Self::project_to_d8(x);
-        let mut p1 = [0.0f32; E8_DIMENSION];
-        let mut dist_sq1 = 0.0f32;
-        for i in 0..E8_DIMENSION {
-            p1[i] = p1_int[i] as f32;
-            let diff = x[i] - p1[i];
-            dist_sq1 += diff * diff;
-        }
-
-        // 2. Candidate 2 in D8 + 1/2 * 1
-        let mut shifted_x = [0.0f32; E8_DIMENSION];
-        for i in 0..E8_DIMENSION {
-            shifted_x[i] = x[i] - 0.5;
-        }
-        let p2_int = Self::project_to_d8(&shifted_x);
-        let mut p2 = [0.0f32; E8_DIMENSION];
-        let mut dist_sq2 = 0.0f32;
-        for i in 0..E8_DIMENSION {
-            p2[i] = p2_int[i] as f32 + 0.5;
-            let diff = x[i] - p2[i];
-            dist_sq2 += diff * diff;
-        }
-
-        // 3. Return the candidate with minimal squared Euclidean distance
-        if dist_sq1 <= dist_sq2 {
-            p1
-        } else {
-            p2
-        }
+        versorc_math::lattice::E8Lattice::project_to_e8(x)
     }
 
     /// Quantizes a continuous R^8 vector to a 16-bit E8 lattice code
@@ -180,50 +110,24 @@ impl E8LatticeCodebook {
     }
 
     /// Projects an 8D continuous vector onto the closest vector in the Conway-Sloane half-integer E8 coset (D8 + 1/2*1),
-    /// then discretizes each 2D sub-vector to 1 of 16 symmetric zero-mean states (4 bits: 2 bits per coordinate).
-    /// Levels per coordinate: {-1.5, -0.5, +0.5, +1.5} * scale. Strictly unbiased (mean = 0.0).
+    /// delegating directly to `versorc_math::lattice::E8LatticeCodebook::project_and_encode_to_nibbles`.
+    #[inline(always)]
     pub fn project_and_encode_to_nibbles(x: &[f32; E8_DIMENSION], scale: f32) -> [u8; 4] {
-        let inv_scale = if scale > 1e-7 { 1.0 / scale } else { 1.0 };
-        let mut shifted_x = [0.0f32; E8_DIMENSION];
-        for d in 0..E8_DIMENSION {
-            shifted_x[d] = x[d] * inv_scale - 0.5;
-        }
-
-        // Closest point in D8 for shifted coordinates
-        let p_int = Self::project_to_d8(&shifted_x);
-
-        let mut nibbles = [0u8; 4];
-        for k in 0..4 {
-            let w0 = p_int[2 * k] as f32 + 0.5;
-            let w1 = p_int[2 * k + 1] as f32 + 0.5;
-            let q0 = ((w0 + 1.5).round() as i32).clamp(0, 3) as u8;
-            let q1 = ((w1 + 1.5).round() as i32).clamp(0, 3) as u8;
-            nibbles[k] = (q0 & 0x03) | ((q1 & 0x03) << 2);
-        }
-        nibbles
+        versorc_math::lattice::E8LatticeCodebook::project_and_encode_to_nibbles(x, scale)
     }
 
     /// Decodes a 4-bit nibble [0..15] back into its 2D constituent weights (w0, w1).
-    /// Invertible bijection with project_and_encode_to_nibbles. Unbiased symmetric levels in [-1.5, +1.5].
+    /// Delegates directly to `versorc_math::lattice::E8LatticeCodebook::decode_nibble`.
     #[inline(always)]
     pub fn decode_nibble(nibble: u8) -> (f32, f32) {
-        let q0 = (nibble & 0x03) as f32;
-        let q1 = ((nibble >> 2) & 0x03) as f32;
-        let w0 = q0 - 1.5;
-        let w1 = q1 - 1.5;
-        (w0, w1)
+        versorc_math::lattice::E8LatticeCodebook::decode_nibble(nibble)
     }
 
     /// Decodes 4 4-bit nibbles (2 bytes) back to an 8-dimensional E8 vector.
+    /// Delegates directly to `versorc_math::lattice::E8LatticeCodebook::decode_4_nibbles`.
     #[inline(always)]
     pub fn decode_4_nibbles(nibbles: &[u8; 4], scale: f32) -> [f32; E8_DIMENSION] {
-        let mut out = [0.0f32; E8_DIMENSION];
-        for k in 0..4 {
-            let (w0, w1) = Self::decode_nibble(nibbles[k]);
-            out[2 * k] = w0 * scale;
-            out[2 * k + 1] = w1 * scale;
-        }
-        out
+        versorc_math::lattice::E8LatticeCodebook::decode_4_nibbles(nibbles, scale)
     }
 
     /// Fast O(1) centroid identification for E8P codebook

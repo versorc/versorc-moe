@@ -26,7 +26,8 @@ use versorc_moe::core::vrc::{
     VRC_TENSOR_FORMAT_FP16,
 };
 use versorc_math::{
-    DyadicWalshVersor, E8Dp4aPair128, KvQ8Block64, PlanarSpinorBank, TurboQuantBlock64, VrcQuire64,
+    f16_to_f32, f32_to_f16, Clifford4Dp4aPair128, DyadicWalshVersor, E8Dp4aPair128, KvQ8Block64,
+    PlanarSpinorBank, TurboQuantBlock64, VrcQuire64,
 };
 use versorc_moe::runtime::engine::VrcRuntimeEngine;
 use versorc_moe::tiering::{probe_vulkan_topology, KvCacheMode};
@@ -1146,11 +1147,139 @@ pub fn print_module_matrix_report(r: &ModuleMatrixReport) {
         r.models.len(),
         if r.overall_pass { "\x1b[32mPASS\x1b[0m" } else { "\x1b[31mFAIL\x1b[0m" }
     );
+    let pareto = run_codec_pareto_benchmark();
+    println!("  ──────────────────────────────────────────────────────────────────────────────────────────");
+    println!("  SINGLE-TENSOR CODEC PARETO BENCHMARK (VrcQuire64 exact error, Shannon limit = 6.02 dB/bit):");
+    for row in &pareto {
+        println!(
+            "    {:<20} {:>5.2} bpw ({:>4.2}x) | cos={:.5} | SQNR={:>5.2} dB ({:>4.2} dB/b) | Score1={:>6.3} | Score2={:>6.3}",
+            row.name, row.bpw, row.compression_ratio, row.cosine, row.sqnr_db, row.db_per_bit, row.score_k1, row.score_k2
+        );
+    }
+}
+
+/// Deterministic single-tensor rate-distortion record evaluated against `VrcQuire64` exact sums.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodecParetoRow {
+    pub name: &'static str,
+    pub bpw: f64,
+    pub compression_ratio: f64,
+    pub cosine: f64,
+    pub snr_mse_db: f64,
+    pub sqnr_db: f64,
+    pub db_per_bit: f64,
+    pub score_k1: f64,
+    pub score_k2: f64,
+}
+
+fn eval_pareto_row(name: &'static str, bpw: f64, orig: &[f32], rec: &[f32]) -> CodecParetoRow {
+    let mut err_terms = Vec::with_capacity(orig.len());
+    let mut sig_terms = Vec::with_capacity(orig.len());
+    for (&a, &b) in orig.iter().zip(rec.iter()) {
+        let d = (a as f64) - (b as f64);
+        err_terms.push(d * d);
+        sig_terms.push((a as f64) * (a as f64));
+    }
+    let mse = VrcQuire64::sum_f64_exact(&err_terms) / (orig.len() as f64);
+    let sig = VrcQuire64::sum_f64_exact(&sig_terms) / (orig.len() as f64);
+    let snr_mse_db = 10.0 * (sig / mse.max(1e-18)).log10();
+    let cos = cosine_sim(orig, rec);
+    let sqnr_db = -10.0 * (1.0 - cos).max(1e-12).log10();
+    let compression_ratio = 16.0 / bpw;
+    let rel_time = bpw / 16.0;
+    let err_frac = (1.0 - cos).max(1e-9);
+    let score_k1 = (1.0 - err_frac) / rel_time;
+    let score_k2 = (1.0 - err_frac) / (rel_time * rel_time);
+    CodecParetoRow {
+        name,
+        bpw,
+        compression_ratio,
+        cosine: cos,
+        snr_mse_db,
+        sqnr_db,
+        db_per_bit: sqnr_db / bpw,
+        score_k1,
+        score_k2,
+    }
+}
+
+/// Evaluates the Pareto trio of weight and KV-cache codecs on deterministic Gaussian-rotated inputs.
+pub fn run_codec_pareto_benchmark() -> Vec<CodecParetoRow> {
+    let versor = DyadicWalshVersor::new(128, 0x5645_5253_4F52_4331);
+    let mut raw128 = [0.0f32; 128];
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    for slot in &mut raw128 {
+        // Box-Muller sum of 12 uniforms -> unit-variance Gaussian
+        let mut s = 0.0f64;
+        for _ in 0..12 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s += ((state >> 32) as u32) as f64 / (u32::MAX as f64);
+        }
+        *slot = (s - 6.0) as f32;
+    }
+    let mut rot128 = raw128;
+    versor.apply_in_place(&mut rot128);
+
+    let mut fp16_rec = [0.0f32; 128];
+    for (dst, &v) in fp16_rec.iter_mut().zip(&rot128) {
+        *dst = f16_to_f32(f32_to_f16(v));
+    }
+    let c4 = Clifford4Dp4aPair128::pack_128_refined(&rot128);
+    let mut c4_rec = [0.0f32; 128];
+    c4.unpack_128(&mut c4_rec);
+
+    let e8 = E8Dp4aPair128::pack_128_refined(&rot128);
+    let mut e8_rec = [0.0f32; 128];
+    e8.unpack_128(&mut e8_rec);
+
+    let mut rot64 = [0.0f32; 64];
+    rot64.copy_from_slice(&rot128[..64]);
+    let kv_q8 = KvQ8Block64::pack_64(&rot64);
+    let mut kv_q8_rec = [0.0f32; 64];
+    kv_q8.unpack_64(&mut kv_q8_rec);
+
+    let tq = TurboQuantBlock64::pack_64(&rot64);
+    let mut tq_rec = [0.0f32; 64];
+    tq.unpack_64(&mut tq_rec);
+
+    vec![
+        eval_pareto_row("W:FP16", 16.0, &rot128, &fp16_rec),
+        eval_pareto_row("W:Clifford4-DP4A", 4.25, &rot128, &c4_rec),
+        eval_pareto_row("W:E8-DP4A", 2.25, &rot128, &e8_rec),
+        eval_pareto_row("KV:KvQ8Block64", 8.50, &rot64, &kv_q8_rec),
+        eval_pareto_row("KV:TurboQuant64", 4.50, &rot64, &tq_rec),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_codec_pareto_and_turboquant_word_roundtrip() {
+        let rows = run_codec_pareto_benchmark();
+        assert_eq!(rows.len(), 5);
+        assert!(rows[0].cosine > 0.999999);
+        assert!(rows[1].cosine > 0.98);
+        assert!(rows[2].cosine > 0.90);
+        assert!(rows[3].cosine > 0.9999);
+        assert!(rows[4].cosine > 0.98);
+        // Verify bit-exact u32 wire layout parity for TurboQuantBlock64.
+        let mut x64 = [0.0f32; 64];
+        for (i, slot) in x64.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.17).sin();
+        }
+        let packed = TurboQuantBlock64::pack_64(&x64);
+        let words = packed.to_u32_words();
+        let unpacked_struct = TurboQuantBlock64::from_u32_words(&words);
+        let mut a = [0.0f32; 64];
+        let mut b = [0.0f32; 64];
+        packed.unpack_64(&mut a);
+        unpacked_struct.unpack_64(&mut b);
+        assert_eq!(a, b, "TurboQuantBlock64 u32 wire roundtrip must be bit-exact");
+    }
 
     #[test]
     fn test_canonical_module_registry_complete() {

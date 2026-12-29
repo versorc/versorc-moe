@@ -50,14 +50,12 @@ impl TestServerHarness {
             load_configured_backend(Some(model_path), None, None)
                 .expect("Failed to load DeepSeek-MoE backend for server audit");
 
-        let state = Arc::new(ServerState {
-            model_name: model_filename,
+        let state = Arc::new(ServerState::new(
+            model_filename,
             backend,
             tokenizer,
-            infer_lock: std::sync::Mutex::new(()),
-            grammar_engine: None,
-            allow_implicit_tool_mutations: false,
-        });
+            None,
+        ));
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind ephemeral TCP port");
         let addr = listener.local_addr().expect("Failed to get local address");

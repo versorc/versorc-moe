@@ -83,7 +83,15 @@ impl DopSessionBuffer {
                 .count();
             let drop_count = self.max_capacity / 4;
             let end_idx = (keep_system + drop_count).min(self.words.len());
+            let dropped = end_idx.saturating_sub(keep_system);
             self.words.drain(keep_system..end_idx);
+            if dropped > 0 {
+                eprintln!(
+                    "[DOP] KvCompacted: dropped_tokens={}, retained_tokens={}",
+                    dropped,
+                    self.words.len()
+                );
+            }
         }
         self.words
             .push(DopTokenWord::new(token_id, flags, self.curr_turn));
@@ -114,457 +122,30 @@ impl DopSessionBuffer {
 
 pub struct NativeToolRegistry;
 
-pub fn sanitize_llm_json(s: &str) -> String {
-    // 0. Unwrap <tool_call> tags if present
+/// Strictly parses a JSON payload emitted by the model (optionally unwrapped from
+/// `<tool_call>...</tool_call>` or ```` ```json ... ``` ```` tags).
+///
+/// Zero heuristic mutation is performed: Python literals, trailing commas, unescaped
+/// quotes, and truncated braces are rejected verbatim so the model receives the real
+/// parse error and self-corrects via genuine autoregressive inference.
+pub fn try_parse_llm_json(s: &str) -> Option<serde_json::Value> {
     let text = if let Some(start) = s.find("<tool_call>") {
         let content_start = start + "<tool_call>".len();
-        if let Some(end) = s[content_start..].find("</tool_call>") {
-            &s[content_start..content_start + end]
-        } else {
-            &s[content_start..]
-        }
+        let end = s[content_start..].find("</tool_call>")?;
+        &s[content_start..content_start + end]
     } else if let Some(start) = s.find("```json") {
         let content_start = start + "```json".len();
-        if let Some(end) = s[content_start..].find("```") {
-            &s[content_start..content_start + end]
-        } else {
-            &s[content_start..]
-        }
+        let end = s[content_start..].find("```")?;
+        &s[content_start..content_start + end]
     } else {
         s
     };
-
-    // 1. Normalize typographic/smart quotes
-    let mut normalized = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        match c {
-            '“' | '”' => normalized.push('"'),
-            '‘' | '’' => normalized.push('\''),
-            other => normalized.push(other),
-        }
-    }
-
-    // 2. Token-level state machine: handles strings, escapes, Python literals, comments, unescaped newlines
-    let mut out = String::with_capacity(normalized.len() + 32);
-    let chars: Vec<char> = normalized.chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut in_single_quote = false;
-    let mut str_escaped = false;
-
-    while i < n {
-        let c = chars[i];
-
-        if in_str {
-            if str_escaped {
-                str_escaped = false;
-                if matches!(c, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
-                    out.push('\\');
-                    out.push(c);
-                } else {
-                    // Drop invalid escape backslash, keep char (e.g. \_ -> _)
-                    out.push(c);
-                }
-                i += 1;
-                continue;
-            }
-
-            if c == '\\' {
-                str_escaped = true;
-                i += 1;
-                continue;
-            }
-
-            if c == '"' {
-                in_str = false;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-
-            // Raw unescaped control characters inside JSON string literals
-            if c == '\n' {
-                out.push_str("\\n");
-                i += 1;
-                continue;
-            }
-            if c == '\r' {
-                i += 1;
-                continue;
-            }
-            if c == '\t' {
-                out.push_str("\\t");
-                i += 1;
-                continue;
-            }
-
-            out.push(c);
-            i += 1;
-            continue;
-        }
-
-        if in_single_quote {
-            if str_escaped {
-                str_escaped = false;
-                out.push(c);
-                i += 1;
-                continue;
-            }
-            if c == '\\' {
-                str_escaped = true;
-                i += 1;
-                continue;
-            }
-            if c == '\'' {
-                in_single_quote = false;
-                out.push('"');
-                i += 1;
-                continue;
-            }
-            if c == '\n' {
-                out.push_str("\\n");
-                i += 1;
-                continue;
-            }
-            if c == '"' {
-                // Escape nested double quotes inside single-quoted strings
-                out.push_str("\\\"");
-                i += 1;
-                continue;
-            }
-            out.push(c);
-            i += 1;
-            continue;
-        }
-
-        // Outside strings:
-        // Skip single-line comments // ...
-        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        if c == '"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-
-        if c == '\'' {
-            in_single_quote = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-
-        // Replace Python literals outside strings (e.g. False -> false, True -> true, None -> null)
-        if c == 'F' && i + 4 < n && chars[i..i + 5] == ['F', 'a', 'l', 's', 'e'] {
-            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
-            let next_ok = i + 5 == n || !chars[i + 5].is_alphanumeric();
-            if prev_ok && next_ok {
-                out.push_str("false");
-                i += 5;
-                continue;
-            }
-        }
-
-        if c == 'T' && i + 3 < n && chars[i..i + 4] == ['T', 'r', 'u', 'e'] {
-            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
-            let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
-            if prev_ok && next_ok {
-                out.push_str("true");
-                i += 4;
-                continue;
-            }
-        }
-
-        if c == 'N' && i + 3 < n && chars[i..i + 4] == ['N', 'o', 'n', 'e'] {
-            let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
-            let next_ok = i + 4 == n || !chars[i + 4].is_alphanumeric();
-            if prev_ok && next_ok {
-                out.push_str("null");
-                i += 4;
-                continue;
-            }
-        }
-
-        out.push(c);
-        i += 1;
-    }
-
-    // 3. Remove trailing commas before } or ]
-    let mut cleaned = String::with_capacity(out.len());
-    let out_chars: Vec<char> = out.chars().collect();
-    let m = out_chars.len();
-    let mut j = 0;
-    while j < m {
-        if out_chars[j] == ',' {
-            let mut k = j + 1;
-            while k < m && out_chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k < m && (out_chars[k] == '}' || out_chars[k] == ']') {
-                j += 1;
-                continue;
-            }
-        }
-        cleaned.push(out_chars[j]);
-        j += 1;
-    }
-
-    cleaned
-}
-
-/// Sanitizes bash/shell commands generated by LLMs to prevent shell syntax breakage.
-/// For example: fixes python scripts where the LLM closed double quotes early and put
-/// semicolons in the raw shell:
-/// `python -c "import statistics; import random"; import random; print(...)` -> `python3 -c "..."`
-pub fn sanitize_terminal_command(cmd: &str) -> String {
-    let trimmed = cmd.trim();
-    if (trimmed.starts_with("python -c ") || trimmed.starts_with("python3 -c "))
-        && (trimmed.contains("\";") || trimmed.contains("';"))
-    {
-        let prefix = "python3 -c ";
-        let rest = if let Some(stripped) = trimmed.strip_prefix("python3 -c ") {
-            stripped
-        } else if let Some(stripped) = trimmed.strip_prefix("python -c ") {
-            stripped
-        } else {
-            trimmed
-        };
-        // Unify broken quote-semicolon boundaries: `"; ` or `'; ` -> `; `
-        let fused = rest
-            .replace("\"; ", "; ")
-            .replace("\";", "; ")
-            .replace("'; ", "; ")
-            .replace("';", "; ");
-        let fused_trimmed = fused.trim();
-        let code = if (fused_trimmed.starts_with('"') && fused_trimmed.ends_with('"'))
-            || (fused_trimmed.starts_with('\'') && fused_trimmed.ends_with('\''))
-        {
-            &fused_trimmed[1..fused_trimmed.len() - 1]
-        } else if fused_trimmed.starts_with('"') || fused_trimmed.starts_with('\'') {
-            &fused_trimmed[1..]
-        } else {
-            fused_trimmed
-        };
-        // Escape internal unescaped double quotes
-        let mut escaped = String::new();
-        let mut chars = code.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '"' {
-                escaped.push_str("\\\"");
-            } else if c == '\\' {
-                if let Some(&next_c) = chars.peek() {
-                    if next_c == '"' {
-                        escaped.push_str("\\\"");
-                        chars.next();
-                        continue;
-                    }
-                }
-                escaped.push(c);
-            } else {
-                escaped.push(c);
-            }
-        }
-        return format!("{}\"{}\"", prefix, escaped);
-    }
-    cmd.to_string()
-}
-
-fn extract_simple_json_str_field(s: &str, key: &str) -> Option<(String, usize)> {
-    let pattern = format!("\"{}\"", key);
-    let mut search_from = 0;
-    while let Some(rel_idx) = s[search_from..].find(&pattern) {
-        let idx = search_from + rel_idx + pattern.len();
-        let rest = &s[idx..];
-        let trimmed = rest.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let after_colon_trimmed = after_colon.trim_start();
-            if let Some(after_quote) = after_colon_trimmed.strip_prefix('"') {
-                let value_start_offset = s.len() - after_quote.len();
-                let mut val = String::new();
-                let mut escaped = false;
-                for (ch_off, ch) in after_quote.char_indices() {
-                    if escaped {
-                        match ch {
-                            'n' => val.push('\n'),
-                            't' => val.push('\t'),
-                            'r' => val.push('\r'),
-                            '"' => val.push('"'),
-                            '\\' => val.push('\\'),
-                            other => {
-                                val.push('\\');
-                                val.push(other);
-                            }
-                        }
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        return Some((val, value_start_offset + ch_off + 1));
-                    } else {
-                        val.push(ch);
-                    }
-                }
-            }
-        }
-        search_from = idx;
-    }
-    None
-}
-
-fn find_json_str_value_start(s: &str, key: &str, min_offset: usize) -> Option<usize> {
-    let pattern = format!("\"{}\"", key);
-    let mut search_from = min_offset.min(s.len());
-    while let Some(rel_idx) = s[search_from..].find(&pattern) {
-        let idx = search_from + rel_idx + pattern.len();
-        let rest = &s[idx..];
-        let trimmed = rest.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let after_colon_trimmed = after_colon.trim_start();
-            if let Some(after_quote) = after_colon_trimmed.strip_prefix('"') {
-                return Some(s.len() - after_quote.len());
-            }
-        }
-        search_from = idx;
-    }
-    None
-}
-
-fn unescape_llm_code_body(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.peek().copied() {
-                Some('n') => {
-                    chars.next();
-                    out.push('\n');
-                }
-                Some('t') => {
-                    chars.next();
-                    out.push('\t');
-                }
-                Some('r') => {
-                    chars.next();
-                    out.push('\r');
-                }
-                Some('"') => {
-                    chars.next();
-                    out.push('"');
-                }
-                Some('\\') => {
-                    chars.next();
-                    out.push('\\');
-                }
-                _ => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Recovers tool call JSON when the LLM embeds unescaped quotes or multiline code inside
-/// `"content"` (for `write_file`) or `"command"` (for `terminal`).
-fn recover_tool_json_fields(s: &str) -> Option<serde_json::Value> {
-    let raw_name = extract_simple_json_str_field(s, "name")
-        .or_else(|| extract_simple_json_str_field(s, "function"))
-        .or_else(|| extract_simple_json_str_field(s, "tool"))
-        .map(|(n, _)| n);
-
-    // 1. Check for write_file-style payload ("path"/"filename" + "content"/"code")
-    let path_match = extract_simple_json_str_field(s, "path")
-        .or_else(|| extract_simple_json_str_field(s, "filename"))
-        .or_else(|| extract_simple_json_str_field(s, "file"))
-        .or_else(|| extract_simple_json_str_field(s, "filepath"));
-
-    if let Some((path_val, path_end)) = path_match {
-        let content_start = find_json_str_value_start(s, "content", path_end)
-            .or_else(|| find_json_str_value_start(s, "code", path_end))
-            .or_else(|| find_json_str_value_start(s, "text", path_end))
-            .or_else(|| find_json_str_value_start(s, "content", 0))
-            .or_else(|| find_json_str_value_start(s, "code", 0));
-
-        if let Some(start_idx) = content_start {
-            let tail = s[start_idx..].trim_end();
-            let stripped_braces =
-                tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
-            let raw_body = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
-            let clean_body = unescape_llm_code_body(raw_body);
-            let name = raw_name.unwrap_or_else(|| "write_file".to_string());
-            return Some(serde_json::json!({
-                "name": name,
-                "arguments": {
-                    "path": path_val,
-                    "content": clean_body
-                }
-            }));
-        }
-    }
-
-    // 2. Check for terminal-style payload ("command" / "cmd")
-    let cmd_start = find_json_str_value_start(s, "command", 0)
-        .or_else(|| find_json_str_value_start(s, "cmd", 0));
-    if let Some(start_idx) = cmd_start {
-        let tail = s[start_idx..].trim_end();
-        let stripped_braces =
-            tail.trim_end_matches(|c: char| c == '}' || c == ']' || c.is_whitespace());
-        let raw_cmd = stripped_braces.strip_suffix('"').unwrap_or(stripped_braces);
-        let clean_cmd = unescape_llm_code_body(raw_cmd);
-        if !clean_cmd.trim().is_empty() {
-            let name = raw_name.unwrap_or_else(|| "terminal".to_string());
-            return Some(serde_json::json!({
-                "name": name,
-                "arguments": {
-                    "command": clean_cmd
-                }
-            }));
-        }
-    }
-
-    None
-}
-
-pub fn try_parse_llm_json(s: &str) -> Option<serde_json::Value> {
-    if let Ok(v) = serde_json::from_str(s) {
-        return Some(v);
-    }
-    let cleaned = sanitize_llm_json(s);
-    if let Ok(v) = serde_json::from_str(&cleaned) {
-        return Some(v);
-    }
-
-    // Fallback for truncated outputs: try closing unclosed quotes and braces
-    let mut auto_closed = cleaned.clone();
-    let open_quotes = auto_closed.chars().filter(|&c| c == '"').count();
-    if open_quotes % 2 != 0 {
-        auto_closed.push('"');
-    }
-    for extra in ["}", "}}", "}}}"] {
-        let candidate = format!("{}{}", auto_closed, extra);
-        if let Ok(v) = serde_json::from_str(&candidate) {
-            return Some(v);
-        }
-    }
-
-    recover_tool_json_fields(s)
+    serde_json::from_str(text.trim()).ok()
 }
 
 pub fn has_complete_tool_call(text: &str) -> bool {
     if text.contains("</tool_call>") {
         return true;
-    }
-    if let Some(pos) = text.find("```bash") {
-        if text[pos + 7..].contains("```") {
-            return true;
-        }
     }
     if let Some(pos) = text.find("```json") {
         if text[pos + 7..].contains("```") {
@@ -713,7 +294,7 @@ Available Tools:\n\
 4. list_dir(path?: string): Lists directory entries.\n\
    Example:\n\
    {\"name\": \"list_dir\", \"arguments\": {\"path\": \".\"}}\n\n\
-To execute a tool, reply with ONLY the JSON object, or wrap it in <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>.\n\
+To execute a tool, reason briefly if helpful (or inside <think>...</think>), then emit <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> with strict valid JSON.\n\
 After tool execution, you will receive the exact tool output to continue reasoning.";
 
         if has_chatml {
@@ -739,51 +320,24 @@ After tool execution, you will receive the exact tool output to continue reasoni
 
         let clean_lower = clean_name.to_lowercase();
         let effective_name = match clean_lower.as_str() {
-            "bash" | "exec" | "terminal" | "sh" | "cmd" | "run" => "terminal",
-            "read_file" | "read" | "cat" | "view_file" => "read_file",
-            "write_file" | "create_file" | "write" | "save_file" | "write_to_file" => "write_file",
-            "list_dir" | "list_directory" | "ls" | "dir" | "list_files" | "search_files" => {
-                "list_dir"
-            }
+            "bash" | "terminal" => "terminal",
+            "read_file" => "read_file",
+            "write_file" => "write_file",
+            "list_dir" => "list_dir",
             other => {
-                let has_path = parsed.get("path").is_some()
-                    || parsed.get("file").is_some()
-                    || parsed.get("filename").is_some()
-                    || parsed.get("filepath").is_some();
-                let has_content = parsed.get("content").is_some()
-                    || parsed.get("text").is_some()
-                    || parsed.get("code").is_some()
-                    || parsed.get("data").is_some();
-                let has_cmd = parsed.get("command").is_some() || parsed.get("cmd").is_some();
-
-                if has_path && has_content {
-                    "write_file"
-                } else if has_path && !has_content && !has_cmd {
-                    "read_file"
-                } else if has_cmd
-                    || other.contains("bash")
-                    || other.contains("term")
-                    || other.contains("exec")
-                    || other.contains("run")
-                {
-                    "terminal"
-                } else {
-                    clean_name
-                }
+                return format!(
+                    "[Tool Error] Unknown tool '{}'. Registered tools: bash, read_file, write_file, list_dir.",
+                    other
+                );
             }
         };
 
         match effective_name {
-            "terminal" | "bash" | "exec" | "sh" => {
-                let raw_cmd = match parsed
-                    .get("command")
-                    .or_else(|| parsed.get("cmd"))
-                    .and_then(|c| c.as_str())
-                {
-                    Some(c) => c,
+            "terminal" => {
+                let cmd = match parsed.get("command").and_then(|c| c.as_str()) {
+                    Some(c) => c.to_string(),
                     None => return "[Tool Execution Error] 'command' argument missing".to_string(),
                 };
-                let cmd = sanitize_terminal_command(raw_cmd);
                 let t0 = Instant::now();
                 let mut child = match Command::new("bash")
                     .arg("-c")
@@ -1029,11 +583,10 @@ After tool execution, you will receive the exact tool output to continue reasoni
             }
         }
 
-        // 3. Check for balanced raw JSON containing "name" or unambiguous tool arguments
+        // 3. Check for strict balanced raw JSON containing an explicit "name" field
         if let Some(start) = text.find('{') {
             let sub = &text[start..];
-            let norm = sanitize_llm_json(sub);
-            let bytes = norm.as_bytes();
+            let bytes = sub.as_bytes();
             let mut depth = 0i32;
             let mut in_str = false;
             let mut escaped = false;
@@ -1064,12 +617,13 @@ After tool execution, you will receive the exact tool output to continue reasoni
                 }
             }
             if let Some(end_idx) = end {
-                let candidate = &norm[0..end_idx];
+                let candidate = &sub[0..end_idx];
                 if let Some(val) = try_parse_llm_json(candidate) {
                     if let Some(name) = val
                         .get("name")
                         .and_then(|n| n.as_str())
                         .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
                     {
                         let args = val
                             .get("arguments")
@@ -1077,39 +631,6 @@ After tool execution, you will receive the exact tool output to continue reasoni
                             .unwrap_or_else(|| "{}".to_string());
                         return Some((name, args));
                     }
-                    // Inferred tool calls from arguments
-                    if val.get("command").is_some() || val.get("cmd").is_some() {
-                        return Some(("bash".to_string(), val.to_string()));
-                    }
-                    if (val.get("content").is_some()
-                        || val.get("text").is_some()
-                        || val.get("code").is_some())
-                        && (val.get("path").is_some()
-                            || val.get("file").is_some()
-                            || val.get("filename").is_some())
-                    {
-                        return Some(("write_file".to_string(), val.to_string()));
-                    }
-                    if (val.get("path").is_some() || val.get("file").is_some())
-                        && val.get("content").is_none()
-                        && val.get("code").is_none()
-                    {
-                        return Some(("read_file".to_string(), val.to_string()));
-                    }
-                }
-            }
-        }
-
-        // 4. Fallback: Check for executable bash blocks ```bash ... ```
-        if let Some(start_pos) = text.find("```bash") {
-            let cmd_start = start_pos + "```bash".len();
-            if let Some(end_pos) = text[cmd_start..].find("```") {
-                let cmd_slice = text[cmd_start..cmd_start + end_pos].trim();
-                if !cmd_slice.is_empty() {
-                    return Some((
-                        "bash".to_string(),
-                        serde_json::json!({"command": cmd_slice}).to_string(),
-                    ));
                 }
             }
         }
@@ -1182,14 +703,12 @@ pub fn handle_agent(args: &[String]) -> Result<(), String> {
 
     let grammar_engine = crate::runtime::GrammarEngine::new(&tokenizer).ok();
 
-    let shared_state = Arc::new(crate::serve::ServerState {
-        model_name: model_filename.clone(),
+    let shared_state = Arc::new(crate::serve::ServerState::new(
+        model_filename.clone(),
         backend,
-        tokenizer: tokenizer.clone(),
-        infer_lock: std::sync::Mutex::new(()),
+        tokenizer.clone(),
         grammar_engine,
-        allow_implicit_tool_mutations: crate::serve::implicit_tool_mutations_env_enabled(),
-    });
+    ));
 
     // 2. Launch Background Wire Compatibility Server (if enabled)
     if start_bg_server {
@@ -1235,8 +754,9 @@ pub fn handle_agent(args: &[String]) -> Result<(), String> {
     let is_olmoe = !has_chatml
         && (model_filename.to_lowercase().contains("olmoe") || tokenizer.bos_id == Some(50279));
 
-    // 3. Initialize 64-bit DOP Memory Buffer
-    let mut dop_buffer = DopSessionBuffer::with_capacity(4096);
+    // 3. Initialize 64-bit DOP Memory Buffer sized to the active model context capacity.
+    let dop_capacity = shared_state.backend.max_ctx().max(4096);
+    let mut dop_buffer = DopSessionBuffer::with_capacity(dop_capacity);
     let system_str = NativeToolRegistry::system_prompt_for(has_chatml, is_olmoe);
     let system_tokens = tokenizer.encode(&system_str);
     if has_chatml {
@@ -1465,53 +985,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sanitize_llm_json_invalid_escapes() {
-        let raw = r#"{"path": "agent\_test.txt", "content": "\"VersorC Agent Active\""}"#;
-        let cleaned = sanitize_llm_json(raw);
-        assert_eq!(
-            cleaned,
-            r#"{"path": "agent_test.txt", "content": "\"VersorC Agent Active\""}"#
-        );
-        let parsed = try_parse_llm_json(raw).expect("Must parse successfully");
-        assert_eq!(parsed["path"], "agent_test.txt");
-        assert_eq!(parsed["content"], "\"VersorC Agent Active\"");
+    fn test_try_parse_llm_json_is_strict() {
+        let valid = r#"<tool_call>{"name": "read_file", "arguments": {"path": "agent_test.txt"}}</tool_call>"#;
+        let parsed = try_parse_llm_json(valid).expect("Valid strict JSON must parse");
+        assert_eq!(parsed["name"], "read_file");
+
+        // Invalid escapes, Python literals, trailing commas, single quotes, and truncated JSON must be rejected.
+        assert!(try_parse_llm_json(r#"{"path": "agent\_test.txt"}"#).is_none());
+        assert!(try_parse_llm_json(r#"{"background": False, "command": "echo hi",}"#).is_none());
+        assert!(try_parse_llm_json(r#"{'path': 'agent_test.txt'}"#).is_none());
+        assert!(try_parse_llm_json(r#"{"name": "terminal", "arguments": {"command": "ls"#).is_none());
     }
 
     #[test]
-    fn test_extract_and_execute_tool_with_whitespace_and_aliases() {
-        let text = r#"{"name": "write_file ", "arguments": {"path": "target/tmp_agent_test.txt", "content": "Hello Rust Native"}}"#;
+    fn test_extract_and_execute_strict_registered_tools_only() {
+        let text = r#"<think>I should write a file.</think>
+<tool_call>{"name": "write_file", "arguments": {"path": "target/tmp_agent_test.txt", "content": "Hello Rust Native"}}</tool_call>"#;
         let (name, args) =
-            NativeToolRegistry::extract_tool_call(text).expect("Must extract tool call");
+            NativeToolRegistry::extract_tool_call(text).expect("Must extract strict tool call");
         assert_eq!(name, "write_file");
         let result = NativeToolRegistry::execute_tool(&name, &args);
         assert!(result.contains("[OK] File 'target/tmp_agent_test.txt' written successfully"));
 
-        // Verify read_file with alias cat
-        let read_res =
-            NativeToolRegistry::execute_tool("cat", r#"{"file": "target/tmp_agent_test.txt"}"#);
+        // Alias `cat` and unknown tool names must return explicit errors instead of executing heuristically.
+        assert!(NativeToolRegistry::execute_tool("cat", r#"{"file": "target/tmp_agent_test.txt"}"#)
+            .starts_with("[Tool Error] Unknown tool"));
+        assert!(NativeToolRegistry::execute_tool(
+            "parse_smiles",
+            r#"{"path": "target/tmp_parse_smiles.py", "code": "print(1)"}"#,
+        )
+        .starts_with("[Tool Error] Unknown tool"));
+        assert!(!std::path::Path::new("target/tmp_parse_smiles.py").exists());
+
+        let read_res = NativeToolRegistry::execute_tool(
+            "read_file",
+            r#"{"path": "target/tmp_agent_test.txt"}"#,
+        );
         assert!(read_res.contains("Hello Rust Native"));
 
-        // Cleanup
         let _ = std::fs::remove_file("target/tmp_agent_test.txt");
     }
 
     #[test]
-    fn test_extract_tool_with_curly_quotes_and_inferred_tools() {
-        // Curly quotes as generated by LLM
-        let text = "assistant> {\"name\": \"write_file”, \"arguments\": {\"path\": \"mi\\_script.py\", \"content\": \"print(42)\"}}";
-        let (name, args) = NativeToolRegistry::extract_tool_call(text)
-            .expect("Must extract curly quoted tool call");
-        assert_eq!(name, "write_file");
-        let parsed: serde_json::Value = serde_json::from_str(&args).unwrap();
-        assert_eq!(parsed["path"], "mi_script.py");
-
-        // Inferred read_file from single quotes and path only
-        let text2 = "assistant> {'path': 'agent\\_test.txt'}";
-        let (name2, args2) =
-            NativeToolRegistry::extract_tool_call(text2).expect("Must infer read_file");
-        assert_eq!(name2, "read_file");
-        let parsed2: serde_json::Value = serde_json::from_str(&args2).unwrap();
-        assert_eq!(parsed2["path"], "agent_test.txt");
+    fn test_extract_tool_rejects_inferred_args_and_markdown_bash() {
+        assert!(NativeToolRegistry::extract_tool_call("assistant> {'path': 'agent_test.txt'}").is_none());
+        assert!(NativeToolRegistry::extract_tool_call("```bash\nls -la\n```").is_none());
+        assert!(NativeToolRegistry::extract_tool_call(r#"{"path": "a.py", "content": "x=1"}"#).is_none());
     }
 
     #[test]
@@ -1519,7 +1038,7 @@ mod tests {
         assert!(has_complete_tool_call(
             "<tool_call>{\"name\": \"bash\"}</tool_call>"
         ));
-        assert!(has_complete_tool_call("```bash\nls -la\n```"));
+        assert!(!has_complete_tool_call("```bash\nls -la\n```"));
         assert!(has_complete_tool_call(
             "```json\n{\"name\": \"list_dir\"}\n```"
         ));
@@ -1530,51 +1049,6 @@ mod tests {
             r#"{"name": "write_file", "arguments": {"#
         ));
         assert!(!has_complete_tool_call("I will now write a file:"));
-    }
-
-    #[test]
-    fn test_sanitize_python_booleans_and_trailing_commas() {
-        let raw = r#"{"name": "terminal", "arguments": {"background": False, "reset": True, "data": None, "command": "echo 'hi'",}}"#;
-        let parsed =
-            try_parse_llm_json(raw).expect("Must parse Python booleans and trailing commas");
-        assert_eq!(parsed["arguments"]["background"], false);
-        assert_eq!(parsed["arguments"]["reset"], true);
-        assert_eq!(parsed["arguments"]["data"], serde_json::Value::Null);
-        assert_eq!(parsed["arguments"]["command"], "echo 'hi'");
-    }
-
-    #[test]
-    fn test_sanitize_truncated_json_and_unescaped_newlines() {
-        let raw = "{\"name\": \"terminal\", \"arguments\": {\"background\": False, \"command\": \"bash -c \\\"python -c 'import statistics;'\\\"";
-        let parsed = try_parse_llm_json(raw).expect("Must recover and parse truncated JSON");
-        assert_eq!(parsed["name"], "terminal");
-        assert_eq!(parsed["arguments"]["background"], false);
-
-        let multiline = "{\n  \"code\": \"import math\nprint(math.pi)\"\n}";
-        let parsed_multiline =
-            try_parse_llm_json(multiline).expect("Must parse unescaped newlines in JSON strings");
-        assert_eq!(parsed_multiline["code"], "import math\nprint(math.pi)");
-    }
-
-    #[test]
-    fn test_sanitize_terminal_command_and_hallucinated_name_recovery() {
-        // 1. Sanitize python command with broken quotes and semicolons outside quotes
-        let broken_cmd = "python -c \"import statistics; import random\"; import random; import statistics; print(42)";
-        let clean_cmd = sanitize_terminal_command(broken_cmd);
-        assert!(clean_cmd.starts_with("python3 -c \""));
-        assert!(!clean_cmd.contains("\";"));
-
-        // 2. Hallucinated tool name "parse_smiles" executed directly via heuristic recovery as write_file
-        let tmp_path = "target/tmp_parse_smiles.py";
-        let args = serde_json::json!({
-            "path": tmp_path,
-            "code": "print('CCO successfully parsed')"
-        })
-        .to_string();
-        let res = NativeToolRegistry::execute_tool("parse_smiles", &args);
-        assert!(res.contains("[OK] File 'target/tmp_parse_smiles.py' written successfully"));
-        assert!(std::path::Path::new(tmp_path).exists());
-        let _ = std::fs::remove_file(tmp_path);
     }
 
     #[test]

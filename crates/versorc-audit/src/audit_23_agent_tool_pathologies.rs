@@ -3,8 +3,8 @@
 // License: Apache-2.0
 //
 // Empirical Verification Battery:
-// Gate 1: Heuristic Tool Name & Parameter Recovery (OLMoE/Small Model Hallucinations)
-// Gate 2: Shell Quoting Syntax & Semicolon Sanitization (Exit 0 Parity)
+// Gate 1: Strict Registered Tool Validation (Zero Heuristic Recovery)
+// Gate 2: Verbatim Shell Execution (Zero Rewriting, Exit 0 Parity)
 // Gate 3: Zero Empty Response Guarantee (SSE Streaming Wire Buffer Parity)
 // Gate 4: Historical Inference Log Forensic Analysis & Telemetry Tracking
 // ============================================================================
@@ -14,10 +14,8 @@ use serde_json::json;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use versorc_moe::agent::{sanitize_terminal_command, NativeToolRegistry};
-use versorc_moe::serve::{
-    extract_tool_call_validated, extract_tool_call_validated_with_options, FunctionDef, ToolDef,
-};
+use versorc_moe::agent::NativeToolRegistry;
+use versorc_moe::serve::{extract_tool_call_validated, FunctionDef, ToolDef};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPathologiesAuditReport {
@@ -91,79 +89,33 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
         },
     ];
 
-    // Case 1A: Exact payload from live user screenshot forensics
+    // Strict inference policy: hallucinated tool names, bare argument shapes, unregistered
+    // aliases, junk payloads, and Markdown code blocks must ALL be rejected verbatim.
     let forensic_parse_smiles = r#"{"name": "parse_smiles", "arguments": {
         "path": "parse_smiles.py",
         "code": "import rdkit\nfrom rdkit import Chem\n\ndef parse_smiles(smi):\n    return Chem.MolFromSmiles(smi)"
     }}"#;
+    let case_1a_ok = extract_tool_call_validated(forensic_parse_smiles, Some(&hermes_tools)).is_none();
 
-    let call_1a = extract_tool_call_validated(forensic_parse_smiles, Some(&hermes_tools))
-        .ok_or_else(|| {
-            "Gate 1A Failed: parse_smiles was not heuristically recovered to write_file".to_string()
-        })?;
-
-    let name_1a = call_1a["function"]["name"].as_str().unwrap_or("");
-    let args_1a: serde_json::Value =
-        serde_json::from_str(call_1a["function"]["arguments"].as_str().unwrap_or("{}"))
-            .map_err(|e| format!("Gate 1A arguments parse error: {}", e))?;
-
-    let case_1a_ok = name_1a == "write_file"
-        && args_1a["path"] == "parse_smiles.py"
-        && args_1a["content"]
-            .as_str()
-            .map(|s| s.contains("import rdkit"))
-            .unwrap_or(false);
-
-    // Case 1B: Bare JSON arguments without "name" field
     let bare_write = r#"{"path": "target/test_gen.py", "content": "print('hello world')"}"#;
-    let call_1b = extract_tool_call_validated(bare_write, Some(&hermes_tools))
-        .ok_or_else(|| "Gate 1B Failed: bare arguments not recovered".to_string())?;
-    let case_1b_ok = call_1b["function"]["name"] == "write_file";
+    let case_1b_ok = extract_tool_call_validated(bare_write, Some(&hermes_tools)).is_none();
 
-    // Case 1C: Alias `cmd` mapping to `terminal`
     let alias_cmd = r#"{"name": "cmd", "arguments": {"command": "echo 'ok'"}}"#;
-    let call_1c = extract_tool_call_validated(alias_cmd, Some(&hermes_tools))
-        .ok_or_else(|| "Gate 1C Failed: alias cmd not mapped to terminal".to_string())?;
-    let case_1c_ok = call_1c["function"]["name"] == "terminal";
+    let case_1c_ok = extract_tool_call_validated(alias_cmd, Some(&hermes_tools)).is_none();
 
-    // Case 1D: Irrelevant hallucination without matching arguments must return None
     let junk = r#"{"name": "count_cards_in_live_poker", "arguments": {}}"#;
-    let call_1d = extract_tool_call_validated(junk, Some(&hermes_tools));
-    let case_1d_ok = call_1d.is_none();
+    let case_1d_ok = extract_tool_call_validated(junk, Some(&hermes_tools)).is_none();
 
-    // Case 1E: Markdown Python code block must NOT silently mutate by default,
-    // and only recovers to write_file when implicit mutations are explicitly enabled.
     let md_python = "Yes, I can write the code to a Python file and save it to disk. Here is how you can create a file named count_cards_in_live_Poker.py with the following content:\n```python\nimport os\nprint('poker')\n```";
-    if extract_tool_call_validated(md_python, Some(&hermes_tools)).is_some() {
-        return Err(
-            "Gate 1E Failed: safe default allowed implicit markdown->write_file mutation"
-                .to_string(),
-        );
-    }
-    let call_1e = extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
-        .ok_or_else(|| {
-            "Gate 1E Failed: opt-in markdown python code block not recovered as write_file"
-                .to_string()
-        })?;
-    let case_1e_ok = call_1e["function"]["name"] == "write_file"
-        && call_1e["function"]["arguments"]
-            .as_str()
-            .map(|s| s.contains("count_cards_in_live_Poker.py"))
-            .unwrap_or(false);
+    let case_1e_ok = extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none();
 
     let gate1_passed = case_1a_ok && case_1b_ok && case_1c_ok && case_1d_ok && case_1e_ok;
 
     // ------------------------------------------------------------------------
-    // GATE 2: Shell Quoting Syntax & Semicolon Sanitization (Exit 0 Parity)
+    // GATE 2: Verbatim Shell Execution (Zero Rewriting)
     // ------------------------------------------------------------------------
-    let broken_shell = "python -c \"import statistics; import random\"; import random; import statistics; print(statistics.mean([10, 20, 30]))";
-    let sanitized_shell = sanitize_terminal_command(broken_shell);
-
-    let shell_sanitized_ok =
-        sanitized_shell.starts_with("python3 -c \"") && !sanitized_shell.contains("\";");
-
-    // Execute through NativeToolRegistry to verify empirical exit code 0
-    let exec_payload = json!({ "command": sanitized_shell }).to_string();
+    let valid_shell = "python3 -c \"import statistics; print(statistics.mean([10, 20, 30]))\"";
+    let exec_payload = json!({ "command": valid_shell }).to_string();
     let exec_res = NativeToolRegistry::execute_tool("terminal", &exec_payload);
 
     let mut shell_exit_code = -1;
@@ -174,7 +126,7 @@ pub fn run_agent_pathologies_audit() -> Result<AgentPathologiesAuditReport, Stri
         }
     }
 
-    let gate2_passed = shell_sanitized_ok && shell_exit_code == 0 && exec_res.contains("20");
+    let gate2_passed = shell_exit_code == 0 && exec_res.contains("20");
 
     // ------------------------------------------------------------------------
     // GATE 3: Zero Empty Response Guarantee (SSE Streaming Wire Buffer Parity)

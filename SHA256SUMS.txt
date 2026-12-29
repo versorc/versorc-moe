@@ -1,0 +1,4 @@
+e410851801926afa5e1a0dda508d27e6bdfb0cd622d4e0fe41d6b5282ee9aeaa  granite-3.1-1b-a400m-clifford4-dp4a.vrc
+cf31081dff5ed2ad7b744478ae0ff6639f03786feb759cdbe32312a0dfe126e9  granite-3.1-3b-clifford4-dp4a.vrc
+116d5f57cf78431582568fd825318a42efcba4da46639ba322b040236de879fa  olmoe-1b-7b-clifford4-dp4a.vrc
+0fcb71811f461ef1130248018edf1c416cd2fcb1ed6210b4dbe860f48b05b3ad  qwen3-30b-a3b-mixed-c4-e8.vrc

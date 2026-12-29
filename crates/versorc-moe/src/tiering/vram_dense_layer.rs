@@ -92,7 +92,6 @@ impl VramDenseTransformerLayer {
         nkv: usize,
         head_dim: usize,
     ) -> Result<Self, String> {
-        let entry_name = c"main";
 
         // 1. Setup VecAdd Pipeline
         let pool_sizes = [vk::DescriptorPoolSize::default()
@@ -142,30 +141,13 @@ impl VramDenseTransformerLayer {
                 .map_err(|e| format!("vec_add_pipe_layout: {}", e))?
         };
 
-        let add_spv = ash::util::read_spv(&mut std::io::Cursor::new(VEC_ADD_SPV))
-            .map_err(|e| format!("VEC_ADD_SPV parse: {}", e))?;
-        let add_sm_info = vk::ShaderModuleCreateInfo::default().code(&add_spv);
-        let add_sm = unsafe {
-            device
-                .device
-                .create_shader_module(&add_sm_info, None)
-                .map_err(|e| format!("create_shader_module vec_add: {}", e))?
-        };
-        let add_stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(add_sm)
-            .name(entry_name);
-        let pipe_create_info = vk::ComputePipelineCreateInfo::default()
-            .stage(add_stage)
-            .layout(vec_add_pipe_layout);
-        let vec_add_pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_create_info], None)
-                .map_err(|(_, e)| format!("create vec_add_pipeline: {}", e))?;
-            device.device.destroy_shader_module(add_sm, None);
-            pipes[0]
-        };
+        let vec_add_pipeline = device.create_compute_pipeline_with_contract(
+            VEC_ADD_SPV,
+            vec_add_pipe_layout,
+            None,
+            crate::tiering::vram_ash::SubgroupRequirement::Any,
+            "vec_add",
+        )?;
 
         let set_alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)

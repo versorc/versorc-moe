@@ -24,7 +24,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -1097,14 +1097,12 @@ pub fn run_real_world_eval(cfg: &RealWorldEvalConfig) -> Result<RealWorldEvalRep
                 cfg.ctx_size,
             )?;
         let grammar_engine = versorc_moe::runtime::GrammarEngine::new(&tokenizer).ok();
-        let state = Arc::new(versorc_moe::serve::ServerState {
-            model_name: model_filename.clone(),
+        let state = Arc::new(versorc_moe::serve::ServerState::new(
+            model_filename.clone(),
             backend,
             tokenizer,
-            infer_lock: Mutex::new(()),
             grammar_engine,
-            allow_implicit_tool_mutations: false,
-        });
+        ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Failed to bind ephemeral benchmark port: {}", e))?;
         let port = listener

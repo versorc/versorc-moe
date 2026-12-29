@@ -1237,6 +1237,9 @@ impl DeepSeekModel {
                     if let (Some(entry), Some(slice)) =
                         (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
                     {
+                        if let Err(crc_err) = vrc.verify_expert_crc32(l, e) {
+                            return Err(format!("Corrupt VRC expert detected during load: {}", crc_err));
+                        }
                         let id = crate::tiering::BlockId::new(
                             l as u16,
                             e as u16,
@@ -1730,6 +1733,12 @@ impl DeepSeekModel {
                                             vrc.moe_expert_entry(l, e),
                                             vrc.moe_expert_bytes(l, e),
                                         ) {
+                                            if let Err(crc_err) = vrc.verify_expert_crc32(l, e) {
+                                                return Err(format!(
+                                                    "Corrupt VRC expert detected during iGPU upload: {}",
+                                                    crc_err
+                                                ));
+                                            }
                                             let ok = if prefer_ext {
                                                 pipe.install_expert_in_ext(l, e, bytes)
                                                     .unwrap_or(false)
@@ -1902,6 +1911,12 @@ impl DeepSeekModel {
                                     if let (Some(en), Some(bytes)) =
                                         (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
                                     {
+                                        if let Err(crc_err) = vrc.verify_expert_crc32(l, e) {
+                                            return Err(format!(
+                                                "Corrupt VRC expert detected during iGPU mixed-codec upload: {}",
+                                                crc_err
+                                            ));
+                                        }
                                         if alt_pipe.install_expert(l, e, bytes).unwrap_or(false) {
                                             installed_alt += 1;
                                             #[cfg(target_os = "linux")]
@@ -6311,11 +6326,8 @@ impl DeepSeekModel {
         // 2. Truncate kv_tokens to the common prefix
         self.kv_tokens.truncate(common_prefix);
 
-        // 3. Populate recent_tokens with the most recent context up to common_prefix
+        // 3. Keep repetition history strictly scoped to newly generated tokens (not prompt text).
         self.recent_tokens.clear();
-        let history_start = common_prefix.saturating_sub(256);
-        self.recent_tokens
-            .extend_from_slice(&tokens[history_start..common_prefix]);
 
         // 4. Prefill only newly appended tokens (batched Vulkan GEMM path when VRAM full-model is active)
         let mut pos = common_prefix;
@@ -6336,7 +6348,6 @@ impl DeepSeekModel {
                     ));
                 }
                 self.forward_with_logits(t, pos, false)?;
-                self.recent_tokens.push(t);
                 pos += 1;
                 if !on_progress(pos, target_prefill_len) {
                     return Err("Prefill cancelled".to_string());
@@ -6622,7 +6633,6 @@ impl DeepSeekModel {
             let gpu_dur = t_gpu.elapsed();
 
             self.kv_tokens.extend_from_slice(chunk);
-            self.recent_tokens.extend_from_slice(chunk);
 
             let total_active = (b * self.cfg.n_layers * self.cfg.top_k) as u64;
             let vram_hits = total_active.saturating_sub(dram_hits_total);
@@ -6675,13 +6685,8 @@ impl DeepSeekModel {
                     ));
                 }
                 self.forward_with_logits(t, pos, false)?;
-                self.recent_tokens.push(t);
                 pos += 1;
             }
-        }
-        if self.recent_tokens.len() > 256 {
-            let excess = self.recent_tokens.len() - 256;
-            self.recent_tokens.drain(0..excess);
         }
         Ok(pos)
     }
@@ -6707,11 +6712,6 @@ impl DeepSeekModel {
                 pos, self.max_ctx
             ));
         }
-        self.recent_tokens.push(token);
-        if self.recent_tokens.len() > 256 {
-            let excess = self.recent_tokens.len() - 256;
-            self.recent_tokens.drain(0..excess);
-        }
         self.forward(token, pos)?;
         let (next_tok, should_stop) = crate::runtime::sampler::sample_token_constrained(
             &mut self.logits,
@@ -6720,6 +6720,11 @@ impl DeepSeekModel {
             rng_unit,
             constraint,
         );
+        self.recent_tokens.push(next_tok);
+        if self.recent_tokens.len() > 256 {
+            let excess = self.recent_tokens.len() - 256;
+            self.recent_tokens.drain(0..excess);
+        }
         Ok((next_tok, should_stop))
     }
 

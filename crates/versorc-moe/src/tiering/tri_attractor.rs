@@ -91,16 +91,6 @@ pub(crate) fn create_compute_pipeline_with_spv(
     pipeline_layout: vk::PipelineLayout,
     wave_size_opt: Option<u32>,
 ) -> Result<vk::Pipeline, String> {
-    let spv_words = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))
-        .map_err(|e| format!("Failed to read embedded SPIR-V bytecode: {}", e))?;
-    let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
-    let shader_module = unsafe {
-        device
-            .device
-            .create_shader_module(&sm_info, None)
-            .map_err(|e| format!("Failed to create shader module: {}", e))?
-    };
-
     let spec_entry = vk::SpecializationMapEntry {
         constant_id: 0,
         offset: 0,
@@ -111,28 +101,25 @@ pub(crate) fn create_compute_pipeline_with_spv(
         .map_entries(std::slice::from_ref(&spec_entry))
         .data(&spec_data);
 
-    let entry_name = c"main";
-    let mut stage_info = vk::PipelineShaderStageCreateInfo::default()
-        .stage(vk::ShaderStageFlags::COMPUTE)
-        .module(shader_module)
-        .name(entry_name);
-    if wave_size_opt.is_some() {
-        stage_info = stage_info.specialization_info(&spec_info);
-    }
+    let (req, debug_name) = if wave_size_opt.is_some() {
+        (
+            crate::tiering::vram_ash::SubgroupRequirement::Wave32Or64,
+            "tri_attractor_subgroup",
+        )
+    } else {
+        (
+            crate::tiering::vram_ash::SubgroupRequirement::Any,
+            "tri_attractor_generic",
+        )
+    };
 
-    let compute_info = vk::ComputePipelineCreateInfo::default()
-        .stage(stage_info)
-        .layout(pipeline_layout);
-
-    let res = unsafe {
-        let pipes = device
-            .device
-            .create_compute_pipelines(vk::PipelineCache::null(), &[compute_info], None)
-            .map_err(|(_, e)| format!("create_compute_pipelines failed: {}", e));
-        device.device.destroy_shader_module(shader_module, None);
-        pipes
-    }?;
-    Ok(res[0])
+    device.create_compute_pipeline_with_contract(
+        spv_bytes,
+        pipeline_layout,
+        wave_size_opt.map(|_| &spec_info),
+        req,
+        debug_name,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,11 +285,7 @@ impl VulkanTriAttractorPipeline {
         device: Arc<GpuDeviceContext>,
         spv_bytes: &[u8],
     ) -> Result<Self, String> {
-        let wave_size: u32 = if device.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
-            32 // NVIDIA RTX 4050 warp size
-        } else {
-            64 // AMD Radeon 680M wave64
-        };
+        let wave_size: u32 = device.preferred_wave_size()?;
 
         // 1. Descriptor Set Layouts (3 storage buffers for GEMV, 2 storage buffers for FWHT)
         let descriptor_set_layout = create_storage_descriptor_layout(&device, 3)?;

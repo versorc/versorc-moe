@@ -805,14 +805,15 @@ impl VramFullModelPipeline {
         bindings: &[vk::DescriptorSetLayoutBinding],
         pc_size: usize,
         spv_bytes: &[u8],
+        req: crate::tiering::vram_ash::SubgroupRequirement,
+        debug_name: &str,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
-        let entry_name = c"main";
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings);
         let desc_layout = unsafe {
             device
                 .device
                 .create_descriptor_set_layout(&layout_info, None)
-                .map_err(|e| format!("create_descriptor_set_layout: {}", e))?
+                .map_err(|e| format!("create_descriptor_set_layout '{}': {}", debug_name, e))?
         };
 
         let pc_range = vk::PushConstantRange::default()
@@ -826,35 +827,16 @@ impl VramFullModelPipeline {
             device
                 .device
                 .create_pipeline_layout(&pipe_layout_info, None)
-                .map_err(|e| format!("create_pipeline_layout: {}", e))?
+                .map_err(|e| format!("create_pipeline_layout '{}': {}", debug_name, e))?
         };
 
-        let spv_words = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))
-            .map_err(|e| format!("read_spv: {}", e))?;
-        let sm_info = vk::ShaderModuleCreateInfo::default().code(&spv_words);
-        let shader_module = unsafe {
-            device
-                .device
-                .create_shader_module(&sm_info, None)
-                .map_err(|e| format!("create_shader_module: {}", e))?
-        };
-
-        let stage_info = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader_module)
-            .name(entry_name);
-        let pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage_info)
-            .layout(pipe_layout);
-
-        let pipeline = unsafe {
-            let pipes = device
-                .device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
-                .map_err(|(_, e)| format!("create_compute_pipelines: {}", e))?;
-            device.device.destroy_shader_module(shader_module, None);
-            pipes[0]
-        };
+        let pipeline = device.create_compute_pipeline_with_contract(
+            spv_bytes,
+            pipe_layout,
+            None,
+            req,
+            debug_name,
+        )?;
 
         Ok((desc_layout, pipe_layout, pipeline))
     }
@@ -1119,35 +1101,52 @@ impl VramFullModelPipeline {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
         };
 
+        let sg_wave = crate::tiering::vram_ash::SubgroupRequirement::Wave32Or64;
+        let sg_any = crate::tiering::vram_ash::SubgroupRequirement::Any;
+        let kv_store_req = match cfg.kv_cache_mode {
+            KvCacheMode::TurboQuant => sg_wave,
+            KvCacheMode::Fp16 | KvCacheMode::Q8 => sg_any,
+        };
+
         let (rmsnorm_layout, rmsnorm_pipe_layout, rmsnorm_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2)],
             std::mem::size_of::<RmsNormPushConstants>(),
             RMSNORM_SPV,
+            sg_wave,
+            "rmsnorm",
         )?;
         let (qk_norm_layout, qk_norm_pipe_layout, qk_norm_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1)],
             std::mem::size_of::<QkNormPushConstants>(),
             QK_NORM_SPV,
+            sg_wave,
+            "qk_norm",
         )?;
         let (rope_layout, rope_pipe_layout, rope_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1)],
             std::mem::size_of::<RopePushConstants>(),
             ROPE_DYN_SPV,
+            sg_any,
+            "rope_dyn",
         )?;
         let (kv_store_layout, kv_store_pipe_layout, kv_store_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3)],
             std::mem::size_of::<KvCacheStorePushConstants>(),
             kv_store_spv,
+            kv_store_req,
+            "kv_cache_store",
         )?;
         let (sdpa_layout, sdpa_pipe_layout, sdpa_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3)],
             std::mem::size_of::<AttentionSdpaPushConstants>(),
             sdpa_spv,
+            sg_wave,
+            "attention_sdpa",
         )?;
         let (sdpa_splitk_layout, sdpa_splitk_pipe_layout, sdpa_splitk_pipeline) =
             Self::build_pipeline(
@@ -1155,6 +1154,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3)],
                 std::mem::size_of::<AttentionSdpaPushConstants>(),
                 sdpa_splitk_spv,
+                sg_wave,
+                "attention_sdpa_splitk",
             )?;
         let (sdpa_reduce_layout, sdpa_reduce_pipe_layout, sdpa_reduce_pipeline) =
             Self::build_pipeline(
@@ -1162,12 +1163,16 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1)],
                 std::mem::size_of::<AttentionSdpaPushConstants>(),
                 ATTENTION_SDPA_REDUCE_F16_SPV,
+                sg_any,
+                "attention_sdpa_reduce_f16",
             )?;
         let (gemv_layout, gemv_pipe_layout, gemv_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2)],
             std::mem::size_of::<TriAttractorPushConstants>(),
             ASYM64_GEMV_MULTIROW_SPV,
+            sg_wave,
+            "asym64_gemv_multirow",
         )?;
         let (gemm_batched_layout, gemm_batched_pipe_layout, gemm_batched_pipeline) =
             Self::build_pipeline(
@@ -1175,12 +1180,16 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2)],
                 std::mem::size_of::<TriAttractorPushConstants>(),
                 ASYM64_GEMM_BATCHED_SPV,
+                sg_wave,
+                "asym64_gemm_batched",
             )?;
         let (router_layout, router_pipe_layout, router_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3), sb(4)],
             std::mem::size_of::<MoeRouterTopkPushConstants>(),
             MOE_ROUTER_TOPK_SPV,
+            sg_wave,
+            "moe_router_topk",
         )?;
         let (moe_gate_up_layout, moe_gate_up_pipe_layout, moe_gate_up_pipeline) =
             Self::build_pipeline(
@@ -1188,24 +1197,32 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 MOE_GATE_UP_BATCHED_SPV,
+                sg_wave,
+                "moe_gate_up_batched",
             )?;
         let (silu_layout, silu_pipe_layout, silu_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2)],
             std::mem::size_of::<SiluMulPushConstants>(),
             SILU_MUL_SPV,
+            sg_any,
+            "silu_mul",
         )?;
         let (moe_down_layout, moe_down_pipe_layout, moe_down_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             MOE_DOWN_BATCHED_SPV,
+            sg_wave,
+            "moe_down_batched",
         )?;
         let (fwht_layout, fwht_pipe_layout, fwht_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1)],
             std::mem::size_of::<DyadicFwhtPushConstants>(),
             DYADIC_FWHT_SPV,
+            sg_any,
+            "dyadic_fwht",
         )?;
         let (rmsnorm_fwht_layout, rmsnorm_fwht_pipe_layout, rmsnorm_fwht_pipeline) =
             Self::build_pipeline(
@@ -1213,18 +1230,24 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4)],
                 std::mem::size_of::<RmsNormFwhtPushConstants>(),
                 RMSNORM_FWHT_SPV,
+                sg_wave,
+                "rmsnorm_fwht",
             )?;
         let (silu_fwht_layout, silu_fwht_pipe_layout, silu_fwht_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3)],
             std::mem::size_of::<SiluMulFwhtPushConstants>(),
             SILU_MUL_FWHT_SPV,
+            sg_wave,
+            "silu_mul_fwht",
         )?;
         let (sdpa_fwht_layout, sdpa_fwht_pipe_layout, sdpa_fwht_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3), sb(4)],
             std::mem::size_of::<AttentionSdpaFwhtPushConstants>(),
             ATTENTION_SDPA_FWHT_F16_SPV,
+            sg_wave,
+            "attention_sdpa_fwht_f16",
         )?;
         let (sdpa_reduce_fwht_layout, sdpa_reduce_fwht_pipe_layout, sdpa_reduce_fwht_pipeline) =
             Self::build_pipeline(
@@ -1232,6 +1255,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2)],
                 std::mem::size_of::<AttentionSdpaReduceFwhtPushConstants>(),
                 ATTENTION_SDPA_REDUCE_FWHT_F16_SPV,
+                sg_wave,
+                "attention_sdpa_reduce_fwht_f16",
             )?;
         let use_dp4a = device.supports_integer_dot_product;
         let (
@@ -1280,6 +1305,8 @@ impl VramFullModelPipeline {
             &[sb(0), sb(1), sb(2)],
             std::mem::size_of::<TriAttractorPushConstants>(),
             sel_c3_gemv_spv,
+            sg_wave,
+            "primary_gemv_multirow",
         )?;
         let (c3_moe_gate_up_layout, c3_moe_gate_up_pipe_layout, c3_moe_gate_up_pipeline) =
             Self::build_pipeline(
@@ -1287,6 +1314,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 sel_c3_moe_gu_spv,
+                sg_wave,
+                "primary_moe_gate_up_batched",
             )?;
         let (c3_moe_down_layout, c3_moe_down_pipe_layout, c3_moe_down_pipeline) =
             Self::build_pipeline(
@@ -1294,6 +1323,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 sel_c3_moe_down_spv,
+                sg_wave,
+                "primary_moe_down_batched",
             )?;
         let (moe_group_sort_layout, moe_group_sort_pipe_layout, moe_group_sort_pipeline) =
             Self::build_pipeline(
@@ -1301,6 +1332,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4)],
                 std::mem::size_of::<MoeGroupSortPushConstants>(),
                 MOE_GROUP_SORT_SPV,
+                sg_any,
+                "moe_group_sort",
             )?;
         let (
             moe_grouped_gate_up_layout,
@@ -1311,6 +1344,8 @@ impl VramFullModelPipeline {
             &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             MOE_GROUPED_GATE_UP_GEMM_SPV,
+            sg_wave,
+            "moe_grouped_gate_up_gemm",
         )?;
         let (moe_grouped_down_layout, moe_grouped_down_pipe_layout, moe_grouped_down_pipeline) =
             Self::build_pipeline(
@@ -1318,6 +1353,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 MOE_GROUPED_DOWN_GEMM_SPV,
+                sg_wave,
+                "moe_grouped_down_gemm",
             )?;
         let (
             residual_reduce_topk_layout,
@@ -1328,6 +1365,8 @@ impl VramFullModelPipeline {
             &[sb(0), sb(1)],
             std::mem::size_of::<ResidualReduceTopkPushConstants>(),
             RESIDUAL_REDUCE_TOPK_SPV,
+            sg_any,
+            "residual_reduce_topk",
         )?;
         let sel_sdpa_prefill_spv = match cfg.kv_cache_mode {
             KvCacheMode::Fp16 => ATTENTION_PREFILL_F16_SPV,
@@ -1340,6 +1379,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2), sb(3)],
                 std::mem::size_of::<AttentionSdpaPushConstants>(),
                 sel_sdpa_prefill_spv,
+                sg_wave,
+                "attention_prefill",
             )?;
         let (fwht_static_mask_layout, fwht_static_mask_pipe_layout, fwht_static_mask_pipeline) =
             Self::build_pipeline(
@@ -1347,6 +1388,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2)],
                 std::mem::size_of::<SiluMulFwhtPushConstants>(),
                 FWHT_STATIC_MASK_SPV,
+                sg_wave,
+                "fwht_static_mask",
             )?;
         let (c3_gemm_batched_layout, c3_gemm_batched_pipe_layout, c3_gemm_batched_pipeline) =
             Self::build_pipeline(
@@ -1354,6 +1397,8 @@ impl VramFullModelPipeline {
                 &[sb(0), sb(1), sb(2)],
                 std::mem::size_of::<TriAttractorPushConstants>(),
                 sel_c3_gemm_spv,
+                sg_wave,
+                "primary_gemm_batched",
             )?;
         let (
             c3_moe_grouped_gate_up_layout,
@@ -1364,6 +1409,8 @@ impl VramFullModelPipeline {
             &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             sel_c3_grp_gu_spv,
+            sg_wave,
+            "primary_moe_grouped_gate_up_gemm",
         )?;
         let (
             c3_moe_grouped_down_layout,
@@ -1374,12 +1421,16 @@ impl VramFullModelPipeline {
             &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             sel_c3_grp_down_spv,
+            sg_wave,
+            "primary_moe_grouped_down_gemm",
         )?;
         let (vec_add_layout, vec_add_pipe_layout, vec_add_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1)],
             std::mem::size_of::<VecAddPushConstants>(),
             VEC_ADD_SPV,
+            sg_any,
+            "vec_add",
         )?;
         let (e8_moe_gate_up, e8_moe_down, e8_moe_grouped_gate_up, e8_moe_grouped_down) =
             if cfg.e8_start_layer.is_some() {
@@ -1404,24 +1455,32 @@ impl VramFullModelPipeline {
                         &[sb(0), sb(1), sb(2), sb(3), sb(4)],
                         std::mem::size_of::<MoeBatchedPushConstants>(),
                         e8_gu_spv,
+                        sg_wave,
+                        "e8_moe_gate_up_batched",
                     )?),
                     Some(Self::build_pipeline(
                         &device,
                         &[sb(0), sb(1), sb(2), sb(3)],
                         std::mem::size_of::<MoeBatchedPushConstants>(),
                         e8_dn_spv,
+                        sg_wave,
+                        "e8_moe_down_batched",
                     )?),
                     Some(Self::build_pipeline(
                         &device,
                         &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
                         std::mem::size_of::<MoeBatchedPushConstants>(),
                         e8_ggu_spv,
+                        sg_wave,
+                        "e8_moe_grouped_gate_up_gemm",
                     )?),
                     Some(Self::build_pipeline(
                         &device,
                         &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
                         std::mem::size_of::<MoeBatchedPushConstants>(),
                         e8_gdn_spv,
+                        sg_wave,
+                        "e8_moe_grouped_down_gemm",
                     )?),
                 )
             } else {

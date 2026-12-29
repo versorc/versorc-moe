@@ -82,6 +82,13 @@ versorc-moe compile path/to/model.gguf
 | **`olmoe-7b`** | [AllenAI OLMoE-1B-7B](https://huggingface.co/VersorC/OLMoE-1B-7B-0924-Instruct-VRC) | `6.9B / 1.3B` | `3.6 GB` | `--chat`, `--tui`, `--serve` *(4K native RoPE `theta=10000`)* |
 | **`qwen3-30b`** | [Qwen3-30B-A3B](https://huggingface.co/VersorC/Qwen3-30B-A3B-VRC) | **`30.5B / 3.3B`** | **`10.24 GiB`** | `--chat`, `--tui`, **`--hermes`**, `--serve` (Dual-GPU Strata) |
 
+> **Artifact Integrity (`SHA-256`, full-stream verified against Hugging Face LFS OIDs and `VRC6` headers):** See [SHA256SUMS.txt](SHA256SUMS.txt) or re-verify any cached model locally with `versorc-moe pull <alias> --verify`.
+>
+> - `granite-3.1-1b-a400m-clifford4-dp4a.vrc` (`814,219,264` B): `e410851801926afa5e1a0dda508d27e6bdfb0cd622d4e0fe41d6b5282ee9aeaa`
+> - `granite-3.1-3b-clifford4-dp4a.vrc` (`1,912,315,904` B): `cf31081dff5ed2ad7b744478ae0ff6639f03786feb759cdbe32312a0dfe126e9`
+> - `olmoe-1b-7b-clifford4-dp4a.vrc` (`3,836,489,728` B): `116d5f57cf78431582568fd825318a42efcba4da46639ba322b040236de879fa`
+> - `qwen3-30b-a3b-mixed-c4-e8.vrc` (`10,990,039,040` B): `0fcb71811f461ef1130248018edf1c416cd2fcb1ed6210b4dbe860f48b05b3ad`
+
 > **4K RoPE Protection:** Launching `--hermes` (65,536-token context) against a 4K-native model such as `olmoe-7b` (`rope_theta = 10,000`) fails fast in `< 200 ms` with an explicit diagnostic rather than producing silent RoPE extrapolation collapse (override with `--force` if needed).
 
 ---

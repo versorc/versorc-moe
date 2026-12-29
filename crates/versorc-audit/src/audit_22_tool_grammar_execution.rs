@@ -3,7 +3,7 @@
 // License: Apache-2.0
 //
 // Empirical Verification Battery:
-// Gate 1: Python Literals & Malformed JSON AST Sanitization
+// Gate 1: Strict JSON Tool Parsing (Reject Python Literals / Truncated JSON)
 // Gate 2: LLGuidance Logit-Level Grammar Masking Parity
 // Gate 3: OpenAI SSE Streaming Wire Protocol Parity (Tool Calls vs Content)
 // Gate 4: In-Process Native Tool Execution Loop Parity
@@ -34,35 +34,35 @@ pub fn run_tool_grammar_audit() -> Result<ToolGrammarAuditReport, String> {
     // GATE 1: Python Literals & Malformed JSON AST Sanitization
     // ------------------------------------------------------------------------
     let test_cases = vec![
-        // Full command with Python booleans:
+        // Strict valid JSON must parse accurately:
         (
-            r#"{"name": "terminal", "arguments": {"background": False, "command": "bash -c \"python -c 'import statistics; import random'\""}}"#,
+            r#"{"name": "terminal", "arguments": {"command": "ls -la"}}"#,
             "terminal",
             true,
         ),
-        // Python booleans True, False, None:
-        (
-            r#"{"name": "execute_code", "arguments": {"code": "x = 1", "reset": False, "debug": True, "extra": None}}"#,
-            "execute_code",
-            true,
-        ),
-        // Trailing comma before object close:
-        (
-            r#"{"name": "bash", "arguments": {"command": "ls -la",}}"#,
-            "bash",
-            true,
-        ),
-        // Hermes tagged format <tool_call>...</tool_call>:
+        // Tagged format with strict JSON payload:
         (
             "<tool_call>{\"name\": \"execute_code\", \"arguments\": {\"code\": \"print(42)\"}}</tool_call>",
             "execute_code",
             true,
         ),
-        // Exact truncated / cut-off pathology from user screenshot:
+        // Invalid Python booleans must be rejected (no silent rewriting):
+        (
+            r#"{"name": "execute_code", "arguments": {"code": "x = 1", "reset": False, "debug": True, "extra": None}}"#,
+            "execute_code",
+            false,
+        ),
+        // Trailing comma must be rejected (no silent rewriting):
+        (
+            r#"{"name": "bash", "arguments": {"command": "ls -la",}}"#,
+            "bash",
+            false,
+        ),
+        // Truncated JSON must be rejected (never auto-closed or fabricated):
         (
             "{\"name\": \"terminal\", \"arguments\": {\"background\": False, \"command\": \"bash -c \\\"python -c 'import statistics; import random\\'\\\" ; print(random",
             "terminal",
-            true,
+            false,
         ),
     ];
 
@@ -81,8 +81,14 @@ pub fn run_tool_grammar_audit() -> Result<ToolGrammarAuditReport, String> {
                 }
             } else {
                 gate1_passed = false;
-                eprintln!("[AUDIT 22 Gate 1 FAIL] Failed to parse: {}", raw);
+                eprintln!("[AUDIT 22 Gate 1 FAIL] Failed to parse valid JSON: {}", raw);
             }
+        } else if parsed.is_some() {
+            gate1_passed = false;
+            eprintln!(
+                "[AUDIT 22 Gate 1 FAIL] Non-strict/truncated JSON must be rejected: {}",
+                raw
+            );
         }
     }
 

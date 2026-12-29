@@ -48,15 +48,8 @@ float silu(float x) {
     return x / (1.0 + exp(-x));
 }
 
-float fwht32_warp(float v, uint lane) {
-    float p;
-    p = subgroupShuffleXor(v, 1u);  v = ((lane & 1u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 2u);  v = ((lane & 2u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 4u);  v = ((lane & 4u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 8u);  v = ((lane & 8u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 16u); v = ((lane & 16u) == 0u) ? (v + p) : (p - v);
-    return v;
-}
+#extension GL_GOOGLE_include_directive : require
+#include "common_subgroup.glsl"
 
 float eval_silu_signed(uint in_base, uint g_idx, uint scale_bits) {
     if (g_idx >= pc.orig_dim) {

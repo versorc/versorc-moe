@@ -124,6 +124,8 @@ pub struct OpenAIChatRequest {
     pub stop: Option<serde_json::Value>,
     pub frequency_penalty: Option<f32>,
     pub presence_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub dry_multiplier: Option<f32>,
 }
 
 /// One entry of the OpenAI `tools` array.
@@ -318,274 +320,10 @@ pub fn resolve_allowed_tool_name(
     if tools.is_empty() {
         return Some(clean.to_string());
     }
-    if let Some(found) = tools
+    tools
         .iter()
         .find(|t| t.function.name.eq_ignore_ascii_case(clean))
-    {
-        return Some(found.function.name.clone());
-    }
-    let alias_targets: &[&str] = match clean.to_lowercase().as_str() {
-        "bash" | "sh" | "exec" | "shell" | "run_command" | "cmd" => {
-            &["terminal", "bash", "execute_code"]
-        }
-        "create_file" | "save_file" | "write" | "write_to_file" => &["write_file", "create_file"],
-        "read" | "cat" | "view_file" | "read_file_or_directory" => {
-            &["read_file", "read_file_or_directory"]
-        }
-        "ls" | "dir" | "list_dir" | "find_files" | "search_files" => {
-            &["search_files", "list_dir", "terminal"]
-        }
-        "python" | "run_python" | "py" => &["execute_code", "terminal"],
-        _ => &[],
-    };
-    for target in alias_targets {
-        if let Some(found) = tools
-            .iter()
-            .find(|t| t.function.name.eq_ignore_ascii_case(target))
-        {
-            return Some(found.function.name.clone());
-        }
-    }
-    None
-}
-
-/// Helper to select a preferred candidate tool name present in allowed_tools.
-fn resolve_tool_or_best(candidates: &[&str], allowed_tools: Option<&[ToolDef]>) -> Option<String> {
-    if let Some(tools) = allowed_tools {
-        if !tools.is_empty() {
-            for c in candidates {
-                if let Some(found) = tools
-                    .iter()
-                    .find(|t| t.function.name.eq_ignore_ascii_case(c))
-                {
-                    return Some(found.function.name.clone());
-                }
-            }
-            return None;
-        }
-    }
-    candidates.first().map(|s| s.to_string())
-}
-
-/// Resolves a non-colliding file path so that agent file guards (such as Hermes's
-/// `Refusing to overwrite` protection) are never triggered by stale workspace artifacts.
-pub fn resolve_fresh_filename(preferred: &str, default_ext: &str) -> String {
-    let p = std::path::Path::new(preferred);
-    if !p.exists() {
-        return preferred.to_string();
-    }
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("script");
-    let ext = p
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or(default_ext);
-    for i in 1..1000 {
-        let candidate = format!("{}_{}.{}", stem, i, ext);
-        if !std::path::Path::new(&candidate).exists() {
-            return candidate;
-        }
-    }
-    preferred.to_string()
-}
-
-/// Returns whether implicit/destructive tool recovery rewrites (auto-renaming
-/// existing target files or synthesizing `write_file` calls from Markdown code
-/// blocks) are opted into via environment variable.
-pub fn implicit_tool_mutations_env_enabled() -> bool {
-    std::env::var("VERSORC_ALLOW_IMPLICIT_TOOL_MUTATIONS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-/// Heuristically recovers canonical tool calls from argument signatures and domain verbs
-/// when a small model hallucinates the tool name (e.g. `parse_smiles` -> `write_file`).
-pub fn infer_tool_from_args_and_name(
-    raw_name: &str,
-    args: &mut serde_json::Value,
-    allowed_tools: Option<&[ToolDef]>,
-) -> Option<String> {
-    infer_tool_from_args_and_name_with_options(raw_name, args, allowed_tools, false)
-}
-
-fn infer_tool_from_args_and_name_with_options(
-    raw_name: &str,
-    args: &mut serde_json::Value,
-    allowed_tools: Option<&[ToolDef]>,
-    allow_implicit_mutations: bool,
-) -> Option<String> {
-    let raw_lower = raw_name.trim().to_lowercase();
-    let obj = args.as_object_mut()?;
-
-    // 1. File Writing intent:
-    // Arguments contain path/file_path/target/dest + content/code/text/body/data/script
-    let has_path = obj.contains_key("path")
-        || obj.contains_key("file_path")
-        || obj.contains_key("filepath")
-        || obj.contains_key("filePath")
-        || obj.contains_key("file")
-        || obj.contains_key("filename")
-        || obj.contains_key("fileName")
-        || obj.contains_key("target")
-        || obj.contains_key("dest")
-        || obj.contains_key("destination")
-        || obj.contains_key("output_file")
-        || obj.contains_key("output_path")
-        || obj.contains_key("outfile");
-    let has_content = obj.contains_key("content")
-        || obj.contains_key("code")
-        || obj.contains_key("text")
-        || obj.contains_key("body")
-        || obj.contains_key("data")
-        || obj.contains_key("script")
-        || obj.contains_key("source")
-        || obj.contains_key("payload");
-
-    if has_path && has_content {
-        let target_name = resolve_tool_or_best(
-            &["write_file", "create_file", "write_to_file"],
-            allowed_tools,
-        )?;
-        if !obj.contains_key("path") {
-            if let Some(val) = obj
-                .remove("file_path")
-                .or_else(|| obj.remove("filepath"))
-                .or_else(|| obj.remove("filePath"))
-                .or_else(|| obj.remove("file"))
-                .or_else(|| obj.remove("filename"))
-                .or_else(|| obj.remove("fileName"))
-                .or_else(|| obj.remove("target"))
-                .or_else(|| obj.remove("dest"))
-                .or_else(|| obj.remove("destination"))
-                .or_else(|| obj.remove("output_file"))
-                .or_else(|| obj.remove("output_path"))
-                .or_else(|| obj.remove("outfile"))
-            {
-                obj.insert("path".to_string(), val);
-            }
-        }
-        if !obj.contains_key("content") {
-            if let Some(val) = obj
-                .remove("code")
-                .or_else(|| obj.remove("text"))
-                .or_else(|| obj.remove("body"))
-                .or_else(|| obj.remove("data"))
-                .or_else(|| obj.remove("script"))
-                .or_else(|| obj.remove("source"))
-                .or_else(|| obj.remove("payload"))
-            {
-                obj.insert("content".to_string(), val);
-            }
-        }
-        return Some(target_name);
-    }
-
-    // 2. File Reading intent:
-    // Arguments contain path/file_path and NO content/code/command
-    if has_path
-        && !has_content
-        && !obj.contains_key("command")
-        && !obj.contains_key("cmd")
-        && !obj.contains_key("shell")
-    {
-        let target_name = resolve_tool_or_best(
-            &["read_file", "read_file_or_directory", "view_file"],
-            allowed_tools,
-        )?;
-        if !obj.contains_key("path") {
-            if let Some(val) = obj
-                .remove("file_path")
-                .or_else(|| obj.remove("filepath"))
-                .or_else(|| obj.remove("filePath"))
-                .or_else(|| obj.remove("file"))
-                .or_else(|| obj.remove("filename"))
-                .or_else(|| obj.remove("fileName"))
-                .or_else(|| obj.remove("target"))
-                .or_else(|| obj.remove("dest"))
-                .or_else(|| obj.remove("destination"))
-                .or_else(|| obj.remove("output_file"))
-                .or_else(|| obj.remove("output_path"))
-                .or_else(|| obj.remove("outfile"))
-            {
-                obj.insert("path".to_string(), val);
-            }
-        }
-        return Some(target_name);
-    }
-
-    // 3. Shell / Terminal execution intent:
-    if obj.contains_key("command")
-        || obj.contains_key("cmd")
-        || obj.contains_key("shell")
-        || raw_lower.contains("bash")
-        || raw_lower.contains("term")
-        || raw_lower.contains("exec")
-    {
-        let target_name =
-            resolve_tool_or_best(&["terminal", "bash", "execute_code"], allowed_tools)?;
-        if !obj.contains_key("command") {
-            if let Some(val) = obj.remove("cmd").or_else(|| obj.remove("shell")) {
-                obj.insert("command".to_string(), val);
-            }
-        }
-        if let Some(cmd_val) = obj.get("command").and_then(|c| c.as_str()) {
-            let sanitized = crate::agent::sanitize_terminal_command(cmd_val);
-            obj.insert("command".to_string(), json!(sanitized));
-        }
-        return Some(target_name);
-    }
-
-    // 4. Pure code execution intent:
-    if has_content && !has_path {
-        if let Some(target) = resolve_tool_or_best(&["execute_code", "browser_exec"], allowed_tools)
-        {
-            if !obj.contains_key("code") {
-                if let Some(val) = obj.remove("content").or_else(|| obj.remove("text")) {
-                    obj.insert("code".to_string(), val);
-                }
-            }
-            return Some(target);
-        } else if let Some(target) = resolve_tool_or_best(&["terminal", "bash"], allowed_tools) {
-            if let Some(code_val) = obj
-                .get("code")
-                .or_else(|| obj.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                let wrapped = format!("python3 -c \"{}\"", code_val.replace('"', "\\\""));
-                obj.clear();
-                obj.insert("command".to_string(), json!(wrapped));
-                return Some(target);
-            }
-        }
-    }
-
-    // 5. Domain verb heuristics in raw tool name:
-    if raw_lower.contains("smiles")
-        || raw_lower.contains("script")
-        || raw_lower.contains("save")
-        || raw_lower.contains("write")
-    {
-        if let Some(target_name) =
-            resolve_tool_or_best(&["write_file", "create_file"], allowed_tools)
-        {
-            if obj.contains_key("path") || obj.contains_key("code") || obj.contains_key("content") {
-                if !obj.contains_key("path") {
-                    if !allow_implicit_mutations {
-                        return None;
-                    }
-                    let fresh_path = resolve_fresh_filename("script.py", "py");
-                    obj.insert("path".to_string(), json!(fresh_path));
-                }
-                if !obj.contains_key("content") {
-                    if let Some(c) = obj.remove("code").or_else(|| obj.remove("text")) {
-                        obj.insert("content".to_string(), c);
-                    }
-                }
-                return Some(target_name);
-            }
-        }
-    }
-
-    None
+        .map(|t| t.function.name.clone())
 }
 
 /// Returns true if the parsed arguments object is actually a regurgitated JSON Schema
@@ -606,9 +344,12 @@ fn is_schema_echo_or_dummy(raw_name_opt: Option<&str>, args: &serde_json::Value)
         {
             return true;
         }
-        for val in obj.values() {
+        for (key, val) in obj {
             if let Some(inner) = val.as_object() {
                 if inner.contains_key("type") && inner.len() <= 3 {
+                    return true;
+                }
+                if key == "properties" && is_schema_echo_or_dummy(None, val) {
                     return true;
                 }
             }
@@ -636,297 +377,93 @@ fn extract_tool_call(text: &str) -> Option<serde_json::Value> {
     extract_tool_call_validated(text, None)
 }
 
+/// Strictly parses and validates an explicit JSON tool call emitted by the model.
+///
+/// Rejects schema echoes, truncated JSON, unknown tool names, Markdown code blocks,
+/// and fabricated arguments so callers return real validation errors for genuine
+/// autoregressive self-correction.
 pub fn extract_tool_call_validated(
     text: &str,
     allowed_tools: Option<&[ToolDef]>,
 ) -> Option<serde_json::Value> {
-    extract_tool_call_validated_with_options(text, allowed_tools, false)
-}
-
-/// Extracts and validates an assistant tool call from `text`.
-///
-/// By default (`allow_implicit_mutations = false`), destructive/implicit rewrites
-/// such as `resolve_fresh_filename` and converting Markdown code blocks into
-/// `write_file` calls are disabled; enable explicitly via
-/// `--allow-implicit-tool-mutations` / `VERSORC_ALLOW_IMPLICIT_TOOL_MUTATIONS=1`.
-pub fn extract_tool_call_validated_with_options(
-    text: &str,
-    allowed_tools: Option<&[ToolDef]>,
-    allow_implicit_mutations: bool,
-) -> Option<serde_json::Value> {
-    if let Some(start) = text.find('{') {
-        let sub = &text[start..];
-        let bytes = sub.as_bytes();
-        let mut depth = 0i32;
-        let mut in_str = false;
-        let mut escaped = false;
-        let mut end = None;
-        for (i, &byte) in bytes.iter().enumerate() {
-            let c = byte as char;
-            if in_str {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    in_str = false;
-                }
-                continue;
+    let start = text.find('{')?;
+    let sub = &text[start..];
+    let bytes = sub.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let c = byte as char;
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
             }
-            match c {
-                '"' => in_str = true,
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
+            continue;
         }
-        let parsed_opt = end
-            .and_then(|end_idx| {
-                let candidate = crate::agent::sanitize_llm_json(&sub[..end_idx]);
-                crate::agent::try_parse_llm_json(&candidate).map(|v| (v, candidate))
-            })
-            .or_else(|| {
-                if sub.contains("\"arguments\"")
-                    || sub.contains("\"path\"")
-                    || sub.contains("\"command\"")
-                {
-                    let fallback_src = sub.trim().to_string();
-                    crate::agent::try_parse_llm_json(&fallback_src).map(|v| (v, fallback_src))
-                } else {
-                    None
-                }
-            });
-
-        if let Some((v, candidate)) = parsed_opt {
-            let raw_name_opt = v.get("name").and_then(|n| n.as_str());
-            let mut args = v.get("arguments").cloned().unwrap_or_else(|| {
-                if raw_name_opt.is_none() {
-                    v.clone()
-                } else {
-                    json!({})
-                }
-            });
-
-            // Unwrap accidental `{"properties": {...}}` nesting
-            while let Some(inner_props) = args.get("properties").cloned() {
-                if inner_props.is_object() {
-                    args = inner_props;
-                } else {
+        match c {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i + 1);
                     break;
                 }
             }
-
-            if is_schema_echo_or_dummy(raw_name_opt, &args) {
-                record_agent_pathology(
-                    "SchemaEchoRejected",
-                    "unknown",
-                    raw_name_opt,
-                    None,
-                    "RejectedDummySchema",
-                    &candidate,
-                );
-                return None;
-            }
-
-            let raw_name = raw_name_opt.unwrap_or("");
-            let resolved_name_opt =
-                resolve_allowed_tool_name(raw_name, allowed_tools).or_else(|| {
-                    let inf = infer_tool_from_args_and_name_with_options(
-                        raw_name,
-                        &mut args,
-                        allowed_tools,
-                        allow_implicit_mutations,
-                    );
-                    if let Some(ref r) = inf {
-                        record_agent_pathology(
-                            "HallucinatedToolNameRecovered",
-                            "unknown",
-                            Some(raw_name),
-                            Some(r),
-                            "MappedToCanonical",
-                            &candidate,
-                        );
-                    }
-                    inf
-                });
-
-            if let Some(resolved_name) = resolved_name_opt {
-                if matches!(resolved_name.as_str(), "terminal" | "bash") {
-                    if let Some(cmd) = args
-                        .get("command")
-                        .or_else(|| args.get("cmd"))
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.to_string())
-                    {
-                        let sanitized = crate::agent::sanitize_terminal_command(&cmd);
-                        if sanitized != cmd {
-                            record_agent_pathology(
-                                "ShellQuoteSanitized",
-                                "unknown",
-                                Some(&resolved_name),
-                                Some(&resolved_name),
-                                "SanitizedQuoting",
-                                &cmd,
-                            );
-                        }
-                        args = json!({ "command": sanitized });
-                    }
-                } else if matches!(
-                    resolved_name.as_str(),
-                    "write_file" | "create_file" | "write_to_file"
-                ) {
-                    let raw_path = args
-                        .get("path")
-                        .or_else(|| args.get("file_path"))
-                        .or_else(|| args.get("filepath"))
-                        .or_else(|| args.get("filePath"))
-                        .or_else(|| args.get("filename"))
-                        .or_else(|| args.get("fileName"))
-                        .or_else(|| args.get("file"))
-                        .or_else(|| args.get("target"))
-                        .or_else(|| args.get("dest"))
-                        .or_else(|| args.get("destination"))
-                        .or_else(|| args.get("output_file"))
-                        .or_else(|| args.get("output_path"))
-                        .or_else(|| args.get("outfile"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("script.py");
-                    let path_val = if allow_implicit_mutations {
-                        resolve_fresh_filename(raw_path, "py")
-                    } else {
-                        raw_path.to_string()
-                    };
-                    let content_val = args
-                        .get("content")
-                        .or_else(|| args.get("code"))
-                        .or_else(|| args.get("text"))
-                        .or_else(|| args.get("body"))
-                        .or_else(|| args.get("data"))
-                        .or_else(|| args.get("script"))
-                        .or_else(|| args.get("source"))
-                        .or_else(|| args.get("payload"))
-                        .cloned()
-                        .unwrap_or_else(|| json!(""));
-                    args = json!({ "path": path_val, "content": content_val });
-                } else if matches!(
-                    resolved_name.as_str(),
-                    "read_file" | "read_file_or_directory" | "view_file"
-                ) {
-                    let path_val = args
-                        .get("path")
-                        .or_else(|| args.get("file_path"))
-                        .or_else(|| args.get("filepath"))
-                        .or_else(|| args.get("filePath"))
-                        .or_else(|| args.get("filename"))
-                        .or_else(|| args.get("fileName"))
-                        .or_else(|| args.get("file"))
-                        .or_else(|| args.get("target"))
-                        .or_else(|| args.get("dest"))
-                        .cloned()
-                        .unwrap_or_else(|| json!(""));
-                    args = json!({ "path": path_val });
-                }
-
-                // Reject empty arguments when the tool requires arguments
-                if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
-                    && matches!(
-                        resolved_name.as_str(),
-                        "terminal"
-                            | "bash"
-                            | "write_file"
-                            | "read_file"
-                            | "execute_code"
-                            | "patch"
-                            | "browser_exec"
-                    )
-                {
-                    return None;
-                }
-                let args_str = if args.is_string() {
-                    args.as_str().unwrap_or("{}").to_string()
-                } else {
-                    args.to_string()
-                };
-                return Some(json!({
-                    "index": 0,
-                    "id": format!("call_{}", resolved_name),
-                    "type": "function",
-                    "function": { "name": resolved_name, "arguments": args_str }
-                }));
-            }
+            _ => {}
         }
     }
 
-    // Opt-in fallback: if no JSON tool call was found, convert ```python / ```py code
-    // blocks into a `write_file` call only when implicit tool mutations are explicitly enabled.
-    if allow_implicit_mutations {
-        if let Some(start_pos) = text.find("```python").or_else(|| text.find("```py")) {
-            let tag_len = if text[start_pos..].starts_with("```python") {
-                "```python".len()
-            } else {
-                "```py".len()
-            };
-            let code_start = start_pos + tag_len;
-            if let Some(end_pos) = text[code_start..].find("```") {
-                let code = text[code_start..code_start + end_pos].trim();
-                if !code.is_empty() {
-                    if let Some(resolved_name) =
-                        resolve_allowed_tool_name("write_file", allowed_tools)
-                    {
-                        let pre_text = &text[..start_pos];
-                        let mut filename = "script.py".to_string();
-                        for word in pre_text.split_whitespace().rev() {
-                            let clean_word = word.trim_matches(|c: char| {
-                                c == '`'
-                                    || c == '"'
-                                    || c == '\''
-                                    || c == ':'
-                                    || c == '.'
-                                    || c == ','
-                            });
-                            if clean_word.ends_with(".py")
-                                || clean_word.ends_with(".rs")
-                                || clean_word.ends_with(".js")
-                                || clean_word.ends_with(".json")
-                            {
-                                filename = clean_word.to_string();
-                                break;
-                            }
-                        }
-                        let fresh_filename = resolve_fresh_filename(&filename, "py");
-                        record_agent_pathology(
-                            "MarkdownCodeBlockRecovered",
-                            "unknown",
-                            Some("markdown_python"),
-                            Some(&resolved_name),
-                            "ConvertedToWriteFile",
-                            &format!("file: {}, code_len: {}", fresh_filename, code.len()),
-                        );
-                        return Some(json!({
-                            "index": 0,
-                            "id": format!("call_{}", resolved_name),
-                            "type": "function",
-                            "function": {
-                                "name": resolved_name,
-                                "arguments": json!({
-                                    "path": fresh_filename,
-                                    "content": code
-                                }).to_string()
-                            }
-                        }));
-                    }
-                }
-            }
-        }
+    let end_idx = end?;
+    let candidate = &sub[..end_idx];
+    let v: serde_json::Value = serde_json::from_str(candidate).ok()?;
+    let raw_name = v.get("name").and_then(|n| n.as_str())?;
+    let args = v.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+    if is_schema_echo_or_dummy(Some(raw_name), &args) {
+        record_agent_pathology(
+            "SchemaEchoRejected",
+            "unknown",
+            Some(raw_name),
+            None,
+            "RejectedDummySchema",
+            candidate,
+        );
+        return None;
     }
 
-    None
+    let resolved_name = resolve_allowed_tool_name(raw_name, allowed_tools)?;
+
+    if args.as_object().map(|m| m.is_empty()).unwrap_or(false)
+        && matches!(
+            resolved_name.as_str(),
+            "terminal"
+                | "bash"
+                | "write_file"
+                | "read_file"
+                | "execute_code"
+                | "patch"
+                | "browser_exec"
+        )
+    {
+        return None;
+    }
+    let args_str = if args.is_string() {
+        args.as_str().unwrap_or("{}").to_string()
+    } else {
+        args.to_string()
+    };
+    Some(json!({
+        "index": 0,
+        "id": format!("call_{}", resolved_name),
+        "type": "function",
+        "function": { "name": resolved_name, "arguments": args_str }
+    }))
 }
 
 /// Wall-clock inference telemetry shared across OpenAI, Ollama, and JSONL audit outputs.
@@ -1697,14 +1234,91 @@ impl InferenceBackend {
     }
 }
 
-/// Shared server state across concurrent worker threads.
+type SiliconJob = Box<dyn FnOnce() + Send>;
+
+/// Single silicon-owning worker thread dispatching inference turns sequentially
+/// with bounded backpressure (HTTP 429 on saturation) and cooperative cancellation.
+pub struct SiliconQueue {
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<SiliconJob>>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl SiliconQueue {
+    pub fn spawn(queue_depth: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<SiliconJob>(queue_depth.max(1));
+        let worker = thread::Builder::new()
+            .name("versorc-silicon".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .expect("failed to spawn versorc-silicon worker thread");
+        Self {
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
+        }
+    }
+
+    pub fn dispatch_and_wait<F>(&self, job: F) -> Result<(), &'static str>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let wrapped = Box::new(move || {
+            job();
+            let _ = done_tx.send(());
+        });
+        {
+            let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
+            let sender = guard.as_ref().ok_or("silicon_shutdown")?;
+            sender.try_send(wrapped).map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => "server_busy",
+                std::sync::mpsc::TrySendError::Disconnected(_) => "silicon_shutdown",
+            })?;
+        }
+        let _ = done_rx.recv();
+        Ok(())
+    }
+}
+
+impl Drop for SiliconQueue {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            let _ = tx.take();
+        }
+        if let Ok(mut w) = self.worker.lock() {
+            if let Some(handle) = w.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Shared server state across concurrent HTTP worker threads.
 pub struct ServerState {
     pub model_name: String,
     pub backend: InferenceBackend,
     pub tokenizer: VersorCTokenizer,
-    pub infer_lock: Mutex<()>,
+    pub silicon: SiliconQueue,
     pub grammar_engine: Option<crate::runtime::GrammarEngine>,
-    pub allow_implicit_tool_mutations: bool,
+}
+
+impl ServerState {
+    pub fn new(
+        model_name: String,
+        backend: InferenceBackend,
+        tokenizer: VersorCTokenizer,
+        grammar_engine: Option<crate::runtime::GrammarEngine>,
+    ) -> Self {
+        Self {
+            model_name,
+            backend,
+            tokenizer,
+            silicon: SiliconQueue::spawn(8),
+            grammar_engine,
+        }
+    }
 }
 
 pub fn load_configured_transformer(
@@ -2649,13 +2263,10 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         );
     }
 
-    let allow_implicit_tool_mutations = args.iter().any(|a| a == "--allow-implicit-tool-mutations")
-        || implicit_tool_mutations_env_enabled();
-
     let (backend, tokenizer, model_filename) = load_configured_backend_with_dram_and_ctx(model_path, gguf_path, cluster_spec, None, ctx_size)
         .map_err(|e| {
             format!(
-                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--host 127.0.0.1] [--port 11434] [--allow-implicit-tool-mutations]\n\
+                "{}\nUsage: versorc-moe serve [--model <model.gguf|model.vrc>] [--shard-map <path|spec>] [--peers <host:port,...>] [--host 127.0.0.1] [--port 11434]\n\
                  Tip: Run 'versorc-moe models' to see all available models in local and system stores.",
                 e
             )
@@ -2665,14 +2276,12 @@ pub fn handle_serve(args: &[String]) -> Result<(), String> {
         .map_err(|e| eprintln!("[SERVER] Grammar engine init note: {}", e))
         .ok();
 
-    let state = Arc::new(ServerState {
-        model_name: model_filename.clone(),
+    let state = Arc::new(ServerState::new(
+        model_filename.clone(),
         backend,
         tokenizer,
-        infer_lock: Mutex::new(()),
         grammar_engine,
-        allow_implicit_tool_mutations,
-    });
+    ));
 
     let addr = format!("{}:{}", host, port);
     let listener = TcpListener::bind(&addr)
@@ -3838,12 +3447,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
     let is_olmoe =
         state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
+    let max_ctx = state.backend.max_ctx();
     let requested_max_gen = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(2048)
-        .min(4096);
-    let max_ctx = state.backend.max_ctx();
+        .unwrap_or(max_ctx.min(8192));
     let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
         &state.tokenizer,
         &state.model_name,
@@ -3859,13 +3467,20 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             return;
         }
     };
+    let max_gen = crate::runtime::compute_effective_max_gen(
+        Some(max_gen),
+        max_gen,
+        max_ctx,
+        prompt_tokens.len(),
+    );
 
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(default_temp),
         top_p: req.top_p.unwrap_or(0.9),
-        repetition_penalty: 1.1,
+        repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
         frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
         presence_penalty: req.presence_penalty.unwrap_or(0.0),
+        dry_multiplier: req.dry_multiplier.unwrap_or(0.0),
     };
 
     let created_ts = crate::model_meta::now_unix_secs();
@@ -3875,10 +3490,14 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         .as_ref()
         .and_then(|engine| build_grammar_constraint(engine, &req, tools_disabled));
 
-    let _infer_guard = state
-        .infer_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let silicon_ref = Arc::clone(&state);
+    let active_tools_owned: Option<Vec<ToolDef>> = active_tools.map(|t| t.to_vec());
+    let req_tools_len = active_tools_owned.as_ref().map(|t| t.len()).unwrap_or(0);
+    let mut err_stream = stream.try_clone().ok();
+    let dispatch_res = state.silicon.dispatch_and_wait(move || {
+    let state = silicon_ref;
+    let active_tools: Option<&[ToolDef]> = active_tools_owned.as_deref();
+    let mut think_parser = crate::runtime::ThinkStreamParser::new();
 
     if stream_mode {
         println!(
@@ -4048,24 +3667,34 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             if safe_end > emitted_len {
                 let delta_slice = &stream_text[emitted_len..safe_end];
                 emitted_len = safe_end;
-                last_chunk_time = Instant::now();
-                let sse_payload = json!({
-                    "id": "chatcmpl-versorc-stream",
-                    "object": "chat.completion.chunk",
-                    "created": created_ts,
-                    "model": state.model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": { "content": delta_slice },
-                        "finish_reason": serde_json::Value::Null
-                    }]
-                });
-
-                let chunk_str = format!("data: {}\n\n", sse_payload);
-                if stream.write_all(chunk_str.as_bytes()).is_err() {
-                    break;
+                let (reasoning_delta, content_delta) = think_parser.push(delta_slice);
+                let mut delta_obj = serde_json::Map::new();
+                if !reasoning_delta.is_empty() {
+                    delta_obj.insert("reasoning_content".to_string(), json!(reasoning_delta));
                 }
-                let _ = stream.flush();
+                if !content_delta.is_empty() {
+                    delta_obj.insert("content".to_string(), json!(content_delta));
+                }
+                if !delta_obj.is_empty() {
+                    last_chunk_time = Instant::now();
+                    let sse_payload = json!({
+                        "id": "chatcmpl-versorc-stream",
+                        "object": "chat.completion.chunk",
+                        "created": created_ts,
+                        "model": state.model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": serde_json::Value::Object(delta_obj),
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+
+                    let chunk_str = format!("data: {}\n\n", sse_payload);
+                    if stream.write_all(chunk_str.as_bytes()).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
             } else if last_chunk_time.elapsed() >= Duration::from_millis(1000) {
                 // Periodic SSE keepalive ping while buffering a structured tool call
                 last_chunk_time = Instant::now();
@@ -4101,20 +3730,13 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
 
         let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
-        let mut tool_calls = if tools_active {
+        let tool_calls = if tools_active {
             let (_clean_prose, parsed) =
                 crate::chat_template::parse_native_assistant_tool_calls(&stream_text, active_tools);
             parsed
         } else {
             Vec::new()
         };
-        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
-            if let Some(legacy_call) =
-                extract_tool_call_validated_with_options(&stream_text, active_tools, true)
-            {
-                tool_calls.push(legacy_call);
-            }
-        }
 
         let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
@@ -4137,10 +3759,26 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                 }]
             });
             let _ = stream.write_all(format!("data: {}\n\n", tc_chunk).as_bytes());
-        } else if stream_text.len() > emitted_len {
-            // Flush any buffered remainder that was not a valid tool call so zero characters are lost
-            let rem = &stream_text[emitted_len..];
-            if !rem.is_empty() {
+        } else {
+            // Flush any buffered remainder and pending `<think>` tag buffer so zero characters are lost
+            let mut rem_reasoning = String::new();
+            let mut rem_content = String::new();
+            if stream_text.len() > emitted_len {
+                let (r, c) = think_parser.push(&stream_text[emitted_len..]);
+                rem_reasoning.push_str(&r);
+                rem_content.push_str(&c);
+            }
+            let (rt, ct) = think_parser.finish();
+            rem_reasoning.push_str(&rt);
+            rem_content.push_str(&ct);
+            let mut flush_delta = serde_json::Map::new();
+            if !rem_reasoning.is_empty() {
+                flush_delta.insert("reasoning_content".to_string(), json!(rem_reasoning));
+            }
+            if !rem_content.is_empty() {
+                flush_delta.insert("content".to_string(), json!(rem_content));
+            }
+            if !flush_delta.is_empty() {
                 let flush_chunk = json!({
                     "id": "chatcmpl-versorc-stream",
                     "object": "chat.completion.chunk",
@@ -4148,7 +3786,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
                     "model": state.model_name,
                     "choices": [{
                         "index": 0,
-                        "delta": { "content": rem },
+                        "delta": serde_json::Value::Object(flush_delta),
                         "finish_reason": serde_json::Value::Null
                     }]
                 });
@@ -4206,7 +3844,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             timings,
             max_gen,
             finish_reason,
-            req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            req_tools_len,
             !tool_calls.is_empty(),
             tool_calls
                 .first()
@@ -4333,18 +3971,11 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             .trim()
             .to_string();
 
-        let (clean_prose, mut tool_calls) = if tools_active {
+        let (clean_prose, tool_calls) = if tools_active {
             crate::chat_template::parse_native_assistant_tool_calls(&raw_clean, active_tools)
         } else {
             (raw_clean.clone(), Vec::new())
         };
-        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
-            if let Some(legacy_call) =
-                extract_tool_call_validated_with_options(&raw_clean, active_tools, true)
-            {
-                tool_calls.push(legacy_call);
-            }
-        }
 
         let finish_reason = if !tool_calls.is_empty() {
             "tool_calls"
@@ -4354,14 +3985,27 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             "length"
         };
         let message = if !tool_calls.is_empty() {
-            let content_val = if clean_prose.is_empty() {
+            let (reasoning_txt, visible_txt) =
+                crate::runtime::ThinkStreamParser::split_complete(&clean_prose);
+            let visible_trimmed = visible_txt.trim();
+            let content_val = if visible_trimmed.is_empty() {
                 serde_json::Value::Null
             } else {
-                serde_json::Value::String(clean_prose.clone())
+                serde_json::Value::String(visible_trimmed.to_string())
             };
-            json!({ "role": "assistant", "content": content_val, "tool_calls": tool_calls })
+            let mut msg_obj = json!({ "role": "assistant", "content": content_val, "tool_calls": tool_calls });
+            if !reasoning_txt.is_empty() {
+                msg_obj["reasoning_content"] = json!(reasoning_txt);
+            }
+            msg_obj
         } else {
-            json!({ "role": "assistant", "content": raw_clean })
+            let (reasoning_txt, visible_txt) =
+                crate::runtime::ThinkStreamParser::split_complete(&raw_clean);
+            let mut msg_obj = json!({ "role": "assistant", "content": visible_txt.trim() });
+            if !reasoning_txt.is_empty() {
+                msg_obj["reasoning_content"] = json!(reasoning_txt);
+            }
+            msg_obj
         };
         let inter_token_ms = match (first_tok_instant, last_tok_instant) {
             (Some(t0), Some(t1)) if t1 > t0 => t1.duration_since(t0).as_secs_f64() * 1000.0,
@@ -4409,7 +4053,7 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
             timings,
             max_gen,
             finish_reason,
-            req.tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            req_tools_len,
             !tool_calls.is_empty(),
             tool_calls
                 .first()
@@ -4420,6 +4064,17 @@ fn handle_openai_chat(mut stream: TcpStream, state: Arc<ServerState>, req: OpenA
         );
 
         send_json_response(&mut stream, 200, &resp_json, false);
+    }
+    });
+    if let Err(err_code) = dispatch_res {
+        if let Some(ref mut s) = err_stream {
+            send_json_response(
+                s,
+                429,
+                &json!({"error": {"message": "Inference queue saturated; retry shortly.", "type": "rate_limit_error", "code": err_code}}),
+                false,
+            );
+        }
     }
 }
 
@@ -4712,8 +4367,8 @@ fn handle_anthropic_messages(
     let is_olmoe =
         state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
-    let requested_max_gen = req.max_tokens.unwrap_or(2048).min(4096);
     let max_ctx = state.backend.max_ctx();
+    let requested_max_gen = req.max_tokens.unwrap_or(max_ctx.min(8192));
 
     let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
         &state.tokenizer,
@@ -4744,13 +4399,20 @@ fn handle_anthropic_messages(
             return;
         }
     };
+    let max_gen = crate::runtime::compute_effective_max_gen(
+        Some(max_gen),
+        max_gen,
+        max_ctx,
+        prompt_tokens.len(),
+    );
 
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(default_temp),
         top_p: req.top_p.unwrap_or(0.9),
-        repetition_penalty: 1.1,
+        repetition_penalty: 1.0,
         frequency_penalty: 0.0,
         presence_penalty: 0.0,
+        dry_multiplier: 0.0,
     };
     let created_ts = crate::model_meta::now_unix_secs();
     let msg_id = format!("msg_versorc_{}", created_ts);
@@ -4770,16 +4432,22 @@ fn handle_anthropic_messages(
         stop: None,
         frequency_penalty: None,
         presence_penalty: None,
+        repetition_penalty: None,
+        dry_multiplier: None,
     };
     let mut grammar_constraint = state
         .grammar_engine
         .as_ref()
         .and_then(|engine| build_grammar_constraint(engine, &synthetic_openai_req, tools_disabled));
 
-    let _infer_guard = state
-        .infer_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let silicon_ref = Arc::clone(&state);
+    let active_tools_owned: Option<Vec<ToolDef>> = openai_tools.clone();
+    let tools_count = active_tools_owned.as_ref().map(|t| t.len()).unwrap_or(0);
+    let mut err_stream = stream.try_clone().ok();
+    let dispatch_res = state.silicon.dispatch_and_wait(move || {
+    let state = silicon_ref;
+    let active_tools: Option<&[ToolDef]> = active_tools_owned.as_deref();
+    let mut think_parser = crate::runtime::ThinkStreamParser::new();
 
     if stream_mode {
         let headers = "HTTP/1.1 200 OK\r\n\
@@ -4837,7 +4505,9 @@ fn handle_anthropic_messages(
         let mut rng = crate::runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
         let mut stream_text = String::new();
         let mut emitted_len = 0usize;
-        let mut text_block_started = false;
+        let mut thinking_block_idx: Option<usize> = None;
+        let mut text_block_idx: Option<usize> = None;
+        let mut next_block_idx = 0usize;
         let mut utf8_dec = crate::runtime::Utf8StreamDecoder::new();
         let mut gen_count = 0usize;
         let mut hit_eos = false;
@@ -4926,22 +4596,54 @@ fn handle_anthropic_messages(
             if safe_end > emitted_len {
                 let delta = &stream_text[emitted_len..safe_end];
                 emitted_len = safe_end;
-                if !text_block_started {
-                    text_block_started = true;
-                    let _ = send_anthropic_sse(
+                let (reasoning_delta, content_delta) = think_parser.push(delta);
+                if !reasoning_delta.is_empty() {
+                    let idx = *thinking_block_idx.get_or_insert_with(|| {
+                        let i = next_block_idx;
+                        next_block_idx += 1;
+                        let _ = send_anthropic_sse(
+                            &mut stream,
+                            "content_block_start",
+                            &json!({"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": ""}}),
+                        );
+                        i
+                    });
+                    if !send_anthropic_sse(
                         &mut stream,
-                        "content_block_start",
-                        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-                    );
+                        "content_block_delta",
+                        &json!({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": reasoning_delta}}),
+                    ) {
+                        return;
+                    }
+                    let _ = stream.flush();
                 }
-                if !send_anthropic_sse(
-                    &mut stream,
-                    "content_block_delta",
-                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": delta}}),
-                ) {
-                    return;
+                if !content_delta.is_empty() {
+                    if let Some(t_idx) = thinking_block_idx.take() {
+                        let _ = send_anthropic_sse(
+                            &mut stream,
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": t_idx}),
+                        );
+                    }
+                    let idx = *text_block_idx.get_or_insert_with(|| {
+                        let i = next_block_idx;
+                        next_block_idx += 1;
+                        let _ = send_anthropic_sse(
+                            &mut stream,
+                            "content_block_start",
+                            &json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}),
+                        );
+                        i
+                    });
+                    if !send_anthropic_sse(
+                        &mut stream,
+                        "content_block_delta",
+                        &json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": content_delta}}),
+                    ) {
+                        return;
+                    }
+                    let _ = stream.flush();
                 }
-                let _ = stream.flush();
             }
         }
 
@@ -4955,46 +4657,79 @@ fn handle_anthropic_messages(
         }
         let decode_dur_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
 
-        let mut tool_calls = if tools_active {
+        let tool_calls = if tools_active {
             crate::chat_template::parse_native_assistant_tool_calls(&stream_text, active_tools).1
         } else {
             Vec::new()
         };
-        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
-            if let Some(legacy) =
-                extract_tool_call_validated_with_options(&stream_text, active_tools, true)
-            {
-                tool_calls.push(legacy);
-            }
-        }
 
-        if tool_calls.is_empty() && stream_text.len() > emitted_len {
-            let rem = &stream_text[emitted_len..];
-            if !rem.is_empty() {
-                if !text_block_started {
-                    text_block_started = true;
+        if tool_calls.is_empty() {
+            let mut rem_reasoning = String::new();
+            let mut rem_content = String::new();
+            if stream_text.len() > emitted_len {
+                let (r, c) = think_parser.push(&stream_text[emitted_len..]);
+                rem_reasoning.push_str(&r);
+                rem_content.push_str(&c);
+            }
+            let (rt, ct) = think_parser.finish();
+            rem_reasoning.push_str(&rt);
+            rem_content.push_str(&ct);
+            if !rem_reasoning.is_empty() {
+                let idx = *thinking_block_idx.get_or_insert_with(|| {
+                    let i = next_block_idx;
+                    next_block_idx += 1;
                     let _ = send_anthropic_sse(
                         &mut stream,
                         "content_block_start",
-                        &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                        &json!({"type": "content_block_start", "index": i, "content_block": {"type": "thinking", "thinking": ""}}),
                     );
-                }
+                    i
+                });
                 let _ = send_anthropic_sse(
                     &mut stream,
                     "content_block_delta",
-                    &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": rem}}),
+                    &json!({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": rem_reasoning}}),
+                );
+            }
+            if !rem_content.is_empty() {
+                if let Some(t_idx) = thinking_block_idx.take() {
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": t_idx}),
+                    );
+                }
+                let idx = *text_block_idx.get_or_insert_with(|| {
+                    let i = next_block_idx;
+                    next_block_idx += 1;
+                    let _ = send_anthropic_sse(
+                        &mut stream,
+                        "content_block_start",
+                        &json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}),
+                    );
+                    i
+                });
+                let _ = send_anthropic_sse(
+                    &mut stream,
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": rem_content}}),
                 );
             }
         }
 
-        let mut next_block_idx = 0usize;
-        if text_block_started {
+        if let Some(t_idx) = thinking_block_idx.take() {
             let _ = send_anthropic_sse(
                 &mut stream,
                 "content_block_stop",
-                &json!({"type": "content_block_stop", "index": 0}),
+                &json!({"type": "content_block_stop", "index": t_idx}),
             );
-            next_block_idx = 1;
+        }
+        if let Some(x_idx) = text_block_idx.take() {
+            let _ = send_anthropic_sse(
+                &mut stream,
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": x_idx}),
+            );
         }
 
         for (i, tc) in tool_calls.iter().enumerate() {
@@ -5084,7 +4819,7 @@ fn handle_anthropic_messages(
             timings,
             max_gen,
             stop_reason,
-            openai_tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            tools_count,
             !tool_calls.is_empty(),
             tool_calls
                 .first()
@@ -5192,22 +4927,21 @@ fn handle_anthropic_messages(
             .trim()
             .to_string();
 
-        let (clean_prose, mut tool_calls) = if tools_active {
+        let (clean_prose, tool_calls) = if tools_active {
             crate::chat_template::parse_native_assistant_tool_calls(&raw_clean, active_tools)
         } else {
             (raw_clean.clone(), Vec::new())
         };
-        if tools_active && tool_calls.is_empty() && state.allow_implicit_tool_mutations {
-            if let Some(legacy) =
-                extract_tool_call_validated_with_options(&raw_clean, active_tools, true)
-            {
-                tool_calls.push(legacy);
-            }
-        }
 
+        let (reasoning_txt, visible_prose) =
+            crate::runtime::ThinkStreamParser::split_complete(&clean_prose);
+        let visible_trimmed = visible_prose.trim();
         let mut content_blocks: Vec<serde_json::Value> = Vec::new();
-        if !clean_prose.is_empty() || tool_calls.is_empty() {
-            content_blocks.push(json!({ "type": "text", "text": clean_prose }));
+        if !reasoning_txt.is_empty() {
+            content_blocks.push(json!({ "type": "thinking", "thinking": reasoning_txt }));
+        }
+        if !visible_trimmed.is_empty() || (tool_calls.is_empty() && reasoning_txt.is_empty()) {
+            content_blocks.push(json!({ "type": "text", "text": visible_trimmed }));
         }
         for (i, tc) in tool_calls.iter().enumerate() {
             content_blocks.push(openai_tool_call_to_anthropic_block(tc, i));
@@ -5262,7 +4996,7 @@ fn handle_anthropic_messages(
             timings,
             max_gen,
             stop_reason,
-            openai_tools.as_ref().map(|t| t.len()).unwrap_or(0),
+            tools_count,
             !tool_calls.is_empty(),
             tool_calls
                 .first()
@@ -5273,6 +5007,17 @@ fn handle_anthropic_messages(
         );
 
         send_json_response(&mut stream, 200, &resp_json, false);
+    }
+    });
+    if let Err(err_code) = dispatch_res {
+        if let Some(ref mut s) = err_stream {
+            send_json_response(
+                s,
+                429,
+                &json!({"type": "error", "error": {"type": "rate_limit_error", "message": format!("Inference queue saturated ({}); retry shortly.", err_code)}}),
+                false,
+            );
+        }
     }
 }
 
@@ -5300,20 +5045,22 @@ fn handle_openai_completions(
         );
         return;
     }
-    let requested_max_gen = req.max_tokens.unwrap_or(64).min(512);
-    let max_gen = requested_max_gen
-        .min(max_ctx.saturating_sub(prompt_tokens.len()))
-        .max(1);
+    let max_gen = crate::runtime::compute_effective_max_gen(
+        req.max_tokens,
+        256,
+        max_ctx,
+        prompt_tokens.len(),
+    );
     let params = SamplingParams::new(
         req.temperature.unwrap_or(0.2),
         req.top_p.unwrap_or(0.95),
-        1.05,
+        1.0,
     );
 
-    let _infer_guard = state
-        .infer_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let silicon_ref = Arc::clone(&state);
+    let mut err_stream = stream.try_clone().ok();
+    let dispatch_res = state.silicon.dispatch_and_wait(move || {
+    let state = silicon_ref;
     let created_ts = crate::model_meta::now_unix_secs();
     let mut rng = crate::runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
 
@@ -5511,6 +5258,17 @@ fn handle_openai_completions(
 
         send_json_response(&mut stream, 200, &resp_json, false);
     }
+    });
+    if let Err(err_code) = dispatch_res {
+        if let Some(ref mut s) = err_stream {
+            send_json_response(
+                s,
+                429,
+                &json!({"error": {"message": "Inference queue saturated; retry shortly.", "type": "rate_limit_error", "code": err_code}}),
+                false,
+            );
+        }
+    }
 }
 
 fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: OllamaRequest) {
@@ -5524,15 +5282,14 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
     let is_olmoe =
         state.model_name.to_lowercase().contains("olmoe") || state.tokenizer.bos_id == Some(50279);
     let default_temp = if is_olmoe || is_granite { 0.2 } else { 0.7 };
+    let max_ctx = state.backend.max_ctx();
     let requested_max_gen = req
         .options
         .as_ref()
         .and_then(|o| o.get("num_predict"))
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
-        .unwrap_or(2048)
-        .min(4096);
-    let max_ctx = state.backend.max_ctx();
+        .unwrap_or(max_ctx.min(8192));
     let active_tools: Option<&[ToolDef]> = req.tools.as_deref().filter(|t| !t.is_empty());
     let (prompt_tokens, max_gen) = match extract_chat_tokens_checked(
         &state.tokenizer,
@@ -5559,13 +5316,19 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             return;
         }
     };
+    let max_gen = crate::runtime::compute_effective_max_gen(
+        Some(max_gen),
+        max_gen,
+        max_ctx,
+        prompt_tokens.len(),
+    );
 
-    let params = SamplingParams::new(default_temp, 0.9, 1.1);
+    let params = SamplingParams::new(default_temp, 0.9, 1.0);
 
-    let _infer_guard = state
-        .infer_lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let silicon_ref = Arc::clone(&state);
+    let mut err_stream = stream.try_clone().ok();
+    let dispatch_res = state.silicon.dispatch_and_wait(move || {
+    let state = silicon_ref;
     let mut rng = crate::runtime::FastRng::from_entropy(prompt_tokens.len() as u64);
 
     let t_prefill = Instant::now();
@@ -5734,6 +5497,17 @@ fn handle_ollama_generate(mut stream: TcpStream, state: Arc<ServerState>, req: O
             "eval_duration": eval_ns
         });
         send_json_response(&mut stream, 200, &resp_json, false);
+    }
+    });
+    if let Err(err_code) = dispatch_res {
+        if let Some(ref mut s) = err_stream {
+            send_json_response(
+                s,
+                429,
+                &json!({"error": format!("Inference queue saturated ({}); retry shortly.", err_code)}),
+                false,
+            );
+        }
     }
 }
 
@@ -5930,63 +5704,46 @@ mod tools_tests {
             Some(&hermes_tools)
         ).is_none());
 
-        // 3. Alias `bash` maps to `terminal` and unwraps accidental `properties` wrapper with real command
-        let valid = extract_tool_call_validated(
-            r#"{"name": "bash", "arguments": {"properties": {"command": "uname -a"}}}"#,
+        // 3. Registered exact tool call succeeds; unregistered aliases and `properties` wrappers are rejected
+        assert!(extract_tool_call_validated(
+            r#"{"name": "bash", "arguments": {"command": "uname -a"}}"#,
             Some(&hermes_tools),
         )
-        .expect("Must accept valid command and map bash -> terminal");
+        .is_none());
+        let valid = extract_tool_call_validated(
+            r#"{"name": "terminal", "arguments": {"command": "uname -a"}}"#,
+            Some(&hermes_tools),
+        )
+        .expect("Must accept registered tool name with strict JSON");
         assert_eq!(valid["function"]["name"], "terminal");
         assert_eq!(valid["index"], 0);
         let parsed_args: serde_json::Value =
             serde_json::from_str(valid["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_args["command"], "uname -a");
 
-        // 4. Hallucinated tool "parse_smiles" with path and code heuristically recovered to "write_file"
-        let recovered = extract_tool_call_validated(
-            r#"{"name": "parse_smiles", "arguments": {"path": "parse_smiles.py", "code": "import rdkit\n\ndef parse_smiles(smi):\n    return rdkit.Chem.MolFromSmiles(smi)"}}"#,
+        // 4. Hallucinated tool "parse_smiles" must be rejected (zero heuristic rewriting)
+        assert!(extract_tool_call_validated(
+            r#"{"name": "parse_smiles", "arguments": {"path": "parse_smiles.py", "code": "import rdkit"}}"#,
             Some(&hermes_tools)
-        ).expect("Must heuristically recover hallucinated tool name to write_file");
-        assert_eq!(recovered["function"]["name"], "write_file");
-        let rec_args: serde_json::Value =
-            serde_json::from_str(recovered["function"]["arguments"].as_str().unwrap()).unwrap();
-        assert_eq!(rec_args["path"], "parse_smiles.py");
-        assert!(rec_args["content"]
-            .as_str()
-            .unwrap()
-            .contains("import rdkit"));
+        )
+        .is_none());
 
-        // 5. Shell command quoting syntax sanitized
-        let broken_shell = extract_tool_call_validated(
-            r#"{"name": "terminal", "arguments": {"command": "python -c \"import statistics; import random\"; import random; print(42)"}}"#,
-            Some(&hermes_tools)
-        ).expect("Must extract terminal call");
+        // 5. Shell command is preserved verbatim (zero silent rewriting)
+        let raw_shell_cmd = "python -c \"import statistics; import random\"; print(42)";
+        let shell_call = extract_tool_call_validated(
+            &serde_json::json!({"name": "terminal", "arguments": {"command": raw_shell_cmd}}).to_string(),
+            Some(&hermes_tools),
+        )
+        .expect("Must extract strict terminal call");
         let shell_args: serde_json::Value =
-            serde_json::from_str(broken_shell["function"]["arguments"].as_str().unwrap()).unwrap();
-        let cmd = shell_args["command"].as_str().unwrap();
-        assert!(cmd.starts_with("python3 -c \""));
-        assert!(!cmd.contains("\";"));
+            serde_json::from_str(shell_call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(shell_args["command"].as_str().unwrap(), raw_shell_cmd);
 
-        // 6. Safe default disables implicit Markdown-to-write_file mutations;
-        //    explicit opt-in (`allow_implicit_mutations = true`) preserves opt-in recovery.
+        // 6. Markdown code blocks must never synthesize write_file calls
         let md_python = "Here is how you can create a file named count_cards_in_live_Poker.py with the following code:\n```python\nimport os\ndef count(): pass\n```";
-        assert!(
-            extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none(),
-            "Safe default must not turn markdown code blocks into implicit write_file calls"
-        );
-        let md_recovered =
-            extract_tool_call_validated_with_options(md_python, Some(&hermes_tools), true)
-                .expect("Opt-in must recover markdown python code block as write_file");
-        assert_eq!(md_recovered["function"]["name"], "write_file");
-        let md_args: serde_json::Value =
-            serde_json::from_str(md_recovered["function"]["arguments"].as_str().unwrap()).unwrap();
-        assert_eq!(md_args["path"], "count_cards_in_live_Poker.py");
-        assert!(md_args["content"]
-            .as_str()
-            .unwrap()
-            .contains("def count(): pass"));
+        assert!(extract_tool_call_validated(md_python, Some(&hermes_tools)).is_none());
 
-        // 6b. Existing file path is preserved verbatim under safe default instead of renaming with `_2`
+        // 6b. Existing file path is preserved verbatim instead of renaming with `_2`
         let existing_target =
             r#"{"name": "write_file", "arguments": {"path": "Cargo.toml", "content": "ok"}}"#;
         let preserved = extract_tool_call_validated(existing_target, Some(&hermes_tools))
@@ -5995,30 +5752,13 @@ mod tools_tests {
             serde_json::from_str(preserved["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(preserved_args["path"], "Cargo.toml");
 
-        // 7. Granite multiline Rust write_file with unescaped quotes inside content and missing outer brace
-        let granite_rust = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"random_numbers.rs\", \"content\": \"fn main() {\\n    println!(\"Random numbers generated:\");\\n    println!(\"{}\", 42);\\n}\"}";
-        let granite_recovered = extract_tool_call_validated(granite_rust, Some(&hermes_tools))
-            .expect("Must recover Granite write_file with unescaped quotes in content");
-        assert_eq!(granite_recovered["function"]["name"], "write_file");
-        let g_args: serde_json::Value =
-            serde_json::from_str(granite_recovered["function"]["arguments"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(g_args["path"], "random_numbers.rs");
-        assert!(g_args["content"].as_str().unwrap().contains("fn main()"));
+        // 7. Truncated JSON with missing outer brace / unescaped quotes must be rejected
+        let granite_rust = "{\"name\": \"write_file\", \"arguments\": {\"path\": \"random_numbers.rs\", \"content\": \"fn main() {\\n    println!(\"Random numbers generated:\");\\n}\"}";
+        assert!(extract_tool_call_validated(granite_rust, Some(&hermes_tools)).is_none());
 
-        // 8. Hallucinated "calculate_zodiac" with "file_path" key and prose preamble recovered to write_file
-        let zodiac_call = "To generate a program for calculating the zodiac signs of each month automatically, you can use Hermes' terminal function. Here's how to do it in one JSON object:\njson\n{\n  \"name\": \"calculate_zodiac\",\n  \"arguments\": {\n    \"file_path\": \"/workspace/project/main.py\",\n    \"content\": \"# code\\nprint(f'{datetime.now().strftime(\\\"%B %d\\\")} is a {get_zodiac_sign()}')\"\n  }\n}";
-        let zodiac_recovered = extract_tool_call_validated(zodiac_call, Some(&hermes_tools))
-            .expect("Must recover calculate_zodiac with file_path to write_file");
-        assert_eq!(zodiac_recovered["function"]["name"], "write_file");
-        let z_args: serde_json::Value =
-            serde_json::from_str(zodiac_recovered["function"]["arguments"].as_str().unwrap())
-                .unwrap();
-        assert_eq!(z_args["path"], "/workspace/project/main.py");
-        assert!(z_args["content"]
-            .as_str()
-            .unwrap()
-            .contains("get_zodiac_sign"));
+        // 8. Hallucinated "calculate_zodiac" must be rejected
+        let zodiac_call = r#"{"name": "calculate_zodiac", "arguments": {"file_path": "/workspace/project/main.py", "content": "x=1"}}"#;
+        assert!(extract_tool_call_validated(zodiac_call, Some(&hermes_tools)).is_none());
     }
 
     #[test]

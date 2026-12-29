@@ -13,6 +13,7 @@ pub struct SamplingParams {
     pub repetition_penalty: f32,
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
+    pub dry_multiplier: f32,
 }
 
 impl Default for SamplingParams {
@@ -20,9 +21,10 @@ impl Default for SamplingParams {
         Self {
             temperature: 0.7,
             top_p: 0.9,
-            repetition_penalty: 1.1,
+            repetition_penalty: 1.0,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
+            dry_multiplier: 0.0,
         }
     }
 }
@@ -35,6 +37,7 @@ impl SamplingParams {
             repetition_penalty,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
+            dry_multiplier: 0.0,
         }
     }
 }
@@ -94,15 +97,13 @@ pub fn apply_repetition_penalty(logits: &mut [f32], recent_tokens: &[u32], penal
     apply_advanced_penalties(logits, recent_tokens, penalty, 0.0, 0.0);
 }
 
-/// Applies repetition, frequency, and presence penalty to logits in-place.
+/// Applies explicit repetition, frequency, and presence penalties to logits in-place.
 ///
 /// 1. Base Repetition Penalty (CTRL / llama.cpp):
-///    Each distinct token in the last 128 positions is scaled by `repetition_penalty` once.
+///    Each distinct token in the last 128 generated positions is scaled by `repetition_penalty` once
+///    when `repetition_penalty > 1.0`.
 /// 2. Frequency & Presence Penalty (OpenAI API / vLLM):
-///    - If `frequency_penalty > 0.0`: subtracts `frequency_penalty * count` from logit.
-///    - If `frequency_penalty == 0.0` but a token appears >= 3 times in recent history,
-///      a gentle stabilizer `0.15 * (count - 2).min(10)` is subtracted to prevent infinite list loops.
-///    - If `presence_penalty > 0.0`: subtracts `presence_penalty` once per distinct token.
+///    Applied strictly when explicitly requested (`> 0.0`); zero hidden drift is added otherwise.
 pub fn apply_advanced_penalties(
     logits: &mut [f32],
     recent_tokens: &[u32],
@@ -127,6 +128,9 @@ pub fn apply_advanced_penalties(
     let has_rep = repetition_penalty > 1.0001;
     let has_freq = frequency_penalty > 0.0001;
     let has_pres = presence_penalty > 0.0001;
+    if !has_rep && !has_freq && !has_pres {
+        return;
+    }
 
     for (&tok, &count) in &counts {
         let idx = tok as usize;
@@ -143,16 +147,12 @@ pub fn apply_advanced_penalties(
             }
         }
 
-        // 2. Frequency penalty
+        // 2. Explicit frequency penalty only
         if has_freq {
             logits[idx] -= frequency_penalty * (count as f32);
-        } else if count >= 3 {
-            // Gentle linear backoff on runaway repetitions: only triggers on 3+ occurrences
-            let excess = ((count - 2).min(10)) as f32;
-            logits[idx] -= 0.15 * excess;
         }
 
-        // 3. Presence penalty
+        // 3. Explicit presence penalty only
         if has_pres {
             logits[idx] -= presence_penalty;
         }
@@ -236,13 +236,21 @@ pub fn block_ngram_repetitions(logits: &mut [f32], recent_tokens: &[u32], n: usi
     }
 }
 
-/// Samples a token given logits, recent history, and sampling parameters.
+/// Samples a token given logits, generated-token history, and sampling parameters.
+///
+/// Pure greedy decoding (`temperature <= 0.001 || top_p <= 0.001`) preserves exact model
+/// argmax without implicit DRY or hidden frequency drift. DRY runs only when explicitly
+/// enabled (`dry_multiplier > 0.0`) during non-greedy sampling.
 pub fn sample_token(
     logits: &mut [f32],
     recent_tokens: &[u32],
     params: &SamplingParams,
     rng_unit: f32,
 ) -> u32 {
+    if params.temperature <= 0.001 || params.top_p <= 0.001 {
+        return sample_greedy(logits);
+    }
+
     apply_advanced_penalties(
         logits,
         recent_tokens,
@@ -250,13 +258,11 @@ pub fn sample_token(
         params.frequency_penalty,
         params.presence_penalty,
     );
-    apply_dry_sequence_penalty(logits, recent_tokens, 6, 3.5);
-
-    if params.temperature <= 0.001 || params.top_p <= 0.001 {
-        sample_greedy(logits)
-    } else {
-        sample_top_p(logits, params.temperature, params.top_p, rng_unit)
+    if params.dry_multiplier > 0.0001 {
+        apply_dry_sequence_penalty(logits, recent_tokens, 6, params.dry_multiplier);
     }
+
+    sample_top_p(logits, params.temperature, params.top_p, rng_unit)
 }
 
 /// Samples a token while enforcing an optional grammar constraint.
@@ -371,13 +377,38 @@ mod tests {
     }
 
     #[test]
-    fn test_frequency_aware_repetition_penalty() {
+    fn test_explicit_repetition_and_frequency_penalty_no_hidden_drift() {
         let mut logits = vec![10.0, 5.0, 1.0];
         let history = vec![0, 1, 0, 0];
+        // Without explicit frequency_penalty, count >= 3 must NOT add hidden -0.15 drift.
         apply_repetition_penalty(&mut logits, &history, 1.2);
-        assert!((logits[0] - (10.0 / 1.2 - 0.15)).abs() < 1e-4);
+        assert!((logits[0] - (10.0 / 1.2)).abs() < 1e-4);
         assert!((logits[1] - (5.0 / 1.2)).abs() < 1e-4);
         assert_eq!(logits[2], 1.0);
+
+        let mut logits_freq = vec![10.0, 5.0, 1.0];
+        apply_advanced_penalties(&mut logits_freq, &history, 1.0, 0.25, 0.0);
+        assert!((logits_freq[0] - (10.0 - 0.75)).abs() < 1e-4);
+        assert!((logits_freq[1] - (5.0 - 0.25)).abs() < 1e-4);
+        assert_eq!(logits_freq[2], 1.0);
+    }
+
+    #[test]
+    fn test_greedy_sample_token_skips_implicit_penalties_and_dry() {
+        let history = vec![10, 11, 12, 13, 14, 15, 0, 2, 10, 11, 12, 13, 14, 15];
+        let mut logits = vec![0.0f32; 20];
+        logits[0] = 5.0; // Argmax that DRY would have suppressed if active
+        logits[1] = 4.9;
+        let params = SamplingParams {
+            temperature: 0.0,
+            top_p: 0.9,
+            repetition_penalty: 1.5,
+            frequency_penalty: 1.0,
+            presence_penalty: 1.0,
+            dry_multiplier: 4.0,
+        };
+        assert_eq!(sample_token(&mut logits, &history, &params, 0.5), 0);
+        assert_eq!(logits[0], 5.0);
     }
 
     #[test]

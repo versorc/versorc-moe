@@ -215,6 +215,8 @@ impl IgpuUmaColdMoePipeline {
         bindings: &[vk::DescriptorSetLayoutBinding],
         push_bytes: usize,
         spv_bytes: &[u8],
+        req: crate::tiering::vram_ash::SubgroupRequirement,
+        debug_name: &str,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::Pipeline), String> {
         let dev = &device.device;
         let dsl = unsafe {
@@ -222,7 +224,7 @@ impl IgpuUmaColdMoePipeline {
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(bindings),
                 None,
             )
-            .map_err(|e| format!("igpu create_descriptor_set_layout failed: {}", e))?
+            .map_err(|e| format!("igpu create_descriptor_set_layout '{}': {}", debug_name, e))?
         };
         let pcr = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
@@ -235,35 +237,15 @@ impl IgpuUmaColdMoePipeline {
                     .push_constant_ranges(&pcr),
                 None,
             )
-            .map_err(|e| format!("igpu create_pipeline_layout failed: {}", e))?
+            .map_err(|e| format!("igpu create_pipeline_layout '{}': {}", debug_name, e))?
         };
-        let words: Vec<u32> = spv_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
-        let sm = unsafe {
-            dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
-                .map_err(|e| format!("igpu create_shader_module failed: {}", e))?
-        };
-        let entry = std::ffi::CString::new("main").unwrap();
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(sm)
-            .name(&entry);
-        let pipe_res = unsafe {
-            dev.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(pl)],
-                None,
-            )
-        };
-        unsafe { dev.destroy_shader_module(sm, None) };
-        let pipe = pipe_res
-            .map_err(|(_, e)| format!("igpu create_compute_pipelines failed: {}", e))?[0];
+        let pipe = device.create_compute_pipeline_with_contract(
+            spv_bytes,
+            pl,
+            None,
+            req,
+            debug_name,
+        )?;
         Ok((dsl, pl, pipe))
     }
 
@@ -445,11 +427,16 @@ impl IgpuUmaColdMoePipeline {
             ),
         };
 
+        let sg_wave = crate::tiering::vram_ash::SubgroupRequirement::Wave32Or64;
+        let sg_any = crate::tiering::vram_ash::SubgroupRequirement::Any;
+
         let (moe_gu_layout, moe_gu_pipe_layout, moe_gu_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3), sb(4)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             gu_spv,
+            sg_wave,
+            "igpu_moe_gate_up_batched",
         )?;
         let use_fused_silu_fwht = cfg.is_clifford3 && block_ff <= 2048;
         let (silu_layout, silu_pipe_layout, silu_pipeline) = if use_fused_silu_fwht {
@@ -458,6 +445,8 @@ impl IgpuUmaColdMoePipeline {
                 &[sb(0), sb(1), sb(2), sb(3)],
                 std::mem::size_of::<SiluMulFwhtPushConstants>(),
                 SILU_MUL_FWHT_SPV,
+                sg_wave,
+                "igpu_silu_mul_fwht",
             )?
         } else {
             Self::build_pipeline(
@@ -465,6 +454,8 @@ impl IgpuUmaColdMoePipeline {
                 &[sb(0), sb(1), sb(2)],
                 std::mem::size_of::<SiluMulPushConstants>(),
                 SILU_MUL_SPV,
+                sg_any,
+                "igpu_silu_mul",
             )?
         };
         let (fwht_layout, fwht_pipe_layout, fwht_pipeline) = Self::build_pipeline(
@@ -472,12 +463,16 @@ impl IgpuUmaColdMoePipeline {
             &[sb(0), sb(1)],
             std::mem::size_of::<DyadicFwhtPushConstants>(),
             DYADIC_FWHT_SPV,
+            sg_any,
+            "igpu_dyadic_fwht",
         )?;
         let (moe_down_layout, moe_down_pipe_layout, moe_down_pipeline) = Self::build_pipeline(
             &device,
             &[sb(0), sb(1), sb(2), sb(3)],
             std::mem::size_of::<MoeBatchedPushConstants>(),
             down_spv,
+            sg_wave,
+            "igpu_moe_down_batched",
         )?;
         let (moe_grp_gu_layout, moe_grp_gu_pipe_layout, moe_grp_gu_pipeline) =
             Self::build_pipeline(
@@ -485,6 +480,8 @@ impl IgpuUmaColdMoePipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 grp_gu_spv,
+                sg_wave,
+                "igpu_moe_grouped_gate_up_gemm",
             )?;
         let (moe_grp_down_layout, moe_grp_down_pipe_layout, moe_grp_down_pipeline) =
             Self::build_pipeline(
@@ -492,6 +489,8 @@ impl IgpuUmaColdMoePipeline {
                 &[sb(0), sb(1), sb(2), sb(3), sb(4), sb(5), sb(6)],
                 std::mem::size_of::<MoeBatchedPushConstants>(),
                 grp_down_spv,
+                sg_wave,
+                "igpu_moe_grouped_down_gemm",
             )?;
         let (res_reduce_layout, res_reduce_pipe_layout, res_reduce_pipeline) =
             Self::build_pipeline(
@@ -499,6 +498,8 @@ impl IgpuUmaColdMoePipeline {
                 &[sb(0), sb(1)],
                 std::mem::size_of::<ResidualReduceTopkPushConstants>(),
                 RESIDUAL_REDUCE_TOPK_SPV,
+                sg_any,
+                "igpu_residual_reduce_topk",
             )?;
 
         let dev = &device.device;

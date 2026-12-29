@@ -58,15 +58,10 @@ float rademacher64(uint i) {
     return ((h & 1u) != 0u) ? -1.0 : 1.0;
 }
 
-float fwht32_warp(float v, uint lane) {
-    float p;
-    p = subgroupShuffleXor(v, 1u);  v = ((lane & 1u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 2u);  v = ((lane & 2u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 4u);  v = ((lane & 4u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 8u);  v = ((lane & 8u)  == 0u) ? (v + p) : (p - v);
-    p = subgroupShuffleXor(v, 16u); v = ((lane & 16u) == 0u) ? (v + p) : (p - v);
-    return v;
-}
+#extension GL_GOOGLE_include_directive : require
+#define VERSORC_SUBGROUP_SUM
+#define VERSORC_SUBGROUP_BALLOT
+#include "common_subgroup.glsl"
 
 void fwht64_fwd(inout float a, inout float b, uint lane) {
     a *= rademacher64(lane);
@@ -77,23 +72,6 @@ void fwht64_fwd(inout float a, inout float b, uint lane) {
     float b_new = (a - b) * 0.125;
     a = a_new;
     b = b_new;
-}
-
-float warp32_sum(float v) {
-    if (gl_SubgroupSize == 64u) {
-        float h0 = subgroupAdd((gl_SubgroupInvocationID < 32u) ? v : 0.0);
-        float h1 = subgroupAdd((gl_SubgroupInvocationID >= 32u) ? v : 0.0);
-        return (gl_SubgroupInvocationID < 32u) ? h0 : h1;
-    }
-    return subgroupAdd(v);
-}
-
-uint warp32_ballot(bool cond) {
-    uvec4 b = subgroupBallot(cond);
-    if (gl_SubgroupSize == 64u) {
-        return (gl_SubgroupInvocationID < 32u) ? b.x : b.y;
-    }
-    return b.x;
 }
 
 void quantize_elem(

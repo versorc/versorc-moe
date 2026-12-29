@@ -86,11 +86,7 @@ impl VramFusedMoePipeline {
         device: Arc<GpuDeviceContext>,
         vram_arena_buf: vk::Buffer,
     ) -> Result<Self, String> {
-        let wave_size: u32 = if device.device_type == vk::PhysicalDeviceType::DISCRETE_GPU {
-            32
-        } else {
-            64
-        };
+        let wave_size: u32 = device.preferred_wave_size()?;
 
         // 1. GEMV Descriptor Set Layout & Pipeline Layout (shared by Asym64/F32 and Clifford3)
         let gemv_desc_layout = create_storage_descriptor_layout(&device, 3)?;

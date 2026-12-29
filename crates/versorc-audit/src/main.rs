@@ -481,7 +481,7 @@ fn main() {
                 Ok(rep) => {
                     println!("\x1b[38;2;0;225;255m[AUDIT 22: TOOL GRAMMAR & STRUCTURED DECODING ENGINE]\x1b[0m");
                     println!(
-                        "  * Gate 1 (Python Literal AST Sanitization):    {}",
+                        "  * Gate 1 (Strict JSON Tool Parsing):           {}",
                         if rep.gate1_sanitization_passed {
                             "\x1b[32mPASS\x1b[0m"
                         } else {
@@ -535,7 +535,7 @@ fn main() {
                 Ok(rep) => {
                     println!("\x1b[38;2;0;225;255m[AUDIT 23: AGENT TOOL PATHOLOGIES & RECOVERY ENGINE]\x1b[0m");
                     println!(
-                        "  * Gate 1 (Heuristic Tool & Parameter Recovery): {}",
+                        "  * Gate 1 (Strict Registered Tool Validation):   {}",
                         if rep.gate1_recovery_passed {
                             "\x1b[32mPASS\x1b[0m"
                         } else {
@@ -543,7 +543,7 @@ fn main() {
                         }
                     );
                     println!(
-                        "  * Gate 2 (Shell Quote Sanitization & Exit 0):   {}",
+                        "  * Gate 2 (Verbatim Shell Execution & Exit 0):   {}",
                         if rep.gate2_shell_sanitization_passed {
                             "\x1b[32mPASS\x1b[0m"
                         } else {
