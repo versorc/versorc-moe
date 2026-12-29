@@ -4100,13 +4100,22 @@ impl VramFullModelPipeline {
         };
         let batch_u32 = batch_size as u32;
         let batch_tiles = batch_u32.div_ceil(8);
+        let sdpa_gqa_tiles = ((batch_size * (nh / nkv.max(1))) as u32).div_ceil(16);
+        let tiled_workgroups = (nkv as u32).saturating_mul(sdpa_gqa_tiles);
+        let seq_len_est = start_pos.saturating_add(batch_size);
+        // Keep Q-tiled FA2 prefill for large/cold batches where it saturates the GPU and
+        // amortizes KV reads; for short incremental turns deep in long context, dispatch
+        // multi-warp per-(head, token) SDPA (`nh * batch_size` workgroups, 1 final barrier)
+        // instead of stalling on a handful of long serial KV loops.
         let use_tiled_prefill_sdpa = batch_size >= 4
+            && !(seq_len_est >= 2048
+                && tiled_workgroups < 64
+                && nh * batch_size >= (tiled_workgroups as usize) * 4)
             && nh.is_multiple_of(nkv)
             && match self.cfg.kv_cache_mode {
                 KvCacheMode::Fp16 => hd <= 128,
                 KvCacheMode::Q8 | KvCacheMode::TurboQuant => hd == 64 || hd == 128,
             };
-        let sdpa_gqa_tiles = ((batch_size * (nh / nkv.max(1))) as u32).div_ceil(16);
         let use_grouped_moe = batch_size >= 4 && n_experts <= 256;
         let max_moe_tiles = ((batch_size * top_k) / 8 + n_experts)
             .min(batch_size * top_k)

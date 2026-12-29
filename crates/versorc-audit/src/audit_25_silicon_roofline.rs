@@ -239,6 +239,19 @@ fn infer_dgpu_peak_gbs(name: &str) -> f64 {
         }
     }
     let lower = name.to_lowercase();
+    if lower.contains("intel")
+        || lower.contains("uhd")
+        || lower.contains("iris")
+        || lower.contains("adl-n")
+        || lower.contains("radeon 680m")
+        || lower.contains("radeon 780m")
+        || lower.contains("radeon 880m")
+        || lower.contains("radeon 890m")
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+    {
+        return infer_uma_peak_gbs();
+    }
     if lower.contains("4090") && !lower.contains("laptop") {
         1008.0
     } else if lower.contains("4080") && !lower.contains("laptop") {
@@ -294,7 +307,7 @@ fn read_proc_rss_mb() -> f64 {
     (pages * page_size) as f64 / 1_048_576.0
 }
 
-fn find_amdgpu_device_dir() -> Option<PathBuf> {
+fn find_drm_device_dir_by_vendor(vendor_hex: &str) -> Option<PathBuf> {
     let entries = fs::read_dir("/sys/class/drm").ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -303,8 +316,43 @@ fn find_amdgpu_device_dir() -> Option<PathBuf> {
         }
         let dev = entry.path().join("device");
         if let Ok(vendor) = fs::read_to_string(dev.join("vendor")) {
-            if vendor.trim().eq_ignore_ascii_case("0x1002") {
+            if vendor.trim().eq_ignore_ascii_case(vendor_hex) {
                 return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+fn find_amdgpu_device_dir() -> Option<PathBuf> {
+    find_drm_device_dir_by_vendor("0x1002")
+}
+
+fn find_intel_gpu_device_dir() -> Option<PathBuf> {
+    find_drm_device_dir_by_vendor("0x8086")
+}
+
+fn read_intel_rapl_energy_uj() -> Option<u64> {
+    fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+fn read_intel_gpu_act_freq_mhz(dev: &Path) -> Option<f64> {
+    let card_dir = dev.parent()?;
+    let candidates = [
+        card_dir.join("gt_act_freq_mhz"),
+        card_dir.join("gt/gt0/rps_act_freq_mhz"),
+        dev.join("tile0/gt0/freq0/act_freq"),
+        card_dir.join("gt_cur_freq_mhz"),
+        card_dir.join("gt/gt0/rps_cur_freq_mhz"),
+    ];
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(path) {
+            if let Ok(mhz) = raw.trim().parse::<f64>() {
+                if mhz > 0.0 {
+                    return Some(mhz);
+                }
             }
         }
     }
@@ -328,7 +376,12 @@ fn parse_dpm_active_mhz(path: &Path) -> Option<f64> {
     None
 }
 
-fn sample_hardware_sensors(elapsed_s: f64, amd_dev: Option<&Path>) -> ThermalSample {
+fn sample_hardware_sensors(
+    elapsed_s: f64,
+    amd_dev: Option<&Path>,
+    intel_dev: Option<&Path>,
+    prev_rapl: &mut Option<(f64, u64)>,
+) -> ThermalSample {
     let mut s = ThermalSample {
         elapsed_s,
         ..Default::default()
@@ -386,6 +439,36 @@ fn sample_hardware_sensors(elapsed_s: f64, amd_dev: Option<&Path>) -> ThermalSam
         }
     }
 
+    if let Some(dev) = intel_dev {
+        if s.igpu_sclk_mhz.is_none() {
+            s.igpu_sclk_mhz = read_intel_gpu_act_freq_mhz(dev);
+        }
+        if s.apu_temp_c.is_none() {
+            if let Ok(hwmons) = fs::read_dir(dev.join("hwmon")) {
+                for h in hwmons.flatten() {
+                    if let Ok(v) = fs::read_to_string(h.path().join("temp1_input")) {
+                        if let Ok(mc) = v.trim().parse::<f64>() {
+                            s.apu_temp_c = Some(mc * 1e-3);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if s.apu_power_w.is_none() {
+        if let Some(cur_uj) = read_intel_rapl_energy_uj() {
+            if let Some((prev_t, prev_uj)) = *prev_rapl {
+                let dt = elapsed_s - prev_t;
+                if dt > 0.0 && cur_uj >= prev_uj {
+                    s.apu_power_w = Some(((cur_uj - prev_uj) as f64) * 1e-6 / dt);
+                }
+            }
+            *prev_rapl = Some((elapsed_s, cur_uj));
+        }
+    }
+
     s
 }
 
@@ -399,19 +482,25 @@ impl ThermalMonitorHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let amd_dev = find_amdgpu_device_dir();
+        let intel_dev = find_intel_gpu_device_dir();
         let join = std::thread::spawn(move || {
             let t0 = Instant::now();
+            let mut prev_rapl: Option<(f64, u64)> = None;
             let mut out = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 out.push(sample_hardware_sensors(
                     t0.elapsed().as_secs_f64(),
                     amd_dev.as_deref(),
+                    intel_dev.as_deref(),
+                    &mut prev_rapl,
                 ));
                 std::thread::sleep(Duration::from_millis(interval_ms));
             }
             out.push(sample_hardware_sensors(
                 t0.elapsed().as_secs_f64(),
                 amd_dev.as_deref(),
+                intel_dev.as_deref(),
+                &mut prev_rapl,
             ));
             out
         });

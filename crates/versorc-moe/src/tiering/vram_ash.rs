@@ -714,10 +714,17 @@ impl GpuDeviceContext {
                 .device
                 .create_compute_pipelines(self.pipeline_cache, &[pipe_info], None)
                 .map_err(|(_, e)| {
-                    format!(
-                        "create_compute_pipelines '{}' on '{}' (pinned_subgroup={:?}): {}",
-                        debug_name, self.device_name, pinned_size, e
-                    )
+                    if pinned_size.is_some() {
+                        format!(
+                            "create_compute_pipelines '{}' on '{}' (pinned_subgroup={:?}): {} (hint: retry on CPU with VERSORC_DISABLE_GPU=1 if the driver ran out of registers at this subgroup width)",
+                            debug_name, self.device_name, pinned_size, e
+                        )
+                    } else {
+                        format!(
+                            "create_compute_pipelines '{}' on '{}' (pinned_subgroup={:?}): {}",
+                            debug_name, self.device_name, pinned_size, e
+                        )
+                    }
                 });
             self.device.destroy_shader_module(shader_module, None);
             pipes

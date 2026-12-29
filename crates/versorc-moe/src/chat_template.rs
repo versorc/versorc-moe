@@ -437,10 +437,16 @@ fn compact_tool_description(desc: &str) -> String {
 }
 
 /// Normalizes OpenAI `ToolDef` entries into standard `{"type": "function", "function": ...}` JSON objects.
-/// Full descriptions and parameter schemas are preserved by default so tool semantics are never
-/// silently stripped; pass `compact = true` only when explicitly requested or constrained by context.
+/// For multi-tool harnesses (`>= 4` tools), strips verbose nested JSON-Schema prose (`description`,
+/// `title`, `examples`, `$schema`, `additionalProperties`) while strictly preserving every tool
+/// name, parameter key, type, `enum`, and `required` constraint. Set `VERSORC_FULL_TOOL_SCHEMAS=1`
+/// (or call `tools_to_jinja_values_with_options(tools, false)`) to preserve full prose verbatim.
 pub fn tools_to_jinja_values(tools: &[ToolDef]) -> Vec<serde_json::Value> {
-    tools_to_jinja_values_with_options(tools, false)
+    let force_full = std::env::var("VERSORC_FULL_TOOL_SCHEMAS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let compact = !force_full && tools.len() >= 4;
+    tools_to_jinja_values_with_options(tools, compact)
 }
 
 /// Normalizes OpenAI `ToolDef` entries with optional schema prose compaction.
@@ -1245,23 +1251,24 @@ mod tests {
         ];
         let rendered =
             render_chat_prompt_minijinja(&tok, "granite-3.1-3b-clifford4-dp4a", &msgs, Some(&tools));
-        // Default rendering strictly preserves full tool names, descriptions, and parameter schemas.
+        // Multi-tool harnesses (`>= 4` tools) compact verbose nested prose by default while
+        // strictly preserving every tool name, parameter key, enum, and required array.
         assert!(rendered.contains("\"tool_0\""));
         assert!(rendered.contains("\"tool_18\""));
         assert!(rendered.contains("\"required\":[\"path\"]"));
         assert!(rendered.contains("\"enum\":[\"read\",\"write\"]"));
-        assert!(rendered.contains("A very long nested parameter explanation"));
+        assert!(!rendered.contains("A very long nested parameter explanation"));
+        assert!(!rendered.contains("Detailed manual:"));
         assert!(!rendered.contains("[\n    {"));
 
-        // Opt-in compaction strips verbose nested prose while keeping structural schema fields intact.
-        let compacted =
-            serde_json::to_string(&tools_to_jinja_values_with_options(&tools, true)).unwrap();
-        assert!(compacted.contains("\"tool_0\""));
-        assert!(compacted.contains("\"tool_18\""));
-        assert!(compacted.contains("\"required\":[\"path\"]"));
-        assert!(compacted.contains("\"enum\":[\"read\",\"write\"]"));
-        assert!(!compacted.contains("A very long nested parameter explanation"));
-        assert!(!compacted.contains("Detailed manual:"));
+        // Explicit uncompacted mode (`compact = false`) preserves full descriptions verbatim.
+        let full =
+            serde_json::to_string(&tools_to_jinja_values_with_options(&tools, false)).unwrap();
+        assert!(full.contains("\"tool_0\""));
+        assert!(full.contains("\"tool_18\""));
+        assert!(full.contains("\"required\":[\"path\"]"));
+        assert!(full.contains("\"enum\":[\"read\",\"write\"]"));
+        assert!(full.contains("A very long nested parameter explanation"));
     }
 
     #[test]
