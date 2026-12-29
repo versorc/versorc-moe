@@ -58,12 +58,12 @@ maturin develop --release
 
 Any alias below auto-downloads its pre-compiled `.vrc v6` container from [huggingface.co/VersorC](https://huggingface.co/VersorC) into `~/.local/share/versorc/models`:
 
-| Alias | Model (Total / Active) | `.vrc` Size | Chat / TUI Decode | `hermes_compatible` |
-| :--- | :--- | :---: | :---: | :---: |
-| **`granite-1b`** | [IBM Granite-3.1-1B-A400M](https://huggingface.co/VersorC/granite-3.1-1b-a400m-instruct-VRC) (`1.3B / 400M`) | `777 MB` | **`276.8–280.8 tok/s`** | `True` (128K RoPE) |
-| **`granite-3b`** | [IBM Granite-3.1-3B-A800M](https://huggingface.co/VersorC/granite-3.1-3b-a800m-instruct-VRC) (`3.3B / 800M`) | `1.8 GB` | **`184.5–207.9 tok/s`** | `True` (128K RoPE) |
-| **`olmoe-7b`** | [AllenAI OLMoE-1B-7B](https://huggingface.co/VersorC/OLMoE-1B-7B-0924-Instruct-VRC) (`6.9B / 1.3B`) | `3.6 GB` | **`170.5–175.4 tok/s`** | `False` (4K native RoPE `theta=10000`) |
-| **`qwen3-30b`** | [Qwen3-30B-A3B](https://huggingface.co/VersorC/Qwen3-30B-A3B-VRC) (`30.5B / 3.3B`) | `10.24 GiB` | **`36.6–38.0 tok/s`** | `True` (Dual-GPU Strata) |
+| Alias | Model (Total / Active) | `.vrc` Size | Chat / TUI Decode | `hermes_compatible` / `hermes_profile_tier` |
+| :--- | :--- | :---: | :---: | :--- |
+| **`granite-1b`** | [IBM Granite-3.1-1B-A400M](https://huggingface.co/VersorC/granite-3.1-1b-a400m-instruct-VRC) (`1.3B / 400M`) | `777 MB` | **`276.8–280.8 tok/s`** | `False` / `lean-only` (`128K` RoPE; full 19-tool Hermes saturates 400M) |
+| **`granite-3b`** | [IBM Granite-3.1-3B-A800M](https://huggingface.co/VersorC/granite-3.1-3b-a800m-instruct-VRC) (`3.3B / 800M`) | `1.8 GB` | **`184.5–207.9 tok/s`** | `True` / `full-19tools` (`128K` RoPE) |
+| **`olmoe-7b`** | [AllenAI OLMoE-1B-7B](https://huggingface.co/VersorC/OLMoE-1B-7B-0924-Instruct-VRC) (`6.9B / 1.3B`) | `3.6 GB` | **`170.5–175.4 tok/s`** | `False` / `unsupported-4k` (4K native RoPE `theta=10000`) |
+| **`qwen3-30b`** | [Qwen3-30B-A3B](https://huggingface.co/VersorC/Qwen3-30B-A3B-VRC) (`30.5B / 3.3B`) | `10.24 GiB` | **`36.6–38.0 tok/s`** | `True` / `full-19tools` (Dual-GPU Strata) |
 
 *Measured on AMD Ryzen 7 6800H · NVIDIA RTX 4050 Laptop 6 GB · AMD Radeon 680M UMA · 16 GB DDR5 · Ubuntu Linux · Vulkan 1.3.*
 
@@ -85,7 +85,7 @@ Any alias below auto-downloads its pre-compiled `.vrc v6` container from [huggin
 | Signature | Returns | Description |
 | :--- | :--- | :--- |
 | `discover()` | `dict` | Probes live host CPU SIMD ISA (`cpu_simd`, `cpu_arch`) and physical Vulkan 1.3 GPUs (`vulkan_available`, `devices`: list of `{index, name, vendor, device_type, subgroup_size, external_memory_host}`). |
-| `list_models()` | `list[dict]` | Returns curated models with `{alias, repo_id, filename, description, hermes_compatible}`. |
+| `list_models()` | `list[dict]` | Returns curated models with `{alias, repo_id, filename, description, hermes_rope_ok, hermes_compatible, hermes_profile_tier}`. |
 | `resolve_model(spec)` | `str` | Resolves a curated alias, `hf:<owner>/<repo>/<file>`, `http(s)://...`, or local path into a ready `.vrc` path (downloading from Hugging Face Hub if absent). |
 | `run(model="granite-3b", mode="chat", port=11434, ctx_size=None, no_think=False, server_only=False)` | `None` | Unified launcher for all 4 canonical modes (`"chat"`, `"tui"`, `"hermes"`, `"serve"`). |
 | `chat(model="granite-3b", ctx_size=None, no_think=False)` | `None` | Shortcut for `run(..., mode="chat")` (interactive terminal REPL). |

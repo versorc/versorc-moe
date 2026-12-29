@@ -78,8 +78,17 @@ class VersorCMoePySmokeTest(unittest.TestCase):
         self.assertEqual(aliases, ["granite-1b", "granite-3b", "olmoe-7b", "qwen3-30b"])
         by_alias = {m["alias"]: m for m in models}
         self.assertTrue(by_alias["qwen3-30b"]["hermes_compatible"])
+        self.assertTrue(by_alias["qwen3-30b"]["hermes_rope_ok"])
+        self.assertEqual(by_alias["qwen3-30b"]["hermes_profile_tier"], "full-19tools")
         self.assertTrue(by_alias["granite-3b"]["hermes_compatible"])
+        self.assertTrue(by_alias["granite-3b"]["hermes_rope_ok"])
+        self.assertEqual(by_alias["granite-3b"]["hermes_profile_tier"], "full-19tools")
+        self.assertFalse(by_alias["granite-1b"]["hermes_compatible"])
+        self.assertTrue(by_alias["granite-1b"]["hermes_rope_ok"])
+        self.assertEqual(by_alias["granite-1b"]["hermes_profile_tier"], "lean-only")
         self.assertFalse(by_alias["olmoe-7b"]["hermes_compatible"])
+        self.assertFalse(by_alias["olmoe-7b"]["hermes_rope_ok"])
+        self.assertEqual(by_alias["olmoe-7b"]["hermes_profile_tier"], "unsupported-4k")
 
         hw = versorc_moe.discover()
         self.assertIsInstance(hw["cpu_simd"], str)

@@ -466,7 +466,14 @@ fn list_models<'py>(py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         d.set_item("repo_id", m.repo_id)?;
         d.set_item("filename", m.filename)?;
         d.set_item("description", m.description)?;
-        d.set_item("hermes_compatible", m.alias != "olmoe-7b")?;
+        let (hermes_rope_ok, hermes_compatible, hermes_profile_tier) = match m.alias {
+            "granite-3b" | "qwen3-30b" => (true, true, "full-19tools"),
+            "granite-1b" => (true, false, "lean-only"),
+            _ => (false, false, "unsupported-4k"),
+        };
+        d.set_item("hermes_rope_ok", hermes_rope_ok)?;
+        d.set_item("hermes_compatible", hermes_compatible)?;
+        d.set_item("hermes_profile_tier", hermes_profile_tier)?;
         out.push(d);
     }
     Ok(out)

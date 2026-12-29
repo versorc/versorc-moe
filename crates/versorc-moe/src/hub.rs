@@ -30,7 +30,7 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         repo_id: "VersorC/granite-3.1-1b-a400m-instruct-VRC",
         filename: "granite-3.1-1b-a400m-clifford4-dp4a.vrc",
         vrc_stem: "granite-3.1-1b-a400m-clifford4-dp4a",
-        description: "IBM Granite-3.1-1B-A400M MoE (1.3B, 777 MB .vrc, 100% VRAM @ ~275 tok/s, 64K Hermes-ready)",
+        description: "IBM Granite-3.1-1B-A400M MoE (1.3B, 777 MB .vrc, 100% VRAM @ ~275 tok/s, Chat/TUI & lean Hermes)",
     },
     CuratedModelSpec {
         alias: "granite-3b",
@@ -881,6 +881,20 @@ pub fn handle_run(args: &[String]) -> Result<(), String> {
                     stem, rope_theta, spec
                 ));
             }
+        }
+    }
+
+    if launch_hermes {
+        let lower_stem = resolved_vrc
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower_stem.contains("granite-3.1-1b") || spec.trim().eq_ignore_ascii_case("granite-1b") {
+            eprintln!(
+                "\x1b[33m[WARNING] 'granite-1b' (400M active) supports 64K context (128K RoPE) but typically refuses or ignores tool calls under Hermes' default 17.8 KB system prompt + 19 tools + 55 skills.\n\
+                 [WARNING] For full 19-tool Hermes sessions use 'granite-3b' or 'qwen3-30b', or trim Hermes via 'hermes tools' / 'hermes skills config'.\x1b[0m"
+            );
         }
     }
 

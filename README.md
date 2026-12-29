@@ -95,7 +95,7 @@ versorc-moe compile path/to/model.gguf
 
 | Alias | Model | Params (Total / Active) | `.vrc` Size | Recommended Modes |
 | :--- | :--- | :---: | :---: | :--- |
-| **`granite-1b`** | [IBM Granite-3.1-1B-A400M](https://huggingface.co/VersorC/granite-3.1-1b-a400m-instruct-VRC) | `1.3B / 400M` | `777 MB` | `--chat`, `--tui`, `--serve`, `--hermes` (128K RoPE) |
+| **`granite-1b`** | [IBM Granite-3.1-1B-A400M](https://huggingface.co/VersorC/granite-3.1-1b-a400m-instruct-VRC) | `1.3B / 400M` | `777 MB` | `--chat`, `--tui`, `--serve`, lean `--hermes` *(128K RoPE; 19-tool default saturates 400M)* |
 | **`granite-3b`** | [IBM Granite-3.1-3B-A800M](https://huggingface.co/VersorC/granite-3.1-3b-a800m-instruct-VRC) | `3.3B / 800M` | `1.8 GB` | `--chat`, `--tui`, **`--hermes`**, `--serve` (128K RoPE) |
 | **`olmoe-7b`** | [AllenAI OLMoE-1B-7B](https://huggingface.co/VersorC/OLMoE-1B-7B-0924-Instruct-VRC) | `6.9B / 1.3B` | `3.6 GB` | `--chat`, `--tui`, `--serve` *(4K native RoPE `theta=10000`)* |
 | **`qwen3-30b`** | [Qwen3-30B-A3B](https://huggingface.co/VersorC/Qwen3-30B-A3B-VRC) | **`30.5B / 3.3B`** | **`10.24 GiB`** | `--chat`, `--tui`, **`--hermes`**, `--serve` (Dual-GPU Strata) |
