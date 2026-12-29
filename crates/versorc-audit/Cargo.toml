@@ -11,6 +11,8 @@ description = "VersorC Empirical Audit Battery: silicon verification and perform
 default = ["moe"]
 # MoE execution path (Phases 0-2). Dense INT4 path is untouched either way.
 moe = ["versorc-moe/moe"]
+# Opt-in integration for versorc-math >= 0.2.5 (stat_manifold, latent_geometry, checked VrcQuire64).
+math_v025 = ["versorc-moe/math_v025"]
 
 [dependencies]
 versorc-moe = { path = "../versorc-moe" }

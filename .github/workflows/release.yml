@@ -26,6 +26,26 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify Tag Matches Crate & Wheel Versions
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            python3 - <<'PY'
+          import os, pathlib, sys, tomllib
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag[1:]
+          checks = {
+              "crates/versorc-moe/Cargo.toml": tomllib.loads(pathlib.Path("crates/versorc-moe/Cargo.toml").read_text())["package"]["version"],
+              "crates/versorc-py/Cargo.toml": tomllib.loads(pathlib.Path("crates/versorc-py/Cargo.toml").read_text())["package"]["version"],
+              "crates/versorc-py/pyproject.toml": tomllib.loads(pathlib.Path("crates/versorc-py/pyproject.toml").read_text())["project"]["version"],
+          }
+          mismatches = [f"{k}={v} != {expected}" for k, v in checks.items() if v != expected]
+          if mismatches:
+              print("Tag/version mismatch: " + ", ".join(mismatches), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified tag {tag} matches all publishable manifests.")
+          PY
+          fi
+
       - name: Build release CLI and audit binaries
         run: |
           cargo build --locked --release --bin versorc-moe --bin versorc-audit
@@ -84,3 +104,67 @@ jobs:
         with:
           packages-dir: dist-wheels/
           skip-existing: true
+
+  publish-crates:
+    name: Publish versorc-moe crate to crates.io
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-x86_64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Tag Matches Crate Version
+        run: |
+          CRATE_VERSION=$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("crates/versorc-moe/Cargo.toml").read_text())["package"]["version"])')
+          if [[ "${GITHUB_REF_NAME}" != "v${CRATE_VERSION}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match crates/versorc-moe/Cargo.toml version v${CRATE_VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Detect Crates.io Authentication Mode
+        id: crates_auth_mode
+        env:
+          STATIC_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [ -n "$STATIC_TOKEN" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with Crates.io via OIDC Trusted Publishing
+        id: crates_oidc
+        if: steps.crates_auth_mode.outputs.use_oidc == 'true'
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish versorc-moe to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN || steps.crates_oidc.outputs.token }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::Crates.io publishing is not configured. Add secrets.CRATES_IO_TOKEN or configure Trusted Publishing for versorc/versorc-moe (workflow: release.yml) on crates.io." >&2
+            exit 1
+          fi
+          if output=$(cargo publish --locked -p versorc-moe 2>&1); then
+            echo "$output"
+            echo "Successfully published versorc-moe to crates.io"
+          else
+            echo "$output"
+            if echo "$output" | grep -iqE "already exists|already uploaded"; then
+              echo "Notice: versorc-moe version already exists on crates.io index. Skipping upload."
+            else
+              echo "Error publishing versorc-moe" >&2
+              exit 1
+            fi
+          fi

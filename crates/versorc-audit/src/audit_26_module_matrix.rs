@@ -1156,6 +1156,18 @@ pub fn print_module_matrix_report(r: &ModuleMatrixReport) {
             row.name, row.bpw, row.compression_ratio, row.cosine, row.sqnr_db, row.db_per_bit, row.score_k1, row.score_k2
         );
     }
+    #[cfg(feature = "math_v025")]
+    if let Ok((reports, changepoints)) = manifold_audit::run_manifold_and_latent_codec_audit() {
+        println!("  ──────────────────────────────────────────────────────────────────────────────────────────");
+        println!("  MANIFOLD & LATENT-GEOMETRY CODEC AUDIT (versorc-math >= 0.2.5, Fisher-Rao + CKA + kNN@4):");
+        for r in &reports {
+            println!(
+                "    {:<20} {:>5.2} bpw | FR_rms={:.4} | CKA={:.5} | kNN@4={:.3} | d_eff={:.2}/{:.2} | BW^2={:.4} | quire_meta=0x{:02x}",
+                r.name, r.bpw, r.fisher_rao_rms, r.linear_cka, r.knn_recall_at_4, r.effective_rank_cand, r.effective_rank_ref, r.bures_wasserstein_sq, r.quire_meta_flags
+            );
+        }
+        println!("    FisherTrajectory64 changepoints detected: {}", changepoints.len());
+    }
 }
 
 /// Deterministic single-tensor rate-distortion record evaluated against `VrcQuire64` exact sums.
@@ -1306,5 +1318,233 @@ mod tests {
                       test result: ok. 197 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out\n";
         let (p, f, i) = parse_cargo_test_counts(sample);
         assert_eq!((p, f, i), (219, 0, 13));
+    }
+
+    #[cfg(feature = "math_v025")]
+    #[test]
+    fn test_manifold_and_latent_codec_audit_passes() {
+        let (reports, changepoints) =
+            manifold_audit::run_manifold_and_latent_codec_audit().expect("manifold audit");
+        assert_eq!(reports.len(), 5);
+        for r in &reports {
+            assert_eq!(
+                r.quire_meta_flags & versorc_math::kernels::VRC_META_ANOMALY_MASK,
+                0,
+                "unexpected quire anomaly flags for {}",
+                r.name
+            );
+            assert!(r.fisher_rao_rms.is_finite() && r.fisher_rao_rms >= 0.0);
+            assert!(r.linear_cka.is_finite());
+            assert!(r.knn_recall_at_4 >= 0.0 && r.knn_recall_at_4 <= 1.0);
+            assert!(r.bures_wasserstein_sq.is_finite() && r.bures_wasserstein_sq >= 0.0);
+        }
+        assert!(reports[0].fisher_rao_rms < reports[2].fisher_rao_rms);
+        assert!(reports[0].knn_recall_at_4 >= reports[2].knn_recall_at_4);
+        assert!(!changepoints.is_empty());
+    }
+}
+
+/// Offline statistical-manifold and latent-geometry codec audit wired to `versorc-math >= 0.2.5`.
+#[cfg(feature = "math_v025")]
+pub mod manifold_audit {
+    use super::*;
+    use versorc_math::kernels::{VrcQuire64, VRC_META_ANOMALY_MASK};
+    use versorc_math::latent_geometry::{
+        bures_wasserstein_distance_sq, effective_rank_from_activations_rsvd, knn_recall_at_k,
+        linear_cka_unbiased, pairwise_euclidean_distances,
+    };
+    use versorc_math::stat_manifold::{DiagGaussianManifold64, FisherTrajectory64};
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct CodecManifoldReport {
+        pub name: &'static str,
+        pub bpw: f64,
+        pub fisher_rao_rms: f64,
+        pub linear_cka: f64,
+        pub knn_recall_at_4: f64,
+        pub effective_rank_ref: f64,
+        pub effective_rank_cand: f64,
+        pub bures_wasserstein_sq: f64,
+        pub quire_meta_flags: u8,
+    }
+
+    fn covariance_matrix(data: &[f32], n_samples: usize, dim: usize) -> Vec<f64> {
+        let mut cov = vec![0.0f64; dim * dim];
+        let denom = (n_samples.saturating_sub(1)).max(1) as f64;
+        for i in 0..dim {
+            for j in i..dim {
+                let mut acc = 0.0f64;
+                for s in 0..n_samples {
+                    acc += (data[s * dim + i] as f64) * (data[s * dim + j] as f64);
+                }
+                let val = acc / denom;
+                cov[i * dim + j] = val;
+                cov[j * dim + i] = val;
+            }
+        }
+        cov
+    }
+
+    fn eval_codec_manifold(
+        name: &'static str,
+        bpw: f64,
+        ref_acts: &[f32],
+        cand_acts: &[f32],
+        n_samples: usize,
+        dim: usize,
+    ) -> Result<CodecManifoldReport, String> {
+        let (_, dot_meta) = VrcQuire64::dot_f32_exact_checked(ref_acts, cand_acts);
+        let sq_errs: Vec<f64> = ref_acts
+            .iter()
+            .zip(cand_acts)
+            .map(|(&a, &b)| {
+                let d = (a as f64) - (b as f64);
+                d * d
+            })
+            .collect();
+        let (_, sum_meta) = VrcQuire64::sum_f64_exact_checked(&sq_errs);
+        let quire_meta_flags = (dot_meta | sum_meta) & VRC_META_ANOMALY_MASK;
+
+        let ref_f64: Vec<f64> = ref_acts.iter().map(|&v| v as f64).collect();
+        let cand_f64: Vec<f64> = cand_acts.iter().map(|&v| v as f64).collect();
+        let m_ref =
+            DiagGaussianManifold64::from_activations_auto_scaled(&ref_f64, n_samples, dim, 1)
+                .map_err(|e| e.to_string())?;
+        let m_cand =
+            DiagGaussianManifold64::from_activations_auto_scaled(&cand_f64, n_samples, dim, 1)
+                .map_err(|e| e.to_string())?;
+        let fisher_rao_rms = m_ref
+            .fisher_rao_distance_rms(&m_cand)
+            .map_err(|e| e.to_string())?;
+
+        let linear_cka = linear_cka_unbiased(ref_acts, cand_acts, n_samples, dim, dim)
+            .map_err(|e| e.to_string())?;
+        let ref_d =
+            pairwise_euclidean_distances(ref_acts, n_samples, dim).map_err(|e| e.to_string())?;
+        let cand_d =
+            pairwise_euclidean_distances(cand_acts, n_samples, dim).map_err(|e| e.to_string())?;
+        let knn_recall_at_4 =
+            knn_recall_at_k(&ref_d, &cand_d, n_samples, 4).map_err(|e| e.to_string())?;
+
+        let er_ref = effective_rank_from_activations_rsvd(
+            ref_acts,
+            n_samples,
+            dim,
+            16.min(dim),
+            4,
+            2,
+            0x5645_5253_4F52_4331,
+        )
+        .map_err(|e| e.to_string())?;
+        let er_cand = effective_rank_from_activations_rsvd(
+            cand_acts,
+            n_samples,
+            dim,
+            16.min(dim),
+            4,
+            2,
+            0x5645_5253_4F52_4331,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let sub_d = 8.min(dim);
+        let ref_sub: Vec<f32> = (0..n_samples)
+            .flat_map(|s| ref_acts[s * dim..s * dim + sub_d].iter().copied())
+            .collect();
+        let cand_sub: Vec<f32> = (0..n_samples)
+            .flat_map(|s| cand_acts[s * dim..s * dim + sub_d].iter().copied())
+            .collect();
+        let cov_r = covariance_matrix(&ref_sub, n_samples, sub_d);
+        let cov_c = covariance_matrix(&cand_sub, n_samples, sub_d);
+        let bures_wasserstein_sq =
+            bures_wasserstein_distance_sq(&cov_r, &cov_c, sub_d).map_err(|e| e.to_string())?;
+
+        Ok(CodecManifoldReport {
+            name,
+            bpw,
+            fisher_rao_rms,
+            linear_cka,
+            knn_recall_at_4,
+            effective_rank_ref: er_ref.effective_rank,
+            effective_rank_cand: er_cand.effective_rank,
+            bures_wasserstein_sq,
+            quire_meta_flags,
+        })
+    }
+
+    pub fn run_manifold_and_latent_codec_audit(
+    ) -> Result<(Vec<CodecManifoldReport>, Vec<(usize, f64)>), String> {
+        let n_samples = 16usize;
+        let dim = 128usize;
+        let versor = DyadicWalshVersor::new(dim, 0x5645_5253_4F52_4331);
+        let mut ref_128 = vec![0.0f32; n_samples * dim];
+        let mut fp16_128 = vec![0.0f32; n_samples * dim];
+        let mut c4_128 = vec![0.0f32; n_samples * dim];
+        let mut e8_128 = vec![0.0f32; n_samples * dim];
+        let mut ref_64 = vec![0.0f32; n_samples * 64];
+        let mut q8_64 = vec![0.0f32; n_samples * 64];
+        let mut tq_64 = vec![0.0f32; n_samples * 64];
+
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        for s in 0..n_samples {
+            let mut row = [0.0f32; 128];
+            for slot in &mut row {
+                let mut acc = 0.0f64;
+                for _ in 0..12 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    acc += ((state >> 32) as u32) as f64 / (u32::MAX as f64);
+                }
+                *slot = (acc - 6.0) as f32;
+            }
+            versor.apply_in_place(&mut row);
+            ref_128[s * 128..(s + 1) * 128].copy_from_slice(&row);
+
+            let mut f16_row = [0.0f32; 128];
+            for (dst, &v) in f16_row.iter_mut().zip(&row) {
+                *dst = f16_to_f32(f32_to_f16(v));
+            }
+            fp16_128[s * 128..(s + 1) * 128].copy_from_slice(&f16_row);
+
+            let mut c4_row = [0.0f32; 128];
+            Clifford4Dp4aPair128::pack_128_refined(&row).unpack_128(&mut c4_row);
+            c4_128[s * 128..(s + 1) * 128].copy_from_slice(&c4_row);
+
+            let mut e8_row = [0.0f32; 128];
+            E8Dp4aPair128::pack_128_refined(&row).unpack_128(&mut e8_row);
+            e8_128[s * 128..(s + 1) * 128].copy_from_slice(&e8_row);
+
+            let mut r64 = [0.0f32; 64];
+            r64.copy_from_slice(&row[..64]);
+            ref_64[s * 64..(s + 1) * 64].copy_from_slice(&r64);
+
+            let mut q8_row = [0.0f32; 64];
+            KvQ8Block64::pack_64(&r64).unpack_64(&mut q8_row);
+            q8_64[s * 64..(s + 1) * 64].copy_from_slice(&q8_row);
+
+            let mut tq_row = [0.0f32; 64];
+            TurboQuantBlock64::pack_64(&r64).unpack_64(&mut tq_row);
+            tq_64[s * 64..(s + 1) * 64].copy_from_slice(&tq_row);
+        }
+
+        let reports = vec![
+            eval_codec_manifold("W:FP16", 16.0, &ref_128, &fp16_128, n_samples, 128)?,
+            eval_codec_manifold("W:Clifford4-DP4A", 4.25, &ref_128, &c4_128, n_samples, 128)?,
+            eval_codec_manifold("W:E8-DP4A", 2.25, &ref_128, &e8_128, n_samples, 128)?,
+            eval_codec_manifold("KV:KvQ8Block64", 8.50, &ref_64, &q8_64, n_samples, 64)?,
+            eval_codec_manifold("KV:TurboQuant64", 4.50, &ref_64, &tq_64, n_samples, 64)?,
+        ];
+
+        let mut series = Vec::with_capacity(64);
+        for i in 0..32 {
+            series.push(((i as f64) * 0.4).sin() * 0.5);
+        }
+        for i in 0..32 {
+            series.push(3.0 + ((i as f64) * 0.4).sin() * 1.5);
+        }
+        let changepoints =
+            FisherTrajectory64::changepoint_disjoint(&series, 8, 1).map_err(|e| e.to_string())?;
+        Ok((reports, changepoints))
     }
 }

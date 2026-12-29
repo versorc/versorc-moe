@@ -381,4 +381,95 @@ mod tests {
         assert_eq!(hbm.name, "datacenter-hbm");
         assert_eq!(hbm.tiers[0].bandwidth_gbps, 3200.0);
     }
+
+    #[cfg(feature = "math_v025")]
+    #[test]
+    fn test_layer_geometric_sensitivity_manifold_v025() {
+        let n_samples = 16usize;
+        let dim = 8usize;
+        let mut ref_acts = vec![0.0f32; n_samples * dim];
+        let mut mild_acts = vec![0.0f32; n_samples * dim];
+        let mut drifted_acts = vec![0.0f32; n_samples * dim];
+        for s in 0..n_samples {
+            for d in 0..dim {
+                let v = ((s * dim + d) as f32 * 0.37).sin() * 0.8 + ((s as f32) * 0.19).cos() * 0.3;
+                let idx = s * dim + d;
+                ref_acts[idx] = v;
+                mild_acts[idx] = v * 1.01 + 0.002 * ((d as f32).cos());
+                drifted_acts[idx] = v * 0.35 + ((idx as f32) * 1.13).sin() * 0.4;
+            }
+        }
+        let mild = score_layer_sensitivity_manifold(&ref_acts, &mild_acts, n_samples, dim, 4)
+            .expect("mild sensitivity");
+        let drifted = score_layer_sensitivity_manifold(&ref_acts, &drifted_acts, n_samples, dim, 4)
+            .expect("drifted sensitivity");
+        assert!(drifted.fisher_rao_rms > mild.fisher_rao_rms);
+        assert!(mild.linear_cka > drifted.linear_cka);
+        assert!(mild.effective_rank_ref >= 1.0);
+    }
+}
+
+/// Offline geometric layer sensitivity metrics backed by `versorc-math >= 0.2.5`
+/// (`stat_manifold` + `latent_geometry`) for mixed-strata (`Clifford4` vs `E8`) placement.
+#[cfg(feature = "math_v025")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerGeometricSensitivity {
+    pub fisher_rao_rms: f64,
+    pub linear_cka: f64,
+    pub effective_rank_ref: f64,
+    pub effective_rank_cand: f64,
+}
+
+/// Scores quantization drift for one transformer layer using exact auto-scaled
+/// Fisher-Rao distance, unbiased Linear CKA, and Randomized-SVD effective rank.
+#[cfg(feature = "math_v025")]
+pub fn score_layer_sensitivity_manifold(
+    ref_acts: &[f32],
+    cand_acts: &[f32],
+    n_samples: usize,
+    dim: usize,
+    target_rank: usize,
+) -> Result<LayerGeometricSensitivity, String> {
+    let ref_f64: Vec<f64> = ref_acts.iter().map(|&v| v as f64).collect();
+    let cand_f64: Vec<f64> = cand_acts.iter().map(|&v| v as f64).collect();
+    let ref_m = versorc_math::stat_manifold::DiagGaussianManifold64::from_activations_auto_scaled(
+        &ref_f64, n_samples, dim, 1,
+    )
+    .map_err(|e| format!("ref DiagGaussianManifold64: {}", e))?;
+    let cand_m = versorc_math::stat_manifold::DiagGaussianManifold64::from_activations_auto_scaled(
+        &cand_f64, n_samples, dim, 1,
+    )
+    .map_err(|e| format!("cand DiagGaussianManifold64: {}", e))?;
+    let fisher_rao_rms = ref_m
+        .fisher_rao_distance_rms(&cand_m)
+        .map_err(|e| format!("fisher_rao_distance_rms: {}", e))?;
+    let linear_cka =
+        versorc_math::latent_geometry::linear_cka_unbiased(ref_acts, cand_acts, n_samples, dim, dim)
+            .map_err(|e| format!("linear_cka_unbiased: {}", e))?;
+    let rank_r = versorc_math::latent_geometry::effective_rank_from_activations_rsvd(
+        ref_acts,
+        n_samples,
+        dim,
+        target_rank,
+        4,
+        2,
+        0x5645_5253_4F52_4331,
+    )
+    .map_err(|e| format!("effective_rank ref: {}", e))?;
+    let rank_c = versorc_math::latent_geometry::effective_rank_from_activations_rsvd(
+        cand_acts,
+        n_samples,
+        dim,
+        target_rank,
+        4,
+        2,
+        0x5645_5253_4F52_4331,
+    )
+    .map_err(|e| format!("effective_rank cand: {}", e))?;
+    Ok(LayerGeometricSensitivity {
+        fisher_rao_rms,
+        linear_cka,
+        effective_rank_ref: rank_r.effective_rank,
+        effective_rank_cand: rank_c.effective_rank,
+    })
 }

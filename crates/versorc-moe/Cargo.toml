@@ -16,6 +16,8 @@ default-run = "versorc-moe"
 default = ["moe", "avx2"]
 moe = []
 avx2 = []
+# Opt-in integration for versorc-math >= 0.2.5 (stat_manifold, latent_geometry, checked VrcQuire64).
+math_v025 = []
 experimental_sparsity = []
 experimental_collapse = []
 
