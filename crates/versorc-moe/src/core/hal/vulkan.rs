@@ -1050,220 +1050,6 @@ impl Drop for VulkanHotStratumExecutor {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_vulkan_driver_probe_no_mock() {
-        let available = VulkanMemoryHostImporter::is_vulkan_driver_available();
-        let summary = VulkanMemoryHostImporter::inspect_system_vulkan_capabilities();
-        assert!(!summary.is_empty());
-        if available {
-            assert!(summary.contains("Vulkan"));
-        }
-    }
-
-    #[test]
-    fn test_vulkan_real_devices_and_wave_sizes() {
-        let devices = VulkanMemoryHostImporter::enumerate_devices();
-        for dev in &devices {
-            assert!(!dev.name.is_empty());
-            assert!(dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64);
-            if dev.vendor_id == VENDOR_ID_NVIDIA {
-                assert_eq!(
-                    dev.native_subgroup_size, 32,
-                    "NVIDIA warp size must be exactly 32"
-                );
-            }
-            if dev.vendor_id == VENDOR_ID_AMD {
-                assert!(
-                    dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64,
-                    "AMD wave must be 32 or 64"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_vulkan_hot_stratum_spirv_validity() {
-        assert!(HOT_STRATUM_SPIRV.len() >= 20);
-        let magic = u32::from_le_bytes([
-            HOT_STRATUM_SPIRV[0],
-            HOT_STRATUM_SPIRV[1],
-            HOT_STRATUM_SPIRV[2],
-            HOT_STRATUM_SPIRV[3],
-        ]);
-        assert_eq!(magic, 0x07230203, "Invalid SPIR-V magic header");
-        assert_eq!(
-            HOT_STRATUM_SPIRV.len() % 4,
-            0,
-            "SPIR-V bytecode must be multiple of 4 bytes"
-        );
-    }
-
-    #[test]
-    fn test_vulkan_hot_stratum_push_constants_size() {
-        assert_eq!(std::mem::size_of::<VulkanHotStratumPushConstants>(), 32);
-        assert_eq!(std::mem::align_of::<VulkanHotStratumPushConstants>(), 16);
-    }
-
-    #[test]
-    fn test_validate_host_pointer_alignment() {
-        let page_aligned = 0x7FFF_0000_1000usize as *const u8;
-        assert!(validate_host_pointer_alignment(page_aligned).is_ok());
-
-        let misaligned = 0x7FFF_0000_1040usize as *const u8;
-        assert!(validate_host_pointer_alignment(misaligned).is_err());
-    }
-
-    #[test]
-    fn test_vulkan_hot_stratum_hardware_execution_parity() {
-        if !VulkanMemoryHostImporter::is_vulkan_driver_available() {
-            return;
-        }
-        let d_model = 128;
-        let hot_count = 64u32;
-        let n_weights = (hot_count as usize) * d_model * 3;
-        let mut weights_f16 = Vec::with_capacity(n_weights);
-        for i in 0..n_weights {
-            let val = ((i as f32) * 0.013).sin() * 0.1;
-            weights_f16.push(crate::core::math::f16::f32_to_f16(val));
-        }
-        let raw_bytes = unsafe {
-            std::slice::from_raw_parts(weights_f16.as_ptr() as *const u8, weights_f16.len() * 2)
-        };
-
-        let mut x = vec![0.0f32; d_model];
-        for (j, slot) in x.iter_mut().enumerate() {
-            *slot = ((j as f32) * 0.07).cos() * 0.5;
-        }
-
-        // Reference CPU calculation
-        let gate_w = &weights_f16[0..(hot_count as usize) * d_model];
-        let up_w = &weights_f16[(hot_count as usize) * d_model..2 * (hot_count as usize) * d_model];
-        let down_w =
-            &weights_f16[2 * (hot_count as usize) * d_model..3 * (hot_count as usize) * d_model];
-
-        let mut y_cpu = vec![0.0f32; d_model];
-        for i in 0..(hot_count as usize) {
-            let mut g = 0.0f32;
-            let mut u = 0.0f32;
-            for j in 0..d_model {
-                g += crate::core::math::f16::f16_to_f32(gate_w[i * d_model + j]) * x[j];
-                u += crate::core::math::f16::f16_to_f32(up_w[i * d_model + j]) * x[j];
-            }
-            let act = (g / (1.0 + (-g).exp())) * u;
-            for j in 0..d_model {
-                y_cpu[j] += crate::core::math::f16::f16_to_f32(down_w[i * d_model + j]) * act;
-            }
-        }
-
-        // Execute on real GPU hardware via VulkanHotStratumExecutor (both NVIDIA RTX and AMD Radeon)
-        let layers = [(raw_bytes, hot_count)];
-        for &prefer_nvidia in &[true, false] {
-            if let Ok(exec) =
-                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layers, prefer_nvidia)
-            {
-                let mut y_gpu = vec![0.0f32; d_model];
-                exec.execute_layer_hot_stratum(0, &x, &mut y_gpu)
-                    .expect("Vulkan GPU dispatch failed");
-
-                let mut max_diff = 0.0f32;
-                for j in 0..d_model {
-                    let diff = (y_cpu[j] - y_gpu[j]).abs();
-                    if diff > max_diff {
-                        max_diff = diff;
-                    }
-                }
-                println!(
-                    "  [Vulkan Hardware Parity] GPU: {} (Wave{}) | max_diff = {:.8}",
-                    exec.device_name, exec.subgroup_size, max_diff
-                );
-                assert!(
-                    max_diff < 1e-3,
-                    "GPU output diverged from CPU: max_diff={}",
-                    max_diff
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_vulkan_cooperative_matrix_hardware_enumeration() {
-        if !VulkanMemoryHostImporter::is_vulkan_driver_available() {
-            return;
-        }
-        let devices = VulkanMemoryHostImporter::enumerate_devices();
-        if devices.is_empty() {
-            println!("[Vulkan Probe] No Vulkan physical devices exposed on this host; skipping hardware enumeration.");
-            return;
-        }
-
-        let mut found_nvidia = false;
-        for dev in &devices {
-            println!(
-                "[Vulkan Probe] Device: {} (0x{:04X}) | Subgroup Wave{} | Coop Matrix: {}",
-                dev.name, dev.vendor_id, dev.native_subgroup_size, dev.supports_cooperative_matrix
-            );
-            if dev.vendor_id == VENDOR_ID_NVIDIA {
-                found_nvidia = true;
-                assert!(
-                    dev.supports_cooperative_matrix,
-                    "NVIDIA Ada Lovelace (RTX 4050) must support VK_KHR_cooperative_matrix"
-                );
-                assert!(
-                    !dev.cooperative_matrix_properties.is_empty(),
-                    "NVIDIA Tensor Cores must report valid cooperative matrix shapes"
-                );
-                for cfg in &dev.cooperative_matrix_properties {
-                    println!(
-                        "  -> Tensor Tile: M={} N={} K={} | Types: A={} B={} C={} Res={} | Scope={}",
-                        cfg.m_size, cfg.n_size, cfg.k_size,
-                        VulkanCooperativeMatrixConfig::type_name(cfg.a_type),
-                        VulkanCooperativeMatrixConfig::type_name(cfg.b_type),
-                        VulkanCooperativeMatrixConfig::type_name(cfg.c_type),
-                        VulkanCooperativeMatrixConfig::type_name(cfg.result_type),
-                        cfg.scope
-                    );
-                    assert!(cfg.m_size > 0 && cfg.n_size > 0 && cfg.k_size > 0);
-                }
-            }
-        }
-
-        if found_nvidia {
-            // Verify device initialization with VK_KHR_cooperative_matrix feature enabled
-            let d_model = 128;
-            let hot_count = 16u32;
-            let n_weights = (hot_count as usize) * d_model * 3;
-            let mut weights_f16 = Vec::with_capacity(n_weights);
-            for _i in 0..n_weights {
-                weights_f16.push(crate::core::math::f16::f32_to_f16(0.01));
-            }
-            let raw_bytes = unsafe {
-                std::slice::from_raw_parts(weights_f16.as_ptr() as *const u8, n_weights * 2)
-            };
-            let layer_hot_blocks = vec![(raw_bytes, hot_count)];
-
-            let executor_res =
-                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layer_hot_blocks, true);
-            assert!(
-                executor_res.is_ok(),
-                "Failed to create VulkanHotStratumExecutor with cooperative matrix on NVIDIA"
-            );
-            let exec = executor_res.unwrap();
-            assert!(
-                exec.supports_cooperative_matrix,
-                "Executor must report active cooperative matrix support on NVIDIA"
-            );
-            println!(
-                "[Vulkan Verification SUCCESS] Initialized {} with VK_KHR_cooperative_matrix enabled!",
-                exec.device_name
-            );
-        }
-    }
-}
-
 // ============================================================================
 // VULKAN 1.3 INT4 HOT-STRATUM EXECUTOR (v3 containers)
 //
@@ -1899,6 +1685,220 @@ impl Drop for VulkanInt4Executor {
             self.ctx.device.destroy_pipeline(self.pipeline, None);
             self.ctx.device.destroy_pipeline_layout(self.pipeline_layout, None);
             self.ctx.device.destroy_descriptor_set_layout(self.dsl, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vulkan_driver_probe_no_mock() {
+        let available = VulkanMemoryHostImporter::is_vulkan_driver_available();
+        let summary = VulkanMemoryHostImporter::inspect_system_vulkan_capabilities();
+        assert!(!summary.is_empty());
+        if available {
+            assert!(summary.contains("Vulkan"));
+        }
+    }
+
+    #[test]
+    fn test_vulkan_real_devices_and_wave_sizes() {
+        let devices = VulkanMemoryHostImporter::enumerate_devices();
+        for dev in &devices {
+            assert!(!dev.name.is_empty());
+            assert!(dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64);
+            if dev.vendor_id == VENDOR_ID_NVIDIA {
+                assert_eq!(
+                    dev.native_subgroup_size, 32,
+                    "NVIDIA warp size must be exactly 32"
+                );
+            }
+            if dev.vendor_id == VENDOR_ID_AMD {
+                assert!(
+                    dev.native_subgroup_size == 32 || dev.native_subgroup_size == 64,
+                    "AMD wave must be 32 or 64"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vulkan_hot_stratum_spirv_validity() {
+        assert!(HOT_STRATUM_SPIRV.len() >= 20);
+        let magic = u32::from_le_bytes([
+            HOT_STRATUM_SPIRV[0],
+            HOT_STRATUM_SPIRV[1],
+            HOT_STRATUM_SPIRV[2],
+            HOT_STRATUM_SPIRV[3],
+        ]);
+        assert_eq!(magic, 0x07230203, "Invalid SPIR-V magic header");
+        assert_eq!(
+            HOT_STRATUM_SPIRV.len() % 4,
+            0,
+            "SPIR-V bytecode must be multiple of 4 bytes"
+        );
+    }
+
+    #[test]
+    fn test_vulkan_hot_stratum_push_constants_size() {
+        assert_eq!(std::mem::size_of::<VulkanHotStratumPushConstants>(), 32);
+        assert_eq!(std::mem::align_of::<VulkanHotStratumPushConstants>(), 16);
+    }
+
+    #[test]
+    fn test_validate_host_pointer_alignment() {
+        let page_aligned = 0x7FFF_0000_1000usize as *const u8;
+        assert!(validate_host_pointer_alignment(page_aligned).is_ok());
+
+        let misaligned = 0x7FFF_0000_1040usize as *const u8;
+        assert!(validate_host_pointer_alignment(misaligned).is_err());
+    }
+
+    #[test]
+    fn test_vulkan_hot_stratum_hardware_execution_parity() {
+        if !VulkanMemoryHostImporter::is_vulkan_driver_available() {
+            return;
+        }
+        let d_model = 128;
+        let hot_count = 64u32;
+        let n_weights = (hot_count as usize) * d_model * 3;
+        let mut weights_f16 = Vec::with_capacity(n_weights);
+        for i in 0..n_weights {
+            let val = ((i as f32) * 0.013).sin() * 0.1;
+            weights_f16.push(crate::core::math::f16::f32_to_f16(val));
+        }
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(weights_f16.as_ptr() as *const u8, weights_f16.len() * 2)
+        };
+
+        let mut x = vec![0.0f32; d_model];
+        for (j, slot) in x.iter_mut().enumerate() {
+            *slot = ((j as f32) * 0.07).cos() * 0.5;
+        }
+
+        // Reference CPU calculation
+        let gate_w = &weights_f16[0..(hot_count as usize) * d_model];
+        let up_w = &weights_f16[(hot_count as usize) * d_model..2 * (hot_count as usize) * d_model];
+        let down_w =
+            &weights_f16[2 * (hot_count as usize) * d_model..3 * (hot_count as usize) * d_model];
+
+        let mut y_cpu = vec![0.0f32; d_model];
+        for i in 0..(hot_count as usize) {
+            let mut g = 0.0f32;
+            let mut u = 0.0f32;
+            for j in 0..d_model {
+                g += crate::core::math::f16::f16_to_f32(gate_w[i * d_model + j]) * x[j];
+                u += crate::core::math::f16::f16_to_f32(up_w[i * d_model + j]) * x[j];
+            }
+            let act = (g / (1.0 + (-g).exp())) * u;
+            for j in 0..d_model {
+                y_cpu[j] += crate::core::math::f16::f16_to_f32(down_w[i * d_model + j]) * act;
+            }
+        }
+
+        // Execute on real GPU hardware via VulkanHotStratumExecutor (both NVIDIA RTX and AMD Radeon)
+        let layers = [(raw_bytes, hot_count)];
+        for &prefer_nvidia in &[true, false] {
+            if let Ok(exec) =
+                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layers, prefer_nvidia)
+            {
+                let mut y_gpu = vec![0.0f32; d_model];
+                exec.execute_layer_hot_stratum(0, &x, &mut y_gpu)
+                    .expect("Vulkan GPU dispatch failed");
+
+                let mut max_diff = 0.0f32;
+                for j in 0..d_model {
+                    let diff = (y_cpu[j] - y_gpu[j]).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+                println!(
+                    "  [Vulkan Hardware Parity] GPU: {} (Wave{}) | max_diff = {:.8}",
+                    exec.device_name, exec.subgroup_size, max_diff
+                );
+                assert!(
+                    max_diff < 1e-3,
+                    "GPU output diverged from CPU: max_diff={}",
+                    max_diff
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vulkan_cooperative_matrix_hardware_enumeration() {
+        if !VulkanMemoryHostImporter::is_vulkan_driver_available() {
+            return;
+        }
+        let devices = VulkanMemoryHostImporter::enumerate_devices();
+        if devices.is_empty() {
+            println!("[Vulkan Probe] No Vulkan physical devices exposed on this host; skipping hardware enumeration.");
+            return;
+        }
+
+        let mut found_nvidia = false;
+        for dev in &devices {
+            println!(
+                "[Vulkan Probe] Device: {} (0x{:04X}) | Subgroup Wave{} | Coop Matrix: {}",
+                dev.name, dev.vendor_id, dev.native_subgroup_size, dev.supports_cooperative_matrix
+            );
+            if dev.vendor_id == VENDOR_ID_NVIDIA {
+                found_nvidia = true;
+                assert!(
+                    dev.supports_cooperative_matrix,
+                    "NVIDIA Ada Lovelace (RTX 4050) must support VK_KHR_cooperative_matrix"
+                );
+                assert!(
+                    !dev.cooperative_matrix_properties.is_empty(),
+                    "NVIDIA Tensor Cores must report valid cooperative matrix shapes"
+                );
+                for cfg in &dev.cooperative_matrix_properties {
+                    println!(
+                        "  -> Tensor Tile: M={} N={} K={} | Types: A={} B={} C={} Res={} | Scope={}",
+                        cfg.m_size, cfg.n_size, cfg.k_size,
+                        VulkanCooperativeMatrixConfig::type_name(cfg.a_type),
+                        VulkanCooperativeMatrixConfig::type_name(cfg.b_type),
+                        VulkanCooperativeMatrixConfig::type_name(cfg.c_type),
+                        VulkanCooperativeMatrixConfig::type_name(cfg.result_type),
+                        cfg.scope
+                    );
+                    assert!(cfg.m_size > 0 && cfg.n_size > 0 && cfg.k_size > 0);
+                }
+            }
+        }
+
+        if found_nvidia {
+            // Verify device initialization with VK_KHR_cooperative_matrix feature enabled
+            let d_model = 128;
+            let hot_count = 16u32;
+            let n_weights = (hot_count as usize) * d_model * 3;
+            let mut weights_f16 = Vec::with_capacity(n_weights);
+            for _i in 0..n_weights {
+                weights_f16.push(crate::core::math::f16::f32_to_f16(0.01));
+            }
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(weights_f16.as_ptr() as *const u8, n_weights * 2)
+            };
+            let layer_hot_blocks = vec![(raw_bytes, hot_count)];
+
+            let executor_res =
+                VulkanHotStratumExecutor::new(d_model, hot_count as usize, &layer_hot_blocks, true);
+            assert!(
+                executor_res.is_ok(),
+                "Failed to create VulkanHotStratumExecutor with cooperative matrix on NVIDIA"
+            );
+            let exec = executor_res.unwrap();
+            assert!(
+                exec.supports_cooperative_matrix,
+                "Executor must report active cooperative matrix support on NVIDIA"
+            );
+            println!(
+                "[Vulkan Verification SUCCESS] Initialized {} with VK_KHR_cooperative_matrix enabled!",
+                exec.device_name
+            );
         }
     }
 }
