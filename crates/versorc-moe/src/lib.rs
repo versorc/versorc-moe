@@ -845,24 +845,23 @@ fn handle_bench(args: &[String]) -> Result<(), String> {
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = crate::core::vrc::VrcAutonomousModel::open(&path) {
-        if let Ok(mut model) =
+        let mut model =
             crate::runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true)
-        {
-            println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
-            let mut latencies = Vec::new();
-            let _ = model.forward(1, 0);
-            for pos in 1..=tokens {
-                let t0 = std::time::Instant::now();
-                let _ = model.forward(100 + pos as u32, pos);
-                latencies.push(t0.elapsed().as_secs_f64() * 1e3);
-            }
-            latencies.sort_by(f64::total_cmp);
-            let median_ms = latencies[latencies.len() / 2];
-            println!("  Tokens evaluated: {}", tokens);
-            println!("  Median forward latency: {:.2} ms/tok", median_ms);
-            println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
-            return Ok(());
+                .map_err(|e| format!("Failed to open autonomous .vrc v6 model: {}", e))?;
+        println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
+        let mut latencies = Vec::new();
+        let _ = model.forward(1, 0);
+        for pos in 1..=tokens {
+            let t0 = std::time::Instant::now();
+            let _ = model.forward(100 + pos as u32, pos);
+            latencies.push(t0.elapsed().as_secs_f64() * 1e3);
         }
+        latencies.sort_by(f64::total_cmp);
+        let median_ms = latencies[latencies.len() / 2];
+        println!("  Tokens evaluated: {}", tokens);
+        println!("  Median forward latency: {:.2} ms/tok", median_ms);
+        println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
+        return Ok(());
     }
 
     if let Ok(m) = VrcMmapModel::open(&path) {
@@ -972,24 +971,23 @@ fn handle_profile(args: &[String]) -> Result<(), String> {
     let path = path_buf.to_string_lossy().to_string();
 
     if let Ok(_m) = crate::core::vrc::VrcAutonomousModel::open(&path) {
-        if let Ok(mut model) =
+        let mut model =
             crate::runtime::deepseek::DeepSeekModel::open_autonomous(&path, 512, true)
-        {
-            println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
-            let mut latencies = Vec::new();
-            let _ = model.forward(1, 0);
-            for pos in 1..=tokens {
-                let t0 = std::time::Instant::now();
-                let _ = model.forward(100 + pos as u32, pos);
-                latencies.push(t0.elapsed().as_secs_f64() * 1e3);
-            }
-            latencies.sort_by(f64::total_cmp);
-            let median_ms = latencies[latencies.len() / 2];
-            println!("  Tokens evaluated: {}", tokens);
-            println!("  Median forward latency: {:.2} ms/tok", median_ms);
-            println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
-            return Ok(());
+                .map_err(|e| format!("Failed to open autonomous .vrc v6 model: {}", e))?;
+        println!("── Benchmarking Autonomous .vrc v6 Model: {} ──", path);
+        let mut latencies = Vec::new();
+        let _ = model.forward(1, 0);
+        for pos in 1..=tokens {
+            let t0 = std::time::Instant::now();
+            let _ = model.forward(100 + pos as u32, pos);
+            latencies.push(t0.elapsed().as_secs_f64() * 1e3);
         }
+        latencies.sort_by(f64::total_cmp);
+        let median_ms = latencies[latencies.len() / 2];
+        println!("  Tokens evaluated: {}", tokens);
+        println!("  Median forward latency: {:.2} ms/tok", median_ms);
+        println!("  Throughput: {:.1} tokens/sec", 1000.0 / median_ms);
+        return Ok(());
     }
 
     if let Ok(m) = VrcMmapModel::open(&path) {

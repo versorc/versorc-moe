@@ -1128,12 +1128,24 @@ impl VrcAutonomousModel {
             .slice_bytes(entry.cold_payload_offset as usize, entry.cold_payload_bytes as usize)
     }
 
+    /// Returns `true` when header bytes `56..64` hold a real truncated BLAKE3 digest.
+    #[inline]
+    pub fn has_blake3_prefix(&self) -> bool {
+        (self.header.flags & VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX) != 0
+    }
+
     /// Validates an expert's stored IEEE CRC32 against its mapped payload bytes.
     /// Designed to run right during VRAM/UMA/DRAM upload so pages are already hot in L1/L2 cache.
     pub fn verify_expert_crc32(&self, l: usize, e: usize) -> Result<(), VrcError> {
         let entry = self
             .moe_expert_entry(l, e)
             .ok_or(VrcError::BoundsViolation("Expert entry missing for CRC32 check"))?;
+        // Pre-hardening VRC6 containers written without VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX
+        // carry 0xFFFF_FFFF as an unpopulated expert CRC32 sentinel. Enforce strictly on
+        // all populated entries and on every container carrying VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX.
+        if entry.crc32 == u32::MAX && !self.has_blake3_prefix() {
+            return Ok(());
+        }
         let bytes = self
             .moe_expert_bytes(l, e)
             .ok_or(VrcError::BoundsViolation("Expert payload missing for CRC32 check"))?;
@@ -2295,6 +2307,36 @@ mod tests {
         let legacy_model =
             VrcAutonomousModel::open(&batch_path).expect("legacy container without BLAKE3 flag opens");
         assert!(legacy_model.verify_expert_crc32(0, 0).is_err());
+
+        // Legacy unpopulated 0xFFFF_FFFF sentinel passes when BLAKE3 flag is absent,
+        // but must still fail strictly when BLAKE3 flag is set.
+        let mut sentinel = b2.clone();
+        let l0_hdr_off = model.header.moe_strata_offset as usize;
+        let l0_tbl_off =
+            u64::from_le_bytes(sentinel[l0_hdr_off + 24..l0_hdr_off + 32].try_into().unwrap())
+                as usize;
+        sentinel[l0_tbl_off + 36..l0_tbl_off + 40].copy_from_slice(&u32::MAX.to_le_bytes());
+        let new_prefix = {
+            std::fs::write(&batch_path, &sentinel).unwrap();
+            compute_vrc_file_blake3_prefix(&batch_path).unwrap()
+        };
+        sentinel[56..64].copy_from_slice(&new_prefix.to_le_bytes());
+        std::fs::write(&batch_path, &sentinel).unwrap();
+        let signed_sentinel =
+            VrcAutonomousModel::open(&batch_path).expect("re-signed sentinel container opens");
+        assert!(
+            signed_sentinel.verify_expert_crc32(0, 0).is_err(),
+            "BLAKE3-flagged containers must strictly reject 0xFFFF_FFFF expert CRC32"
+        );
+        let s_flags = u32::from_le_bytes(sentinel[8..12].try_into().unwrap())
+            & !VRC_FLAG_AUTONOMOUS_BLAKE3_PREFIX;
+        sentinel[8..12].copy_from_slice(&s_flags.to_le_bytes());
+        std::fs::write(&batch_path, &sentinel).unwrap();
+        let legacy_sentinel =
+            VrcAutonomousModel::open(&batch_path).expect("legacy sentinel container opens");
+        legacy_sentinel
+            .verify_expert_crc32(0, 0)
+            .expect("legacy container with unpopulated 0xFFFF_FFFF sentinel must remain readable");
 
         let _ = std::fs::remove_file(batch_path);
         let _ = std::fs::remove_file(stream_path);

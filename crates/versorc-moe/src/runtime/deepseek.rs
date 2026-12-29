@@ -1237,6 +1237,11 @@ impl DeepSeekModel {
                     if let (Some(entry), Some(slice)) =
                         (vrc.moe_expert_entry(l, e), vrc.moe_expert_bytes(l, e))
                     {
+                        if l == 0 && e == 0 && entry.crc32 == u32::MAX && !vrc.has_blake3_prefix() {
+                            eprintln!(
+                                "[INIT] Legacy VRC6 container has unpopulated expert CRC32 (0xFFFFFFFF); relying on SHA-256 / LFS verification."
+                            );
+                        }
                         if let Err(crc_err) = vrc.verify_expert_crc32(l, e) {
                             return Err(format!("Corrupt VRC expert detected during load: {}", crc_err));
                         }

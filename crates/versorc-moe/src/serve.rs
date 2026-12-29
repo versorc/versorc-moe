@@ -1917,6 +1917,16 @@ pub fn load_configured_backend_with_dram_and_ctx(
                             ));
                         }
                         Err(e) => {
+                            if e.contains("Corrupt VRC")
+                                || e.contains("ChecksumMismatch")
+                                || e.contains("BoundsViolation")
+                            {
+                                return Err(e);
+                            }
+                            eprintln!(
+                                "[INIT] DeepSeek autonomous loader declined ({}); trying Qwen3Next...",
+                                e
+                            );
                             let qwen_model = crate::runtime::qwen3next::Qwen3NextModel::open_autonomous(&vrc_str, explicit_ctx)
                                 .map_err(|e2| format!("Failed to open autonomous container as DeepSeek ({}) or Qwen3Next ({})", e, e2))?;
                             let mut tokenizer = qwen_model.tokenizer.clone();
